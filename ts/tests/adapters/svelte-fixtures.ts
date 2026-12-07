@@ -233,6 +233,30 @@ const COMPONENTS = {
 </script>
 <section id="ssr-app">{t.current}#{c.current}</section>
 `,
+  SyncBridgeView: `
+<script>
+  import { useSignal } from '$ADAPTER';
+  import { useSyncBridge } from '$ADAPTER/protocol';
+  let { adapter, signal, enabled = true } = $props();
+  useSyncBridge(adapter, { enabled });
+  const val = useSignal(signal);
+</script>
+<span>{val.current}</span>
+`,
+  SuspenseView: `
+<script>
+  import { useSuspenseResource } from '$ADAPTER/resource';
+  let { resource } = $props();
+  const ready = useSuspenseResource(resource);
+</script>
+{#await ready}
+  <span>loading</span>
+{:then data}
+  <span>{data.current}</span>
+{:catch err}
+  <span>failed:{err.message}</span>
+{/await}
+`,
 } as const;
 
 export type FixtureName = keyof typeof COMPONENTS;

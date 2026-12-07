@@ -2,7 +2,10 @@ import { closeDom, window } from './dom.ts';
 import assert from 'node:assert/strict';
 import { describeState, transactionFixture } from './transactions.ts';
 import { describeFlow, flowFixture, flowModel } from './flows.ts';
-import { useHydrate } from '@zwire/svelte/protocol';
+import { useHydrate, useSyncBridge } from '@zwire/svelte/protocol';
+import { useSuspenseResource } from '@zwire/svelte/resource';
+import { resource } from '@zwire/core/resource';
+import type { StatePatch, SyncAdapter } from '@zwire/core/protocol';
 import {
   flushSync,
   hydrate as hydrateComponent,
@@ -522,6 +525,91 @@ try {
     assert.strictEqual(hydratedTitle.get(), 'two');
     useHydrate(undefined, { scope: hydScope });
     disposeScope(hydScope);
+
+    // useSyncBridge: component-bound connect and auto-dispose on destroy
+    {
+      const syncScope = createScope();
+      const synced = hydratable('svelteSync', 0, { scope: syncScope });
+      const pushed: StatePatch[][] = [];
+      let remoteDeliver: ((patches: readonly StatePatch[]) => void) | undefined;
+      let connects = 0;
+      let disconnects = 0;
+      const adapter: SyncAdapter = {
+        push(patches) {
+          pushed.push([...patches]);
+        },
+        subscribe(listener) {
+          connects++;
+          remoteDeliver = listener;
+          return () => {
+            disconnects++;
+            if (remoteDeliver === listener) remoteDeliver = undefined;
+          };
+        },
+      };
+      const syncView = provided(syncScope, components.SyncBridgeView, {
+        adapter,
+        signal: synced,
+      });
+      assert.strictEqual(connects, 1);
+      assert.strictEqual(syncView.el.textContent, '0');
+      synced.set(4);
+      assert.strictEqual(pushed.length, 1);
+      assert.strictEqual(pushed[0]![0]!.value, 4);
+      remoteDeliver!([{ key: 'svelteSync', value: 19, origin: 'remote', txId: 'srv_sv1' }]);
+      flushSync();
+      assert.strictEqual(syncView.el.textContent, '19');
+      await syncView.destroy();
+      assert.strictEqual(disconnects, 1);
+      assert.throws(
+        () => useSyncBridge(adapter, { scope: syncScope }),
+        /\[@zwire\/svelte\] useSyncBridge\(\) must be called during component initialization/,
+      );
+      disposeScope(syncScope);
+    }
+
+    // useSuspenseResource: {#await} pending -> resolved reactive SignalRef -> error rejection
+    {
+      const susScope = createScope();
+      const loads: { resolve(v: string): void; reject(e: unknown): void }[] = [];
+      const remote = resource(
+        () =>
+          new Promise<string>((resolve, reject) => {
+            loads.push({ resolve, reject });
+          }),
+        { scope: susScope, lazy: true },
+      );
+      const susView = provided(susScope, components.SuspenseView, { resource: remote });
+      assert.strictEqual(susView.el.textContent.trim(), 'loading');
+      loads.shift()!.resolve('v1');
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+      assert.strictEqual(susView.el.textContent.trim(), 'v1');
+      remote.refetch();
+      flushSync();
+      assert.strictEqual(susView.el.textContent.trim(), 'v1', 'refreshing keeps the last value');
+      loads.shift()!.resolve('v2');
+      await tick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      flushSync();
+      assert.strictEqual(susView.el.textContent.trim(), 'v2');
+      await susView.destroy();
+
+      // Initial load failure rejects the promise cleanly for {:catch}
+      const failRes = resource(() => Promise.reject(new Error('down')), {
+        scope: susScope,
+        lazy: true,
+      });
+      const failView = provided(susScope, components.SuspenseView, { resource: failRes });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await tick();
+      flushSync();
+      assert.strictEqual(failView.el.textContent.trim(), 'failed:down');
+      await failView.destroy();
+      await assert.rejects(() => useSuspenseResource(failRes, { scope: susScope }), /down/);
+      disposeScope(susScope);
+    }
   }
 
   // Svelte's development build must not have reported any warning (hydration mismatch, ...)

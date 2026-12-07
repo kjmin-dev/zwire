@@ -255,3 +255,25 @@ pub fn hydrate_json(scope: &Scope, json: &str) -> Result<(), JsonError> {
         }),
     }
 }
+
+/// Decodes a [`WireValue`] using the registered [`WireCodec`] for keyed atom `key` in `scope`.
+///
+/// Returns `Ok(None)` when `key` is not registered in `scope` or has no registered wire codec.
+pub fn decode_keyed_wire(
+    scope: &Scope,
+    key: &str,
+    wire: &WireValue,
+) -> Result<Option<(NodeId, AnyVal)>, WireError> {
+    let Some(id) = find_keyed_atom(scope, key) else {
+        return Ok(None);
+    };
+    let reg = WireRegistry::for_scope(scope);
+    reg.decode(id, wire).map(|opt| opt.map(|val| (id, val)))
+}
+
+/// Encodes a type-erased atom value `val` using the registered [`WireCodec`] for `id` in `scope`.
+///
+/// Returns `None` if `id` has no registered wire codec.
+pub fn encode_keyed_wire(scope: &Scope, id: NodeId, val: &AnyVal) -> Option<WireValue> {
+    WireRegistry::for_scope(scope).encode(id, val)
+}

@@ -3,12 +3,34 @@ import {
   toRaw,
   toValue,
   watch,
+  watchEffect,
   type DefineSetupFnComponent,
   type MaybeRefOrGetter,
 } from 'vue';
 import type { ReactiveScope } from '@zwire/core';
-import { hydrate, type HydratedState } from '@zwire/core/protocol';
+import {
+  createSyncBridge,
+  hydrate,
+  type HydratedState,
+  type SyncAdapter,
+  type SyncBridgeHandle,
+  type SyncBridgeOptions,
+} from '@zwire/core/protocol';
 import { assertEffectScope, scopeSource, type HookOptions } from './context.ts';
+
+export type SyncBridgeAdapterInput = MaybeRefOrGetter<SyncAdapter | undefined>;
+
+export interface UseSyncBridgeOptions extends Omit<SyncBridgeOptions, 'scope'> {
+  scope?: ReactiveScope;
+  /** When `false`, the bridge stays detached until enabled. Defaults to `true`. */
+  enabled?: MaybeRefOrGetter<boolean>;
+}
+
+export interface SyncBridgeControl {
+  readonly pendingCount: number;
+  deleteKey(key: string): void;
+  flush(): void;
+}
 
 export interface HydrationBoundaryProps {
   state: HydratedState | undefined;
@@ -53,3 +75,38 @@ export const HydrationBoundary: DefineSetupFnComponent<HydrationBoundaryProps> =
     },
     { name: 'HydrationBoundary', props: ['state'] },
   );
+
+/**
+ * Attaches a lifecycle-bound `SyncBridge` to the active scope inside `setup()` or an effect
+ * scope, disposing it automatically when the scope stops or inputs change.
+ */
+export function useSyncBridge(
+  adapter: SyncBridgeAdapterInput,
+  options?: UseSyncBridgeOptions,
+): SyncBridgeControl {
+  assertEffectScope('useSyncBridge');
+  const source = scopeSource(options?.scope);
+  let active: SyncBridgeHandle | undefined;
+  watchEffect((onCleanup) => {
+    const enabled = options?.enabled !== undefined ? toValue(options.enabled) : true;
+    const rawAdapter = toValue(adapter);
+    if (!enabled || rawAdapter === undefined) return;
+    const bridge = createSyncBridge(toRaw(toValue(source)), toRaw(rawAdapter), options);
+    active = bridge;
+    onCleanup(() => {
+      active = undefined;
+      bridge.dispose();
+    });
+  });
+  return {
+    get pendingCount(): number {
+      return active?.pendingCount ?? 0;
+    },
+    deleteKey(key: string): void {
+      active?.deleteKey(key);
+    },
+    flush(): void {
+      active?.flush();
+    },
+  };
+}

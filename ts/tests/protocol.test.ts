@@ -16,7 +16,9 @@ import {
   runOptimistic,
 } from '../packages/core/src/tx/index.ts';
 import { focus } from '../packages/core/src/optics/index.ts';
+import { createQueryCollection } from '../packages/core/src/collections/index.ts';
 import { createDeepStore, createObjectStore } from '../packages/core/src/store/index.ts';
+import { connectWasm, type WasmWirePeer } from '../packages/core/src/protocol/wasm.ts';
 import {
   attachInspector,
   createSyncBridge,
@@ -880,9 +882,114 @@ async function testP0ProtocolRegressions(): Promise<void> {
   }
 }
 
+function testConnectWasmPushBatchesAndCollections(): void {
+  const sc = createScope();
+  const stateQueue: string[] = [
+    JSON.stringify([{ key: 'count', value: 1, origin: 'remote', txId: 'pre_1' }]),
+  ];
+  const colQueue: string[] = [];
+  const appliedState: string[] = [];
+  const appliedCollections: string[] = [];
+  let notifyCb: (() => void) | undefined;
+  let disconnected = false;
+
+  const peer: WasmWirePeer = {
+    snapshot: () => JSON.stringify({ count: 10 }),
+    applyPatches: (json) => {
+      appliedState.push(json);
+    },
+    takePatchBatch: () => stateQueue.shift(),
+    takeAllPatchBatches: () => {
+      if (stateQueue.length === 0) return undefined;
+      const out = `[${stateQueue.join(',')}]`;
+      stateQueue.length = 0;
+      return out;
+    },
+    setNotify: (cb) => {
+      notifyCb = cb;
+    },
+    applyCollectionPatches: (json) => {
+      appliedCollections.push(json);
+    },
+    takeAllCollectionPatchBatches: () => {
+      if (colQueue.length === 0) return undefined;
+      const out = `[${colQueue.join(',')}]`;
+      colQueue.length = 0;
+      return out;
+    },
+    disconnect: () => {
+      disconnected = true;
+    },
+  };
+
+  interface Row {
+    id: number;
+    score: number;
+  }
+  const rows = createQueryCollection<Row, number>({
+    scope: sc,
+    getId: (r) => r.id,
+    compare: (a, b) => b.score - a.score,
+  });
+
+  const conn = connectWasm(sc, peer, { collections: { rows } });
+  // Pre-snapshot queue drained via takeAllPatchBatches()
+  assert.strictEqual(stateQueue.length, 0);
+  assert.ok(notifyCb !== undefined);
+
+  const count = hydratable('count', 0, { scope: sc });
+  assert.strictEqual(count.get(), 10);
+
+  // Re-entrant push notification fired while draining an earlier batch must not be lost
+  const seen: number[] = [];
+  let injectedMidPull = false;
+  count.subscribe((v) => {
+    seen.push(v);
+    if (v === 20 && !injectedMidPull) {
+      injectedMidPull = true;
+      stateQueue.push(
+        JSON.stringify([{ key: 'count', value: 30, origin: 'remote', txId: 'reentrant_3' }]),
+      );
+      notifyCb?.();
+    }
+  });
+  stateQueue.push(
+    JSON.stringify([{ key: 'count', value: 20, origin: 'remote', txId: 'batch_1' }]),
+    JSON.stringify([{ key: 'count', value: 25, origin: 'remote', txId: 'batch_2' }]),
+  );
+  notifyCb();
+  assert.deepStrictEqual(seen, [20, 25, 30]);
+  assert.strictEqual(count.get(), 30);
+
+  // Collection incremental sync (remote -> local via push notify, and local -> remote)
+  colQueue.push(
+    JSON.stringify([
+      {
+        collection: 'rows',
+        op: 'upsert',
+        item: { id: 1, score: 50 },
+        origin: 'remote',
+        txId: 'col_r1',
+      },
+    ]),
+  );
+  notifyCb();
+  assert.strictEqual(rows.get(1)?.score, 50);
+
+  rows.upsert({ id: 2, score: 90 });
+  assert.strictEqual(appliedCollections.length, 1);
+  assert.ok(appliedCollections[0]!.includes('"collection":"rows"'));
+
+  conn.dispose();
+  assert.strictEqual(notifyCb, undefined);
+  assert.strictEqual(disconnected, true);
+  disposeScope(sc);
+}
+
 export async function test17ProtocolAndInstrumentation(): Promise<void> {
   testFromExternalSource();
   testCreateSyncBridge();
+  testConnectWasmPushBatchesAndCollections();
   const inspected = createScope();
   const stop = attachInspector(inspected, {
     onOptimisticLayer: ({ phase }) => {

@@ -106,9 +106,9 @@ pub mod prelude {
         SyncBridgeOptions, WIRE_PROTOCOL_VERSION, WireCapability, WireCodec, WireErrorCode,
         WireFrame, WireFrameAdapter, WireMessage, WireSession, WireSessionOptions, WireSessionRole,
         WireSessionState, WireValue, attach_inspector, coalesce_collection_deltas,
-        create_collection_sync_bridge, create_sync_bridge, create_wire_session, dehydrate,
-        dehydrate_json, delete_keyed, from_external_source, hydratable, hydrate, hydrate_json,
-        negotiate_capabilities,
+        create_collection_sync_bridge, create_sync_bridge, create_wire_session, decode_keyed_wire,
+        dehydrate, dehydrate_json, delete_keyed, encode_keyed_wire, from_external_source,
+        hydratable, hydrate, hydrate_json, negotiate_capabilities,
     };
     #[cfg(all(feature = "protocol", feature = "sync"))]
     pub use crate::protocol::{

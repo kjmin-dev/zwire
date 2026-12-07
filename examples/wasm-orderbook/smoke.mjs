@@ -39,6 +39,9 @@ try {
   const { atom, createScope, disposeScope, subscribe } = await import(
     pathToFileURL(require.resolve('@zwire/core')).href
   );
+  const { createQueryCollection } = await import(
+    pathToFileURL(require.resolve('@zwire/core/collections')).href
+  );
   const { connectWasm } = await import(
     pathToFileURL(require.resolve('@zwire/core/protocol/wasm')).href
   );
@@ -47,7 +50,18 @@ try {
   try {
     engine.updateMarket();
     engine.updateMarket();
-    const connection = connectWasm(checkpoint, peer);
+    // Verify batched transfer preserves both pre-connect transaction batches when called directly.
+    const batchedJson = peer.takeAllPatchBatches();
+    assert.ok(batchedJson !== undefined);
+    assert.equal(JSON.parse(batchedJson).length, 2);
+    assert.equal(peer.takeAllPatchBatches(), undefined);
+
+    const bids = createQueryCollection({
+      scope: checkpoint,
+      getId: (b) => b.id,
+      compare: (a, b) => b.price - a.price,
+    });
+    const connection = connectWasm(checkpoint, peer, { collections: { bids } });
     const amount = atom(0, { key: 'balance', scope: checkpoint });
     const ticket = atom(0n, { key: 'ticket', scope: checkpoint });
     const observed = [];
@@ -55,6 +69,57 @@ try {
     connection.pull();
     assert.equal(amount.get(), 2500);
     assert.deepEqual(observed, []);
+
+    // Push notification delivers Rust commits automatically without calling connection.pull().
+    engine.updateMarket();
+    assert.equal(amount.get(), 3000);
+    assert.deepEqual(observed, [3000]);
+    assert.equal(bids.get(3)?.price, 170);
+
+    // JS -> Rust collection sync via CollectionPatch.
+    bids.upsert({ id: 9, price: 250 });
+    assert.equal(engine.bidCount(), 4);
+
+    // Rust WASM OptimisticLayer + STM Draft bindings.
+    const opt = peer.beginOptimistic();
+    assert.equal(opt.active(), true);
+    opt.setKey('balance', '2800');
+    assert.equal(engine.effectiveBalance(), 2800);
+    opt.revert();
+    assert.equal(opt.active(), false);
+    assert.equal(engine.effectiveBalance(), 3000);
+    opt.free();
+
+    const optSettle = peer.beginOptimistic();
+    optSettle.setKey('balance', '2900');
+    assert.equal(engine.effectiveBalance(), 2900);
+    optSettle.settleWithPatches(
+      JSON.stringify([{ key: 'balance', value: 3100, origin: 'remote', txId: 'wasm_settle_1' }]),
+    );
+    assert.equal(optSettle.active(), false);
+    assert.equal(engine.effectiveBalance(), 3100);
+    optSettle.free();
+
+    const draft = peer.beginDraft(false);
+    assert.equal(draft.open(), true);
+    assert.equal(draft.getKey('balance'), '3100');
+    draft.setKey('balance', '3200');
+    assert.equal(draft.getKey('balance'), '3200');
+    assert.equal(engine.effectiveBalance(), 3100);
+    draft.commit(true);
+    assert.equal(draft.open(), false);
+    assert.equal(engine.effectiveBalance(), 3200);
+    draft.free();
+
+    // STM conflict detection on concurrent write.
+    const conflictDraft = peer.beginDraft(false);
+    assert.equal(conflictDraft.getKey('balance'), '3200');
+    conflictDraft.setKey('balance', '3300');
+    engine.updateMarket();
+    assert.throws(() => conflictDraft.commit(true));
+    assert.equal(conflictDraft.open(), false);
+    conflictDraft.free();
+
     ticket.set(2n ** 60n);
     assert.equal(JSON.parse(peer.snapshot()).ticket, String(2n ** 60n));
     assert.throws(() => peer.applyPatches('[{"key":"ticket"}]'));
@@ -65,7 +130,7 @@ try {
     peer.free();
   }
   console.log(
-    'WASM order book passed hydration, reactive Top-K, optimistic rebase, rollback and React-to-Rust write.',
+    'WASM order book passed push notify, batched transfer, collection sync, optimistic/draft bindings, and React-to-Rust write.',
   );
 } finally {
   close();

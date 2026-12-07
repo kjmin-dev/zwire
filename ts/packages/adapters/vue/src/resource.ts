@@ -35,3 +35,39 @@ export function useResource<T>(
     mutate: (next) => toRaw(toValue(resource)).mutate(next),
   };
 }
+
+/**
+ * Reads a resource inside Vue `async setup()` for `<Suspense>`: awaits the initial load before
+ * resolving, rejects with a load error for `onErrorCaptured`, and returns a reactive `ComputedRef`
+ * that keeps the last value while refreshing.
+ */
+export async function useSuspenseResource<T>(
+  resource: MaybeRefOrGetter<Resource<T>>,
+  options?: HookOptions,
+): Promise<ComputedRef<T>> {
+  assertEffectScope('useSuspenseResource');
+  // Register the zwire subscription synchronously before awaiting while setup() is active.
+  const state = useSignal(() => toRaw(toValue(resource)).state, options);
+  const initial = state.value;
+  if (initial.status === 'pending') {
+    await initial.promise;
+  } else if (initial.status === 'error') {
+    throw initial.error;
+  } else if (initial.status === 'disposed') {
+    throw new Error('[@zwire/vue] useSuspenseResource() received a disposed resource');
+  }
+  const settled = state.value;
+  if (settled.status === 'error') throw settled.error;
+  if (settled.status === 'disposed') {
+    throw new Error('[@zwire/vue] useSuspenseResource() received a disposed resource');
+  }
+  return computed<T>(() => {
+    const current = state.value;
+    if (current.status === 'error') throw current.error;
+    if (current.status === 'disposed') {
+      throw new Error('[@zwire/vue] useSuspenseResource() received a disposed resource');
+    }
+    if (current.status === 'pending') throw current.promise;
+    return current.value;
+  });
+}

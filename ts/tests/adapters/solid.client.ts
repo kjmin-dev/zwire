@@ -6,7 +6,8 @@ import {
   useCollectionSize,
   useCollectionTopK,
 } from '@zwire/solid/collections';
-import { HydrationBoundary, useHydrate } from '@zwire/solid/protocol';
+import { HydrationBoundary, useHydrate, useSyncBridge } from '@zwire/solid/protocol';
+import { hydratable, type StatePatch, type SyncAdapter } from '@zwire/core/protocol';
 import { useResource, useSuspenseResource } from '@zwire/solid/resource';
 import { resource } from '@zwire/core/resource';
 import { describeFlow, flowFixture, flowModel } from './flows.ts';
@@ -568,6 +569,60 @@ try {
     assert.strictEqual(susView.el.textContent, 'failed:down');
     susView.dispose();
     disposeScope(susScope);
+
+    // useSyncBridge: lifecycle-bound connect, enabled toggle, and owner cleanup
+    {
+      const syncScope = createScope();
+      const synced = hydratable('solidSync', 0, { scope: syncScope });
+      const pushed: StatePatch[][] = [];
+      let remoteDeliver: ((patches: readonly StatePatch[]) => void) | undefined;
+      let connects = 0;
+      let disconnects = 0;
+      const adapter: SyncAdapter = {
+        push(patches) {
+          pushed.push([...patches]);
+        },
+        subscribe(listener) {
+          connects++;
+          remoteDeliver = listener;
+          return () => {
+            disconnects++;
+            if (remoteDeliver === listener) remoteDeliver = undefined;
+          };
+        },
+      };
+      const [enabled, setEnabled] = createSignal(true);
+      const syncView = mount(() =>
+        createComponent(ScopeProvider, {
+          scope: syncScope,
+          get children(): SolidElement {
+            return createComponent(() => {
+              useSyncBridge(adapter, { enabled });
+              const val = useSignal(synced);
+              return text(() => String(val()));
+            }, {});
+          },
+        }),
+      );
+      flush();
+      assert.strictEqual(connects, 1);
+      assert.strictEqual(syncView.el.textContent, '0');
+      synced.set(7);
+      assert.strictEqual(pushed.length, 1);
+      assert.strictEqual(pushed[0]![0]!.value, 7);
+      remoteDeliver!([{ key: 'solidSync', value: 21, origin: 'remote', txId: 'srv_s1' }]);
+      flush();
+      assert.strictEqual(syncView.el.textContent, '21');
+      setEnabled(false);
+      flush();
+      assert.strictEqual(disconnects, 1);
+      setEnabled(true);
+      flush();
+      assert.strictEqual(connects, 2);
+      syncView.dispose();
+      assert.strictEqual(disconnects, 2);
+      disposeScope(syncScope);
+    }
   }
 
   // Solid's development build must not have reported any diagnostic (owned write, strict read, ...)

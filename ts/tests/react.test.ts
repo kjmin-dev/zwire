@@ -5,7 +5,8 @@ import {
   useCollectionSize,
   useCollectionTopK,
 } from '@zwire/react/collections';
-import { HydrationBoundary, useHydrate } from '@zwire/react/protocol';
+import { HydrationBoundary, useHydrate, useSyncBridge } from '@zwire/react/protocol';
+import type { StatePatch, SyncAdapter } from '@zwire/core/protocol';
 import { useResource, useSuspenseResource } from '@zwire/react/resource';
 import { describeFlow, flowFixture, flowModel } from './adapters/flows.ts';
 import { resource } from '@zwire/core/resource';
@@ -908,6 +909,73 @@ async function testClientHooksWithDom(): Promise<void> {
         console.error = errors;
       }
       disposeScope(susScope);
+
+      // useSyncBridge: lifecycle-bound connect, outbound push, remote patch, enabled toggle,
+      // StrictMode double-mount with factory, and unmount auto-dispose
+      {
+        const syncScope = createScope();
+        const synced = hydratable('syncCount', 0, { scope: syncScope });
+        const pushed: StatePatch[][] = [];
+        let remoteDeliver: ((patches: readonly StatePatch[]) => void) | undefined;
+        let connects = 0;
+        let disconnects = 0;
+        const makeAdapter = (): SyncAdapter => ({
+          push(patches) {
+            pushed.push([...patches]);
+          },
+          subscribe(listener) {
+            connects++;
+            remoteDeliver = listener;
+            return () => {
+              disconnects++;
+              if (remoteDeliver === listener) remoteDeliver = undefined;
+            };
+          },
+        });
+        function SyncView({ enabled }: { enabled: boolean }) {
+          useSyncBridge(makeAdapter, { enabled });
+          const val = useSignal(synced);
+          return createElement('span', null, String(val));
+        }
+        const syncContainer = win.document.createElement('div');
+        const syncRoot = createRoot(syncContainer as unknown as Element);
+        const renderSync = (enabled: boolean) =>
+          createElement(
+            StrictMode,
+            null,
+            createElement(
+              ScopeProvider,
+              { scope: syncScope },
+              createElement(SyncView, { enabled }),
+            ),
+          );
+        await act(async () => {
+          syncRoot.render(renderSync(true));
+        });
+        assert.strictEqual(connects, 2, 'StrictMode double-mounts the factory adapter');
+        assert.strictEqual(disconnects, 1, 'StrictMode cleans up the first mount');
+        assert.strictEqual(syncContainer.textContent, '0');
+        await act(async () => {
+          synced.set(5);
+        });
+        assert.strictEqual(pushed.length, 1);
+        assert.strictEqual(pushed[0]![0]!.value, 5);
+        await act(async () => {
+          remoteDeliver!([{ key: 'syncCount', value: 12, origin: 'remote', txId: 'srv_r1' }]);
+        });
+        assert.strictEqual(syncContainer.textContent, '12');
+        await act(async () => syncRoot.render(renderSync(false)));
+        assert.strictEqual(disconnects, 2, 'disabling detaches the bridge');
+        await act(async () => {
+          synced.set(13);
+        });
+        assert.strictEqual(pushed.length, 1, 'writes while disabled do not push');
+        await act(async () => syncRoot.render(renderSync(true)));
+        assert.strictEqual(connects, 3);
+        await act(async () => syncRoot.unmount());
+        assert.strictEqual(disconnects, 3, 'unmount disposes the bridge');
+        disposeScope(syncScope);
+      }
     }
   } finally {
     for (const key of domKeys) {

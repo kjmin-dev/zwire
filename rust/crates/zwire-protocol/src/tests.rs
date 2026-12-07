@@ -857,3 +857,25 @@ fn wire_v5_session_handshake_gap_resume_ack_nack_and_heartbeat() {
     client.dispose();
     server.dispose();
 }
+
+#[test]
+fn decode_and_encode_keyed_wire_roundtrip() {
+    let scope = Scope::new();
+    let count = hydratable(&scope, "count", 7i32);
+
+    let (id, decoded) = crate::decode_keyed_wire(&scope, "count", &WireValue::Int(42))
+        .unwrap()
+        .expect("key must exist");
+    assert_eq!(id, count.id());
+    assert_eq!(*decoded.downcast_ref::<i32>().unwrap(), 42);
+    assert_eq!(
+        crate::encode_keyed_wire(&scope, id, &decoded),
+        Some(WireValue::Int(42))
+    );
+    assert!(
+        crate::decode_keyed_wire(&scope, "missing", &WireValue::Int(1))
+            .unwrap()
+            .is_none()
+    );
+    assert!(crate::decode_keyed_wire(&scope, "count", &WireValue::Bool(true)).is_err());
+}

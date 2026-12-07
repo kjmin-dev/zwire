@@ -173,6 +173,35 @@ impl OptimisticLayer {
             layer_seq: self.seq,
             updater: erased,
         };
+        let _ = self.push_raw_intent(id, rec);
+    }
+
+    /// Applies a type-erased optimistic intent updater to atom `id`.
+    ///
+    /// No-op returning `Ok(())` if the layer is already inactive.
+    pub fn update_raw(
+        &mut self,
+        id: NodeId,
+        updater: Rc<dyn Fn(&dyn Any) -> AnyVal>,
+    ) -> Result<(), CoreError> {
+        if !self.active {
+            return Ok(());
+        }
+        let rec = LayerIntentRecord {
+            layer_seq: self.seq,
+            updater,
+        };
+        self.push_raw_intent(id, rec)
+    }
+
+    /// Applies a type-erased optimistic replacement value to atom `id`.
+    ///
+    /// No-op returning `Ok(())` if the layer is already inactive.
+    pub fn set_raw(&mut self, id: NodeId, next: AnyVal) -> Result<(), CoreError> {
+        self.update_raw(id, Rc::new(move |_| Rc::clone(&next)))
+    }
+
+    fn push_raw_intent(&mut self, id: NodeId, rec: LayerIntentRecord) -> Result<(), CoreError> {
         let (was_touched, inserted_first) = if self.first_touched == Some(id) {
             (true, false)
         } else if self.first_touched.is_none() {
@@ -184,13 +213,15 @@ impl OptimisticLayer {
             self.extra_touched.push(id);
             (false, false)
         };
-        if push_layer_intent(&self.scope, id, rec).is_err() && !was_touched {
+        let res = push_layer_intent(&self.scope, id, rec);
+        if res.is_err() && !was_touched {
             if inserted_first {
                 self.first_touched = None;
             } else {
                 self.extra_touched.pop();
             }
         }
+        res
     }
 
     /// Surgically rolls back only this layer's intents inside a single batch, preserving all
@@ -681,6 +712,26 @@ impl Draft {
     #[inline]
     pub fn is_closed(&self) -> bool {
         self.overlay.state.borrow().closed
+    }
+
+    /// Returns `true` while this draft is still open (neither committed nor discarded).
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        !self.is_closed()
+    }
+
+    /// Reads the type-erased draft-visible value of atom `id`, recording it in the STM read-set.
+    pub fn get_raw(&self, id: NodeId) -> Result<AnyVal, DraftError> {
+        self.read_any_via_draft(id)
+    }
+
+    /// Stages a type-erased direct write to atom `id` inside this draft.
+    pub fn set_raw(&mut self, id: NodeId, next: AnyVal) -> Result<(), DraftError> {
+        if self.is_closed() {
+            return Err(DraftError::Closed);
+        }
+        get_committed_ver(&self.scope, id)?;
+        self.overlay.write_atom_raw(id, next)
     }
 
     /// Reads and clones the draft-visible value of an [`Atom<T>`], [`zwire_core::Computed<T>`],
