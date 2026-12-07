@@ -53,7 +53,51 @@ function merge(
   options: PersistenceOptions,
 ): string {
   const values = new Map(load(raw, version, options).map((p) => [p.key, p]));
-  for (const patch of patches) values.set(patch.key, patch);
+  for (const patch of patches) {
+    if (patch.op === 'delete') {
+      values.delete(patch.key);
+    } else if (patch.op === 'fields') {
+      const existing = values.get(patch.key);
+      if (
+        existing &&
+        (existing.op === undefined || existing.op === 'set') &&
+        existing.value !== null &&
+        typeof existing.value === 'object' &&
+        !Array.isArray(existing.value)
+      ) {
+        const nextObj: Record<string, unknown> = {
+          ...(existing.value as Record<string, unknown>),
+        };
+        if (patch.deletes) {
+          for (const dk of patch.deletes) delete nextObj[dk];
+        }
+        if (patch.fields) {
+          for (const fk of Object.keys(patch.fields)) {
+            if (fk === '__proto__') {
+              Object.defineProperty(nextObj, fk, {
+                value: patch.fields[fk],
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            } else {
+              nextObj[fk] = patch.fields[fk];
+            }
+          }
+        }
+        values.set(patch.key, {
+          key: patch.key,
+          value: nextObj,
+          origin: patch.origin,
+          txId: patch.txId,
+        });
+      } else {
+        values.set(patch.key, patch);
+      }
+    } else {
+      values.set(patch.key, patch);
+    }
+  }
   return encode({ version, patches: [...values.values()] });
 }
 

@@ -258,18 +258,13 @@ fn sync_bridge_batches_local_writes_and_rebases_active_optimistic_layers_on_remo
     assert_eq!(scope.get(likes), 13);
 
     adapter.emit_remote(&[
-        StatePatch {
-            key: "likes".into(),
-            value: WireValue::Int(20),
-            origin: PatchOrigin::Remote,
-            tx_id: "srv_1".into(),
-        },
-        StatePatch {
-            key: "lazy.title".into(),
-            value: WireValue::String("Buffered".into()),
-            origin: PatchOrigin::Remote,
-            tx_id: "srv_1".into(),
-        },
+        StatePatch::set("likes", WireValue::Int(20), PatchOrigin::Remote, "srv_1"),
+        StatePatch::set(
+            "lazy.title",
+            WireValue::String("Buffered".into()),
+            PatchOrigin::Remote,
+            "srv_1",
+        ),
     ]);
 
     assert_eq!(
@@ -491,12 +486,12 @@ fn sync_bridge_pushes_subscriber_writes_skips_hydrate_dedups_echo_and_reports_de
     assert!(adapter.pushed.borrow().is_empty());
 
     // 2. Remote patch triggers subscriber write -> subscriber write MUST be pushed!
-    adapter.emit_remote(&[StatePatch {
-        key: "a".into(),
-        value: WireValue::Int(10),
-        origin: PatchOrigin::Remote,
-        tx_id: "srv_10".into(),
-    }]);
+    adapter.emit_remote(&[StatePatch::set(
+        "a",
+        WireValue::Int(10),
+        PatchOrigin::Remote,
+        "srv_10",
+    )]);
     assert_eq!(scope.get(a), 10);
     assert_eq!(scope.get(b), 20);
     assert_eq!(adapter.pushed.borrow().len(), 1);
@@ -511,12 +506,12 @@ fn sync_bridge_pushes_subscriber_writes_skips_hydrate_dedups_echo_and_reports_de
     adapter.emit_remote(&echoed_batch);
     assert_eq!(scope.get(b), 25, "loopback echo must be ignored");
 
-    adapter.emit_remote(&[StatePatch {
-        key: "b".into(),
-        value: WireValue::Int(30),
-        origin: PatchOrigin::Local,
-        tx_id: "peer_tx_99".into(),
-    }]);
+    adapter.emit_remote(&[StatePatch::set(
+        "b",
+        WireValue::Int(30),
+        PatchOrigin::Local,
+        "peer_tx_99",
+    )]);
     assert_eq!(
         scope.get(b),
         30,
@@ -526,35 +521,20 @@ fn sync_bridge_pushes_subscriber_writes_skips_hydrate_dedups_echo_and_reports_de
     // A repeated peer transaction cannot restore an obsolete committed value.
     scope.set(b, 45);
     adapter.emit_remote(&[
-        StatePatch {
-            key: "b".into(),
-            value: WireValue::Int(30),
-            origin: PatchOrigin::Local,
-            tx_id: "peer_tx_99".into(),
-        },
-        StatePatch {
-            key: "a".into(),
-            value: WireValue::Int(10),
-            origin: PatchOrigin::Remote,
-            tx_id: "fresh".into(),
-        },
-        StatePatch {
-            key: "other".into(),
-            value: WireValue::Int(7),
-            origin: PatchOrigin::Remote,
-            tx_id: "fresh".into(),
-        },
+        StatePatch::set("b", WireValue::Int(30), PatchOrigin::Local, "peer_tx_99"),
+        StatePatch::set("a", WireValue::Int(10), PatchOrigin::Remote, "fresh"),
+        StatePatch::set("other", WireValue::Int(7), PatchOrigin::Remote, "fresh"),
     ]);
     assert_eq!(scope.get(b), 45);
     assert_eq!(scope.get(hydratable(&scope, "other", 0_i64)), 7);
 
     // 4. Decode failures in both SyncBridge remote patch and hydrate_json report via on_error.
-    adapter.emit_remote(&[StatePatch {
-        key: "a".into(),
-        value: WireValue::String("not-an-int".into()),
-        origin: PatchOrigin::Remote,
-        tx_id: "srv_bad".into(),
-    }]);
+    adapter.emit_remote(&[StatePatch::set(
+        "a",
+        WireValue::String("not-an-int".into()),
+        PatchOrigin::Remote,
+        "srv_bad",
+    )]);
     assert_eq!(scope.get(a), 10);
 
     hydrate_json(&scope, r#"{"a":"still-bad"}"#).unwrap();
@@ -601,11 +581,13 @@ fn reentrant_remote_filters_preserve_arrival_order() {
     let adapter = MockSyncAdapter::new();
     let nested = adapter.clone();
     let delivered = Cell::new(false);
-    let patch = |n| StatePatch {
-        key: String::from("n"),
-        origin: PatchOrigin::Remote,
-        value: WireValue::Int(n),
-        tx_id: alloc::format!("r{n}"),
+    let patch = |n| {
+        StatePatch::set(
+            "n",
+            WireValue::Int(n),
+            PatchOrigin::Remote,
+            alloc::format!("r{n}"),
+        )
     };
     let _bridge = create_sync_bridge(
         &scope,
@@ -826,12 +808,12 @@ fn wire_v5_session_handshake_gap_resume_ack_nack_and_heartbeat() {
     server.ack(
         tx_ok,
         Some(2),
-        Some(vec![StatePatch {
-            key: String::from("count"),
-            value: WireValue::Int(22),
-            origin: PatchOrigin::Remote,
-            tx_id: String::from("srv_ack_2"),
-        }]),
+        Some(vec![StatePatch::set(
+            "count",
+            WireValue::Int(22),
+            PatchOrigin::Remote,
+            "srv_ack_2",
+        )]),
     );
     assert!(settled.get());
     assert!(!reverted.get());
@@ -861,12 +843,13 @@ fn wire_v5_session_handshake_gap_resume_ack_nack_and_heartbeat() {
     cb(&WireFrame::Patch {
         tx_id: String::from("future_5"),
         seq: Some(5),
-        patches: vec![StatePatch {
-            key: String::from("count"),
-            value: WireValue::Int(55),
-            origin: PatchOrigin::Remote,
-            tx_id: String::from("future_5"),
-        }],
+        patches: vec![StatePatch::set(
+            "count",
+            WireValue::Int(55),
+            PatchOrigin::Remote,
+            "future_5",
+        )],
+        collections: Vec::new(),
         requires_ack: None,
     });
     assert_eq!(*gaps.borrow(), vec![(3, 5)]);

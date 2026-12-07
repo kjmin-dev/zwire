@@ -1,4 +1,20 @@
 import { TransactionHistory, remember } from './history.ts';
+import {
+  applyCollectionPatchToBinding,
+  coalesceCollectionDeltas,
+  normalizeCollectionBinding,
+  type CollectionBinding,
+  type CollectionDelta,
+  type CollectionPatch,
+  type SyncableCollection,
+} from './collections.ts';
+import {
+  applyRemoteStatePatch,
+  enqueueSetOrDelete,
+  enqueueStoreDiff,
+  materializePendingPatches,
+  type PendingOp,
+} from './patch_ops.ts';
 import { registerInstrumentation } from '../core/instrumentation.ts';
 import {
   AtomNode,
@@ -10,7 +26,6 @@ import {
   resolveDepNode,
   resolveScope,
   scheduleFlushHook,
-  writeSignalBase,
   type LiftedWritableSignal,
 } from '../core/internal.ts';
 import type { ReactiveScope, Unsubscribe, WritableSignal } from '../core/types.ts';
@@ -77,14 +92,21 @@ export class ReplayLog {
     return this._entries.length;
   }
 
-  append(txId: string, patches: readonly StatePatch[]): PatchFrame {
+  append(
+    txId: string,
+    patches: readonly StatePatch[],
+    collections?: readonly CollectionPatch[],
+  ): PatchFrame {
     const seq = ++this._headSeq;
     const frame: PatchFrame = {
       v: WIRE_PROTOCOL_VERSION,
       type: 'patch',
       seq,
       txId,
-      patches: patches.map((p) => ({ ...p })),
+      ...(patches.length > 0 ? { patches: patches.map((p) => ({ ...p })) } : {}),
+      ...(collections && collections.length > 0
+        ? { collections: collections.map((c) => ({ ...c })) }
+        : {}),
     };
     this._entries.push(frame);
     if (this._entries.length > this.maxEntries) {
@@ -124,6 +146,7 @@ export interface SendOptimisticResult {
 export interface AckOptions {
   seq?: WireSeq;
   patches?: readonly StatePatch[];
+  collections?: readonly CollectionPatch[];
 }
 
 export interface NackOptions {
@@ -148,6 +171,8 @@ export interface WireSessionOptions {
   capabilities?: readonly WireCapability[];
   autoHandshake?: boolean;
   atoms?: Record<string, WritableSignal<any>>;
+  collections?: Record<string, SyncableCollection | CollectionBinding>;
+  fieldDeltas?: boolean;
   filter?: (key: string) => boolean;
   createTxId?: () => string;
   historySize?: number;
@@ -156,6 +181,7 @@ export interface WireSessionOptions {
   maxGapBuffer?: number;
   heartbeatMs?: number;
   heartbeatTimeoutMs?: number;
+  onDelete?: (key: string) => void;
   onReady?: (capabilities: readonly WireCapability[], headSeq: number) => void;
   onGap?: (expectedSeq: number, receivedSeq: number) => void;
   onProtocolError?: (frame: ErrorFrame) => void;
@@ -174,6 +200,7 @@ export interface WireSessionHandle {
   resume(afterSeq?: WireSeq): void;
   ping(): void;
   sendSnapshot(): void;
+  deleteKey(key: string): void;
   bindOptimistic(
     txId: string,
     layer: OptimisticLayerLike,
@@ -199,7 +226,14 @@ interface PendingOptimisticEntry {
   onNack?: (frame: NackFrame) => void;
 }
 
-const DEFAULT_CAPABILITIES: readonly WireCapability[] = ['ack', 'heartbeat', 'resume'];
+const DEFAULT_CAPABILITIES: readonly WireCapability[] = [
+  'ack',
+  'collections',
+  'fields',
+  'heartbeat',
+  'resume',
+  'tombstone',
+];
 
 function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
   const keyed = sc._keyed;
@@ -270,7 +304,16 @@ export function createWireSession(
   let disposed = false;
   let applyingRemote = false;
 
-  const pending = new Map<string, unknown>();
+  const pending = new Map<string, PendingOp>();
+  const pendingCollections = new Map<string, CollectionDelta[]>();
+  const collectionBindings = new Map<string, CollectionBinding>();
+  if (opts?.collections) {
+    for (const [name, entry] of Object.entries(opts.collections)) {
+      collectionBindings.set(name, normalizeCollectionBinding(entry));
+    }
+  }
+  const useFieldDeltas = (): boolean =>
+    opts?.fieldDeltas !== undefined ? opts.fieldDeltas : negotiated.includes('fields');
   const history = new TransactionHistory(opts?.historySize);
   const gapBuffer = new Map<number, PatchFrame>();
   const pendingOptimistic = new Map<string, PendingOptimisticEntry>();
@@ -346,21 +389,27 @@ export function createWireSession(
     (heartbeatTimer as { unref?: () => void }).unref?.();
   };
 
-  const applyPatches = (patches: readonly StatePatch[]): void => {
-    if (!patches.length) return;
+  const applyPatches = (
+    patches?: readonly StatePatch[],
+    collections?: readonly CollectionPatch[],
+  ): void => {
+    if (!patches?.length && !collections?.length) return;
     sc._batchDepth++;
     applyingRemote = true;
     try {
-      for (const patch of patches) {
-        const key = patch.key;
-        if (filter && !filter(key)) continue;
-        const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
-        if (target) {
-          const hyd = sc._hydrated;
-          if (hyd?.delete(key) && !hyd.size) sc._hydrated = undefined;
-          writeSignalBase(sc, target, patch.value);
-        } else {
-          (sc._hydrated ??= new Map()).set(key, patch.value);
+      if (patches) {
+        for (const patch of patches) {
+          const key = patch.key;
+          if (filter && !filter(key)) continue;
+          const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
+          applyRemoteStatePatch(sc, patch, target, opts?.onDelete);
+        }
+      }
+      if (collections) {
+        for (const cp of collections) {
+          if (filter && !filter(cp.collection)) continue;
+          const binding = collectionBindings.get(cp.collection);
+          if (binding) applyCollectionPatchToBinding(binding, cp);
         }
       }
     } finally {
@@ -370,12 +419,23 @@ export function createWireSession(
   };
 
   const applyPatchFrame = (frame: PatchFrame): void => {
-    const accepted = history.accept(frame.patches);
-    if (accepted.length) {
+    const rawPatches = frame.patches ?? [];
+    const rawCols = frame.collections ?? [];
+    const acceptedPatches = rawPatches.length ? history.accept(rawPatches) : [];
+    const acceptedCols = rawCols.filter(
+      ({ txId }) => !history.sent.has(txId) && !history.received.has(txId),
+    );
+    if (acceptedCols.length) {
+      for (const txId of new Set(acceptedCols.map((c) => c.txId))) {
+        remember(history.received, txId, history.limit);
+      }
+    }
+    if (acceptedPatches.length || acceptedCols.length) {
       try {
-        applyPatches(accepted);
+        applyPatches(acceptedPatches, acceptedCols);
       } catch (err) {
-        for (const p of accepted) history.received.delete(p.txId);
+        for (const p of acceptedPatches) history.received.delete(p.txId);
+        for (const c of acceptedCols) history.received.delete(c.txId);
         throw err;
       }
     }
@@ -400,16 +460,42 @@ export function createWireSession(
   };
 
   const flushPending = (): void => {
-    if (disposed || pending.size === 0) return;
+    if (disposed || (pending.size === 0 && pendingCollections.size === 0)) return;
     const txId = mkTxId();
-    remember(history.sent, txId, history.limit);
-    const patches: StatePatch[] = [];
-    for (const [key, value] of pending) patches.push({ key, value, origin: 'local', txId });
+    const patches = materializePendingPatches(pending, txId);
     pending.clear();
 
+    const colPatches: CollectionPatch[] = [];
+    for (const [name, rawDeltas] of pendingCollections) {
+      const binding = collectionBindings.get(name);
+      const coalesced = coalesceCollectionDeltas(rawDeltas, binding?.getId);
+      for (let i = 0; i < coalesced.length; i++) {
+        const d = coalesced[i]!;
+        if (d.op === 'clear') {
+          colPatches.push({ collection: name, op: 'clear', origin: 'local', txId });
+        } else if (d.op === 'upsert') {
+          const item = binding?.encodeItem ? binding.encodeItem(d.item) : d.item;
+          colPatches.push({ collection: name, op: 'upsert', item, origin: 'local', txId });
+        } else {
+          const id = binding?.encodeId ? binding.encodeId(d.id) : d.id;
+          colPatches.push({ collection: name, op: 'delete', id, origin: 'local', txId });
+        }
+      }
+    }
+    pendingCollections.clear();
+
+    if (patches.length === 0 && colPatches.length === 0) return;
+    remember(history.sent, txId, history.limit);
+
     const frame: PatchFrame = opts?.replayLog
-      ? opts.replayLog.append(txId, patches)
-      : { v: WIRE_PROTOCOL_VERSION, type: 'patch', txId, patches };
+      ? opts.replayLog.append(txId, patches, colPatches)
+      : {
+          v: WIRE_PROTOCOL_VERSION,
+          type: 'patch',
+          txId,
+          ...(patches.length > 0 ? { patches } : {}),
+          ...(colPatches.length > 0 ? { collections: colPatches } : {}),
+        };
     if (frame.seq !== undefined && Number(frame.seq) > lastAppliedSeq) {
       lastAppliedSeq = Number(frame.seq);
     }
@@ -418,7 +504,10 @@ export function createWireSession(
 
   const enqueueKey = (key: string, value: unknown): void => {
     if (filter !== undefined && !filter(key)) return;
-    pending.set(key, value);
+    if (sc._tombstones !== undefined && value !== undefined) {
+      if (sc._tombstones.delete(key) && sc._tombstones.size === 0) sc._tombstones = undefined;
+    }
+    enqueueSetOrDelete(pending, key, value);
     scheduleFlushHook(sc, flushPending);
   };
 
@@ -441,13 +530,51 @@ export function createWireSession(
     }
   };
 
-  const onLocal = (t: object, p: unknown, n: unknown): void => {
+  const onLocalWrite = (t: object, p: unknown, n: unknown): void => {
     if (disposed || applyingRemote || sc._hydrating) return;
     const key = explicitByTarget?.get(t) ?? findSignalKey(sc, t);
     if (key !== undefined) enqueueKey(key, n);
     emitDerived(t, p, n);
   };
-  const unsubInst = registerInstrumentation(sc, { onWrite: onLocal, onStoreWrite: onLocal });
+  const onLocalStoreWrite = (t: object, p: unknown, n: unknown): void => {
+    if (disposed || applyingRemote || sc._hydrating) return;
+    const key = explicitByTarget?.get(t) ?? findSignalKey(sc, t);
+    if (key !== undefined) {
+      if (useFieldDeltas()) {
+        if (filter === undefined || filter(key)) {
+          if (sc._tombstones !== undefined) {
+            if (sc._tombstones.delete(key) && sc._tombstones.size === 0) sc._tombstones = undefined;
+          }
+          if (enqueueStoreDiff(pending, key, p, n)) {
+            scheduleFlushHook(sc, flushPending);
+          }
+        }
+      } else {
+        enqueueKey(key, n);
+      }
+    }
+    emitDerived(t, p, n);
+  };
+  const unsubInst = registerInstrumentation(sc, {
+    onWrite: onLocalWrite,
+    onStoreWrite: onLocalStoreWrite,
+  });
+
+  const colUnsubs: Unsubscribe[] = [];
+  for (const [name, binding] of collectionBindings) {
+    if (binding.collection.subscribeChanges) {
+      colUnsubs.push(
+        binding.collection.subscribeChanges((changes) => {
+          if (disposed || applyingRemote || sc._hydrating) return;
+          if (filter !== undefined && !filter(name)) return;
+          let list = pendingCollections.get(name);
+          if (!list) pendingCollections.set(name, (list = []));
+          for (let i = 0; i < changes.length; i++) list.push(changes[i]!);
+          scheduleFlushHook(sc, flushPending);
+        }),
+      );
+    }
+  }
 
   const sendSnapshotFrame = (): void => {
     const seq = opts?.replayLog ? opts.replayLog.headSeq : lastAppliedSeq;
@@ -459,11 +586,28 @@ export function createWireSession(
         if (filter(k)) stateSnap[k] = v;
       }
     }
+    let collectionsSnap: Record<string, unknown[]> | undefined;
+    if (collectionBindings.size > 0) {
+      collectionsSnap = {};
+      for (const [name, binding] of collectionBindings) {
+        if (filter && !filter(name)) continue;
+        if (binding.collection.values) {
+          const rows: unknown[] = [];
+          for (const item of binding.collection.values()) {
+            rows.push(binding.encodeItem ? binding.encodeItem(item) : item);
+          }
+          collectionsSnap[name] = rows;
+        }
+      }
+    }
     sendFrame({
       v: WIRE_PROTOCOL_VERSION,
       type: 'snapshot',
       seq,
       state: stateSnap,
+      ...(collectionsSnap !== undefined && Object.keys(collectionsSnap).length > 0
+        ? { collections: collectionsSnap }
+        : {}),
     });
   };
 
@@ -576,6 +720,23 @@ export function createWireSession(
         applyingRemote = true;
         try {
           hydrate(sc, frame.state);
+          if (frame.collections) {
+            sc._batchDepth++;
+            try {
+              for (const [name, rows] of Object.entries(frame.collections)) {
+                if (filter && !filter(name)) continue;
+                const binding = collectionBindings.get(name);
+                if (!binding) continue;
+                binding.collection.clear();
+                for (let i = 0; i < rows.length; i++) {
+                  const item = binding.decodeItem ? binding.decodeItem(rows[i]) : rows[i];
+                  binding.collection.upsert(item);
+                }
+              }
+            } finally {
+              endBatch(sc);
+            }
+          }
         } finally {
           applyingRemote = false;
         }
@@ -600,26 +761,35 @@ export function createWireSession(
         if (frame.seq !== undefined && Number(frame.seq) === lastAppliedSeq + 1) {
           lastAppliedSeq = Number(frame.seq);
         }
+        const patches = frame.patches;
+        const cols = frame.collections;
+        const applyAckPayloads = (): void => {
+          const acceptedP = patches && patches.length > 0 ? history.accept(patches) : [];
+          const acceptedC =
+            cols && cols.length > 0
+              ? cols.filter(({ txId }) => !history.sent.has(txId) && !history.received.has(txId))
+              : [];
+          if (acceptedC.length) {
+            for (const txId of new Set(acceptedC.map((c) => c.txId))) {
+              remember(history.received, txId, history.limit);
+            }
+          }
+          if (acceptedP.length || acceptedC.length) applyPatches(acceptedP, acceptedC);
+        };
         if (entry) {
-          const patches = frame.patches;
           if (entry.layer.active) {
-            if (patches && patches.length > 0) {
-              entry.layer.settle(() => {
-                const accepted = history.accept(patches);
-                if (accepted.length) applyPatches(accepted);
-              });
+            if ((patches && patches.length > 0) || (cols && cols.length > 0)) {
+              entry.layer.settle(applyAckPayloads);
             } else {
               entry.layer.settle();
             }
-          } else if (patches && patches.length > 0) {
-            const accepted = history.accept(patches);
-            if (accepted.length) applyPatches(accepted);
+          } else {
+            applyAckPayloads();
           }
           entry.onAck?.(frame);
           entry.resolve(frame);
-        } else if (frame.patches && frame.patches.length > 0) {
-          const accepted = history.accept(frame.patches);
-          if (accepted.length) applyPatches(accepted);
+        } else {
+          applyAckPayloads();
         }
         drainGapBuffer();
         break;
@@ -714,9 +884,11 @@ export function createWireSession(
     clearHeartbeatTimers();
     unregScope();
     pending.clear();
+    pendingCollections.clear();
     gapBuffer.clear();
     sc._flushHooks?.delete(flushPending);
     unsubInst();
+    for (const u of colUnsubs) u();
     unsubRemote();
     for (const [txId, entry] of pendingOptimistic) {
       pendingOptimistic.delete(txId);
@@ -748,7 +920,9 @@ export function createWireSession(
       return lastRttMs;
     },
     get pendingCount(): number {
-      return pending.size;
+      let colCount = 0;
+      for (const list of pendingCollections.values()) colCount += list.length;
+      return pending.size + colCount;
     },
     handshake: doHandshake,
     resume(afterSeq?: WireSeq): void {
@@ -765,6 +939,15 @@ export function createWireSession(
     },
     ping: sendPing,
     sendSnapshot: sendSnapshotFrame,
+    deleteKey(key: string): void {
+      if (disposed) return;
+      if (filter !== undefined && !filter(key)) return;
+      const hyd = sc._hydrated;
+      if (hyd !== undefined && hyd.delete(key) && hyd.size === 0) sc._hydrated = undefined;
+      (sc._tombstones ??= new Set()).add(key);
+      pending.set(key, { kind: 'delete' });
+      scheduleFlushHook(sc, flushPending);
+    },
     bindOptimistic(
       txId: string,
       layer: OptimisticLayerLike,
@@ -827,6 +1010,7 @@ export function createWireSession(
         txId,
         ...(ackOpts?.seq !== undefined ? { seq: ackOpts.seq } : {}),
         ...(ackOpts?.patches !== undefined ? { patches: ackOpts.patches } : {}),
+        ...(ackOpts?.collections !== undefined ? { collections: ackOpts.collections } : {}),
       });
     },
     nack(txId: string, code: WireErrorCode, nackOpts?: NackOptions): void {

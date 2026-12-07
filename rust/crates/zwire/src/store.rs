@@ -1,14 +1,29 @@
 //! Fine-grained reactive key-value stores and mutable-draft projections (`#![no_std]`).
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
 
-use zwire_core::{Atom, Computed, EvalContext, HookGuard, Scope, Signal};
+use zwire_core::internal::alloc_token;
+use zwire_core::{Atom, CleanupFn, Computed, EvalContext, HookGuard, Scope, Signal};
+
+/// Per-key change emitted by [`MapStore::subscribe_changes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapStoreChange<K, V> {
+    /// A key was inserted or updated.
+    Set(K, V),
+    /// A key was removed.
+    Delete(K),
+}
+
+type MapChangeListener<K, V> = (u64, Rc<dyn Fn(&MapStoreChange<K, V>)>);
 
 struct MapStoreInner<K: Ord + 'static, V: 'static> {
     values: BTreeMap<K, V>,
     fields: BTreeMap<K, (Atom<Option<V>>, HookGuard)>,
+    listeners: Vec<MapChangeListener<K, V>>,
 }
 
 /// Fine-grained reactive key-value map backed by lazy per-key [`Atom<Option<V>>`] handles.
@@ -56,6 +71,7 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
             inner: Rc::new(RefCell::new(MapStoreInner {
                 values: BTreeMap::new(),
                 fields: BTreeMap::new(),
+                listeners: Vec::new(),
             })),
         }
     }
@@ -70,6 +86,7 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
             inner: Rc::new(RefCell::new(MapStoreInner {
                 values,
                 fields: BTreeMap::new(),
+                listeners: Vec::new(),
             })),
         }
     }
@@ -126,20 +143,62 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
         self.inner.borrow().values.get(key).cloned()
     }
 
+    /// Subscribes to per-key `Set`/`Delete` mutations (invoked outside internal `RefCell` borrows).
+    pub fn subscribe_changes(
+        &self,
+        listener: impl Fn(&MapStoreChange<K, V>) + 'static,
+    ) -> CleanupFn {
+        let token = alloc_token(&self.scope);
+        self.inner
+            .borrow_mut()
+            .listeners
+            .push((token, Rc::new(listener)));
+        let weak = Rc::downgrade(&self.inner);
+        Box::new(move || {
+            if let Some(rc) = weak.upgrade() {
+                rc.borrow_mut().listeners.retain(|(id, _)| *id != token);
+            }
+        })
+    }
+
+    fn emit_change(&self, change: &MapStoreChange<K, V>) {
+        let listeners: Vec<Rc<dyn Fn(&MapStoreChange<K, V>)>> = {
+            let inner = self.inner.borrow();
+            if inner.listeners.is_empty() {
+                return;
+            }
+            inner
+                .listeners
+                .iter()
+                .map(|(_, cb)| Rc::clone(cb))
+                .collect()
+        };
+        for cb in listeners {
+            cb(change);
+        }
+    }
+
     /// Inserts or updates `key` with `value`, notifying only subscribers of `key` and length.
     pub fn set_key(&self, key: K, value: V) {
-        let (field_atom, new_len) = {
+        let (field_atom, new_len, changed) = {
             let mut inner = self.inner.borrow_mut();
-            let atom = inner.fields.get(&key).map(|(a, _)| *a);
-            inner.values.insert(key, value.clone());
-            (atom, inner.values.len())
-        };
-        self.scope.batch(|| {
-            if let Some(atom) = field_atom {
-                self.scope.set(atom, Some(value));
+            let same = inner.values.get(&key).is_some_and(|v| v == &value);
+            if same {
+                return;
             }
-            self.scope.set(self.len_atom, new_len);
-        });
+            let atom = inner.fields.get(&key).map(|(a, _)| *a);
+            inner.values.insert(key.clone(), value.clone());
+            (atom, inner.values.len(), true)
+        };
+        if changed {
+            self.scope.batch(|| {
+                if let Some(atom) = field_atom {
+                    self.scope.set(atom, Some(value.clone()));
+                }
+                self.scope.set(self.len_atom, new_len);
+            });
+            self.emit_change(&MapStoreChange::Set(key, value));
+        }
     }
 
     /// Removes `key` from the map, returning its previous value if present and notifying any
@@ -158,6 +217,7 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
                 }
                 self.scope.set(self.len_atom, new_len);
             });
+            self.emit_change(&MapStoreChange::Delete(key.clone()));
         }
         removed
     }

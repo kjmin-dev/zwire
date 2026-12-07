@@ -458,6 +458,23 @@ class ObjectStoreImpl<T extends Record<string, any>>
     return patchKeyOnObj(prev, key, val);
   }
 
+  _applyFields(fields?: Record<string, unknown>, deletes?: readonly string[]): void {
+    runBatch(this._sc, () => {
+      if (deletes !== undefined) {
+        for (let i = 0; i < deletes.length; i++) {
+          writeStoreKey(this, deletes[i]! as keyof T, undefined, true);
+        }
+      }
+      if (fields !== undefined) {
+        const keys = Object.keys(fields);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i]!;
+          writeStoreKey(this, k as keyof T, fields[k], false);
+        }
+      }
+    });
+  }
+
   peek(): T {
     return runUntracked(this._sc, () => this.get());
   }

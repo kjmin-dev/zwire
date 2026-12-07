@@ -70,14 +70,40 @@ A `HydratedState` payload is a JSON object mapping string keys to committed wire
 ]
 ```
 
-### Fields
+### Fields & Operations (`op: "set" | "delete" | "fields"`)
 
 | Field | Type | Required | Description |
 | :--- | :--- | :---: | :--- |
 | `key` | `string` | Yes | Logical signal key registered in the scope or explicit bridge map |
-| `value` | JSON value | Yes | Committed base value for `key` |
+| `op` | `"set" \| "delete" \| "fields"` | No (default `"set"`) | Operation kind. Omitted on `"set"` for byte-identical v4 wire parity |
+| `value` | JSON value | `op === "set"` | Committed base value for `key` (MUST be absent for `"delete"` and `"fields"`) |
+| `fields` | JSON object | `op === "fields"` (if `deletes` absent) | Shallow map of updated field keys to their new JSON values (allows `null` values) |
+| `deletes` | `string[]` | `op === "fields"` (if `fields` absent) | Deduplicated, lexicographically sorted array of deleted field keys |
 | `origin` | `"local" \| "remote"` | Yes | Direction of the patch relative to the emitting peer |
 | `txId` | `string` | Yes | Unique transaction identifier for batch correlation and echo suppression |
+
+- **Wire Tombstone (`op: "delete"`):** Explicitly removes `key` (tombstone), distinct from setting `value: null`. Receiving a tombstone clears any pending hydration entry, marks `key` tombstoned so `dehydrate()` omits it (whereas `value: null` is preserved in `dehydrate()`), and notifies `onDelete`. A subsequent `op: "set"` or `hydrate()` clears the tombstone and resurrects `key`.
+- **Field-Level Delta (`op: "fields"`):** Transmits only mutated (`fields`) and deleted (`deletes`) keys for `ObjectStore`, `MapStore`, or keyed `WireValue::Object` / `#[derive(WireCodec)]` structs. Within a single `batch()`, multiple field writes/deletes coalesce into one minimal `op: "fields"` patch. Unrelated field subscribers MUST NOT be notified when applying a remote `op: "fields"` patch.
+
+---
+
+## 4.5 Incremental Collection Synchronization (`CollectionPatch`)
+
+`CollectionPatch` streams row-level mutations (`"upsert"`, `"delete"`, `"clear"`) between Rust `ReactiveCollection` / `SyncReactiveCollection` / `TransactionalCollection` and TypeScript `QueryCollection` / `TransactionalCollection`:
+
+```json
+[
+  { "collection": "orders", "item": { "id": 1, "price": 100 }, "op": "upsert", "origin": "remote", "txId": "srv_1" },
+  { "collection": "orders", "id": 2, "op": "delete", "origin": "remote", "txId": "srv_1" },
+  { "collection": "orders", "op": "clear", "origin": "remote", "txId": "srv_2" }
+]
+```
+
+- `op: "upsert"` requires `item` and forbids `id`.
+- `op: "delete"` requires `id` (any `WireValue`, including safe-int decimal strings for `u64`/`i64`) and forbids `item`.
+- `op: "clear"` forbids both `item` and `id`.
+- **Per-batch coalescing:** Repeated `upsert` for the same ID retains only the latest item; `upsert` followed by `delete` emits `delete`; `clear` discards earlier mutations in the same batch and preserves mutations emitted after `clear`.
+- **Optimistic safety:** Applying remote `CollectionPatch`es updates the committed base of `TransactionalCollection`, automatically rebasing active optimistic overlays without echo.
 
 ### Behavioral Invariants
 
@@ -113,10 +139,10 @@ Capability negotiation computes the deterministic lexicographically sorted set i
 | :--- | :--- | :--- | :--- |
 | `"hello"` | `v`, `type`, `peerId`, `capabilities` | `afterSeq`, `sessionId` | Initiates handshake and optional immediate resume from `afterSeq` |
 | `"welcome"` | `v`, `type`, `peerId`, `capabilities`, `seq` | `sessionId`, `heartbeatMs`, `resumed` | Confirms negotiated capabilities and authoritative head LSN `seq` |
-| `"patch"` | `v`, `type`, `txId`, `patches` | `seq`, `requiresAck` | Incremental `StatePatch[]` batch with optional monotonic LSN `seq` |
-| `"snapshot"` | `v`, `type`, `seq`, `state` | — | Full committed `HydratedState` resync at LSN `seq` |
+| `"patch"` | `v`, `type`, `txId` | `seq`, `patches`, `collections`, `requiresAck` | Incremental `StatePatch[]` and/or `CollectionPatch[]` batch with optional monotonic LSN `seq` |
+| `"snapshot"` | `v`, `type`, `seq`, `state` | `collections` | Full committed `HydratedState` (+ optional collection row snapshots) resync at LSN `seq` |
 | `"resume"` | `v`, `type`, `afterSeq` | `sessionId` | Requests replay of all sequenced frames with `seq > afterSeq` |
-| `"ack"` | `v`, `type`, `txId` | `seq`, `patches` | Confirms `txId`, atomically settling bound `OptimisticLayer` (with optional authoritative `patches`) |
+| `"ack"` | `v`, `type`, `txId` | `seq`, `patches`, `collections` | Confirms `txId`, atomically settling bound `OptimisticLayer` (with optional authoritative `patches`/`collections`) |
 | `"nack"` | `v`, `type`, `txId`, `code` | `reason`, `seq`, `retryable`, `patches` | Rejects `txId`, reverting bound `OptimisticLayer` and applying optional corrective `patches` |
 | `"ping"` | `v`, `type` | `ts`, `seq` | Heartbeat probe; receiver MUST reply with `pong` echoing `ts` |
 | `"pong"` | `v`, `type` | `ts`, `seq` | Heartbeat response echoing `ping.ts` for RTT measurement |

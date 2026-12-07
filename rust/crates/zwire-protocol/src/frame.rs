@@ -8,6 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::collection::CollectionPatch;
 use crate::ssr::HydratedState;
 use crate::sync_bridge::StatePatch;
 use crate::wire::{JsonError, WireCodec, WireError, WireValue};
@@ -186,7 +187,7 @@ pub enum WireFrame {
         /// Whether `hello.after_seq` was served via incremental replay (`true`) or requires snapshot (`false`).
         resumed: Option<bool>,
     },
-    /// Incremental state patch batch with optional monotonic LSN.
+    /// Incremental state/collection patch batch with optional monotonic LSN.
     Patch {
         /// Transaction identifier for correlation and echo suppression.
         tx_id: String,
@@ -194,6 +195,8 @@ pub enum WireFrame {
         seq: Option<u64>,
         /// State patches in this transaction.
         patches: Vec<StatePatch>,
+        /// Incremental collection patches in this transaction.
+        collections: Vec<CollectionPatch>,
         /// Optional hint requesting explicit `ack`/`nack`.
         requires_ack: Option<bool>,
     },
@@ -203,6 +206,8 @@ pub enum WireFrame {
         seq: u64,
         /// Committed `HydratedState` map.
         state: HydratedState,
+        /// Optional committed collection row snapshots keyed by collection name.
+        collections: BTreeMap<String, Vec<WireValue>>,
     },
     /// Request to replay all sequenced frames with `seq > after_seq`.
     Resume {
@@ -219,6 +224,8 @@ pub enum WireFrame {
         seq: Option<u64>,
         /// Optional authoritative patches applied atomically during optimistic settlement.
         patches: Option<Vec<StatePatch>>,
+        /// Optional authoritative collection patches applied atomically during settlement.
+        collections: Option<Vec<CollectionPatch>>,
     },
     /// Authoritative rejection of a client transaction, triggering optimistic revert.
     Nack {
@@ -440,6 +447,21 @@ fn patches_to_wire(patches: &[StatePatch]) -> WireValue {
     WireValue::Array(patches.iter().map(StatePatch::to_wire).collect())
 }
 
+fn parse_collection_patches_array(val: &WireValue) -> Result<Vec<CollectionPatch>, WireError> {
+    let arr = val.as_array().ok_or(WireError::TypeMismatch {
+        expected: "CollectionPatch array",
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(CollectionPatch::from_wire(item)?);
+    }
+    Ok(out)
+}
+
+fn collection_patches_to_wire(patches: &[CollectionPatch]) -> WireValue {
+    WireValue::Array(patches.iter().map(CollectionPatch::to_wire).collect())
+}
+
 impl WireFrame {
     /// Encodes this frame as a deterministic [`WireValue::Object`].
     pub fn to_wire(&self) -> WireValue {
@@ -491,6 +513,7 @@ impl WireFrame {
                 tx_id,
                 seq,
                 patches,
+                collections,
                 requires_ack,
             } => {
                 map.insert("type".to_owned(), WireValue::String("patch".to_owned()));
@@ -498,15 +521,34 @@ impl WireFrame {
                 if let Some(s) = seq {
                     map.insert("seq".to_owned(), s.to_wire());
                 }
-                map.insert("patches".to_owned(), patches_to_wire(patches));
+                if !patches.is_empty() || collections.is_empty() {
+                    map.insert("patches".to_owned(), patches_to_wire(patches));
+                }
+                if !collections.is_empty() {
+                    map.insert(
+                        "collections".to_owned(),
+                        collection_patches_to_wire(collections),
+                    );
+                }
                 if let Some(req) = requires_ack {
                     map.insert("requiresAck".to_owned(), WireValue::Bool(*req));
                 }
             }
-            Self::Snapshot { seq, state } => {
+            Self::Snapshot {
+                seq,
+                state,
+                collections,
+            } => {
                 map.insert("type".to_owned(), WireValue::String("snapshot".to_owned()));
                 map.insert("seq".to_owned(), seq.to_wire());
                 map.insert("state".to_owned(), WireValue::Object(state.clone()));
+                if !collections.is_empty() {
+                    let cols_obj = collections
+                        .iter()
+                        .map(|(k, rows)| (k.clone(), WireValue::Array(rows.clone())))
+                        .collect();
+                    map.insert("collections".to_owned(), WireValue::Object(cols_obj));
+                }
             }
             Self::Resume {
                 after_seq,
@@ -522,6 +564,7 @@ impl WireFrame {
                 tx_id,
                 seq,
                 patches,
+                collections,
             } => {
                 map.insert("type".to_owned(), WireValue::String("ack".to_owned()));
                 map.insert("txId".to_owned(), WireValue::String(tx_id.clone()));
@@ -530,6 +573,9 @@ impl WireFrame {
                 }
                 if let Some(ps) = patches {
                     map.insert("patches".to_owned(), patches_to_wire(ps));
+                }
+                if let Some(cs) = collections {
+                    map.insert("collections".to_owned(), collection_patches_to_wire(cs));
                 }
             }
             Self::Nack {
@@ -664,28 +710,63 @@ impl WireFrame {
                 })
             }
             "patch" => {
-                check_allowed_keys(obj, &["v", "type", "txId", "seq", "patches", "requiresAck"])?;
-                let patches_val = obj
-                    .get("patches")
-                    .ok_or(WireError::MissingField("patches"))?;
+                check_allowed_keys(
+                    obj,
+                    &[
+                        "v",
+                        "type",
+                        "txId",
+                        "seq",
+                        "patches",
+                        "collections",
+                        "requiresAck",
+                    ],
+                )?;
+                let has_patches = obj.contains_key("patches");
+                let has_cols = obj.contains_key("collections");
+                if !has_patches && !has_cols {
+                    return Err(WireError::MissingField("patches"));
+                }
+                let patches = match obj.get("patches") {
+                    Some(v) => parse_patches_array(v)?,
+                    None => Vec::new(),
+                };
+                let collections = match obj.get("collections") {
+                    Some(v) => parse_collection_patches_array(v)?,
+                    None => Vec::new(),
+                };
                 Ok(Self::Patch {
                     tx_id: req_non_empty_str(obj, "txId")?,
                     seq: opt_u64(obj, "seq")?,
-                    patches: parse_patches_array(patches_val)?,
+                    patches,
+                    collections,
                     requires_ack: opt_bool(obj, "requiresAck")?,
                 })
             }
             "snapshot" => {
-                check_allowed_keys(obj, &["v", "type", "seq", "state"])?;
+                check_allowed_keys(obj, &["v", "type", "seq", "state", "collections"])?;
                 let state = obj
                     .get("state")
                     .ok_or(WireError::MissingField("state"))?
                     .as_object()
                     .ok_or(WireError::TypeMismatch { expected: "Object" })?
                     .clone();
+                let mut collections = BTreeMap::new();
+                if let Some(cols_val) = obj.get("collections") {
+                    let cols_obj = cols_val.as_object().ok_or(WireError::TypeMismatch {
+                        expected: "Object map of collection snapshots",
+                    })?;
+                    for (k, v) in cols_obj {
+                        let rows = v.as_array().ok_or(WireError::TypeMismatch {
+                            expected: "Array of WireValue rows",
+                        })?;
+                        collections.insert(k.clone(), rows.to_vec());
+                    }
+                }
                 Ok(Self::Snapshot {
                     seq: req_u64(obj, "seq")?,
                     state,
+                    collections,
                 })
             }
             "resume" => {
@@ -696,15 +777,20 @@ impl WireFrame {
                 })
             }
             "ack" => {
-                check_allowed_keys(obj, &["v", "type", "txId", "seq", "patches"])?;
+                check_allowed_keys(obj, &["v", "type", "txId", "seq", "patches", "collections"])?;
                 let patches = match obj.get("patches") {
                     Some(v) => Some(parse_patches_array(v)?),
+                    None => None,
+                };
+                let collections = match obj.get("collections") {
+                    Some(v) => Some(parse_collection_patches_array(v)?),
                     None => None,
                 };
                 Ok(Self::Ack {
                     tx_id: req_non_empty_str(obj, "txId")?,
                     seq: opt_u64(obj, "seq")?,
                     patches,
+                    collections,
                 })
             }
             "nack" => {

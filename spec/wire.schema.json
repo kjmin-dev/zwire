@@ -19,31 +19,111 @@
       "type": "string",
       "enum": ["local", "remote"]
     },
+    "PatchOp": {
+      "type": "string",
+      "enum": ["set", "delete", "fields"]
+    },
     "StatePatch": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["key", "value", "origin", "txId"],
-      "properties": {
-        "key": {
-          "type": "string",
-          "minLength": 1
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "value", "origin", "txId"],
+          "properties": {
+            "key": { "type": "string", "minLength": 1 },
+            "op": { "type": "string", "const": "set" },
+            "value": { "$ref": "#/$defs/WireValue" },
+            "origin": { "$ref": "#/$defs/PatchOrigin" },
+            "txId": { "type": "string", "minLength": 1 }
+          }
         },
-        "value": {
-          "$ref": "#/$defs/WireValue"
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "op", "origin", "txId"],
+          "properties": {
+            "key": { "type": "string", "minLength": 1 },
+            "op": { "type": "string", "const": "delete" },
+            "origin": { "$ref": "#/$defs/PatchOrigin" },
+            "txId": { "type": "string", "minLength": 1 }
+          }
         },
-        "origin": {
-          "$ref": "#/$defs/PatchOrigin"
-        },
-        "txId": {
-          "type": "string",
-          "minLength": 1
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key", "op", "origin", "txId"],
+          "anyOf": [{ "required": ["fields"] }, { "required": ["deletes"] }],
+          "properties": {
+            "key": { "type": "string", "minLength": 1 },
+            "op": { "type": "string", "const": "fields" },
+            "fields": {
+              "type": "object",
+              "additionalProperties": { "$ref": "#/$defs/WireValue" }
+            },
+            "deletes": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "origin": { "$ref": "#/$defs/PatchOrigin" },
+            "txId": { "type": "string", "minLength": 1 }
+          }
         }
-      }
+      ]
     },
     "StatePatchBatch": {
       "type": "array",
       "items": {
         "$ref": "#/$defs/StatePatch"
+      }
+    },
+    "CollectionPatchOp": {
+      "type": "string",
+      "enum": ["upsert", "delete", "clear"]
+    },
+    "CollectionPatch": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["collection", "op", "item", "origin", "txId"],
+          "properties": {
+            "collection": { "type": "string", "minLength": 1 },
+            "op": { "type": "string", "const": "upsert" },
+            "item": { "$ref": "#/$defs/WireValue" },
+            "origin": { "$ref": "#/$defs/PatchOrigin" },
+            "txId": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["collection", "op", "id", "origin", "txId"],
+          "properties": {
+            "collection": { "type": "string", "minLength": 1 },
+            "op": { "type": "string", "const": "delete" },
+            "id": { "$ref": "#/$defs/WireValue" },
+            "origin": { "$ref": "#/$defs/PatchOrigin" },
+            "txId": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["collection", "op", "origin", "txId"],
+          "properties": {
+            "collection": { "type": "string", "minLength": 1 },
+            "op": { "type": "string", "const": "clear" },
+            "origin": { "$ref": "#/$defs/PatchOrigin" },
+            "txId": { "type": "string", "minLength": 1 }
+          }
+        }
+      ]
+    },
+    "CollectionPatchBatch": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CollectionPatch"
       }
     },
     "WireSeq": {
@@ -92,13 +172,14 @@
     "PatchFrame": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["v", "type", "txId", "patches"],
+      "required": ["v", "type", "txId"],
       "properties": {
         "v": { "type": "integer", "const": 5 },
         "type": { "type": "string", "const": "patch" },
         "txId": { "type": "string", "minLength": 1 },
         "seq": { "$ref": "#/$defs/WireSeq" },
         "patches": { "$ref": "#/$defs/StatePatchBatch" },
+        "collections": { "$ref": "#/$defs/CollectionPatchBatch" },
         "requiresAck": { "type": "boolean" }
       }
     },
@@ -110,7 +191,14 @@
         "v": { "type": "integer", "const": 5 },
         "type": { "type": "string", "const": "snapshot" },
         "seq": { "$ref": "#/$defs/WireSeq" },
-        "state": { "$ref": "#/$defs/HydratedState" }
+        "state": { "$ref": "#/$defs/HydratedState" },
+        "collections": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/WireValue" }
+          }
+        }
       }
     },
     "ResumeFrame": {
@@ -133,7 +221,8 @@
         "type": { "type": "string", "const": "ack" },
         "txId": { "type": "string", "minLength": 1 },
         "seq": { "$ref": "#/$defs/WireSeq" },
-        "patches": { "$ref": "#/$defs/StatePatchBatch" }
+        "patches": { "$ref": "#/$defs/StatePatchBatch" },
+        "collections": { "$ref": "#/$defs/CollectionPatchBatch" }
       }
     },
     "NackFrame": {

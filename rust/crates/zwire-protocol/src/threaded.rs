@@ -1,5 +1,5 @@
 //! Thread-safe protocol adapters backed by per-scope registries and atomic publication.
-use crate::sync_bridge::{MAX_SENT_TX_IDS, accept_transactions};
+use crate::sync_bridge::{MAX_SENT_TX_IDS, PatchOp, accept_transactions};
 use crate::{HydratedState, JsonError, PatchOrigin, StatePatch, WireCodec, WireError, WireValue};
 use alloc::{
     boxed::Box,
@@ -40,6 +40,16 @@ struct Codec {
 struct Registry {
     codecs: BTreeMap<NodeId, Codec>,
     pending: HydratedState,
+    tombstones: BTreeSet<String>,
+}
+
+/// Marks `key` as deleted (tombstoned) in a [`SyncScope`], omitting it from [`sync_dehydrate`]
+/// until a subsequent write or [`sync_hydrate`] resurrects it.
+pub fn sync_delete_keyed(scope: &SyncScope, key: &str) {
+    let reg = registry(scope);
+    let mut state = lock(&reg);
+    state.pending.remove(key);
+    state.tombstones.insert(String::from(key));
 }
 
 fn registry(scope: &SyncScope) -> Arc<Mutex<Registry>> {
@@ -149,6 +159,7 @@ pub fn sync_dehydrate(scope: &SyncScope) -> HydratedState {
         scope
             .keyed_committed_values()
             .into_iter()
+            .filter(|(key, _, _)| !state.tombstones.contains(key))
             .filter_map(|(key, id, value)| Some((key, state.codecs.get(&id)?.encode, value)))
             .collect()
     };
@@ -175,6 +186,7 @@ fn sync_hydrate_ordered(scope: &SyncScope, state: Vec<(String, WireValue)>) {
         state
             .into_iter()
             .filter_map(|(key, wire)| {
+                registry.tombstones.remove(&key);
                 if let Some(id) = scope.keyed_atom(&key)
                     && let Some(codec) = registry.codecs.get(&id).copied()
                 {
@@ -306,7 +318,7 @@ pub trait ThreadSyncAdapter: Send + Sync + 'static {
 struct History {
     sent: VecDeque<String>,
     received: VecDeque<String>,
-    inbound: VecDeque<(BTreeSet<String>, Vec<(String, WireValue)>)>,
+    inbound: VecDeque<(BTreeSet<String>, Vec<StatePatch>)>,
     applying: bool,
 }
 
@@ -323,6 +335,7 @@ pub struct ThreadSyncBridgeOptions {
     filter: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     create_tx_id: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     history_size: Option<usize>,
+    on_delete: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl fmt::Debug for ThreadSyncBridgeOptions {
@@ -331,6 +344,7 @@ impl fmt::Debug for ThreadSyncBridgeOptions {
             .field("has_filter", &self.filter.is_some())
             .field("has_tx_id_fn", &self.create_tx_id.is_some())
             .field("history_size", &self.history_size)
+            .field("has_on_delete", &self.on_delete.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -356,6 +370,12 @@ impl ThreadSyncBridgeOptions {
     /// Sets the bounded sent/received transaction ID ring-buffer size (defaults to 64).
     pub fn history_size(mut self, size: usize) -> Self {
         self.history_size = Some(size.max(1));
+        self
+    }
+
+    /// Registers a callback invoked when an inbound `op: "delete"` tombstone arrives.
+    pub fn on_delete(mut self, f: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.on_delete = Some(Arc::new(f));
         self
     }
 }
@@ -433,6 +453,7 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
     let disposed = Arc::new(AtomicBool::new(false));
     let token = scope.extension_token();
     let filter = options.filter;
+    let on_delete = options.on_delete;
     let history_limit = options.history_size.unwrap_or(MAX_SENT_TX_IDS);
     let mk_tx_id: Arc<dyn Fn() -> String + Send + Sync> =
         options.create_tx_id.unwrap_or_else(|| {
@@ -463,12 +484,12 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
                         if scope.keyed_base_version(&key, id) != Some(version) {
                             return None;
                         }
-                        Some(StatePatch {
+                        Some(StatePatch::set(
                             key,
                             value,
-                            origin: PatchOrigin::Local,
-                            tx_id: tx_id.clone(),
-                        })
+                            PatchOrigin::Local,
+                            tx_id.clone(),
+                        ))
                     })
                     .collect();
                 if patches.is_empty() {
@@ -563,12 +584,12 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
                 let mut state = lock(&history);
                 let History { sent, received, .. } = &mut *state;
                 let accepted = accept_transactions(received, sent, patches);
-                let writes: Vec<(String, WireValue)> = patches
+                let writes: Vec<StatePatch> = patches
                     .iter()
                     .filter(|p| {
                         accepted.contains(&p.tx_id) && filter.as_ref().is_none_or(|f| f(&p.key))
                     })
-                    .map(|p| (p.key.clone(), p.value.clone()))
+                    .cloned()
                     .collect();
                 if writes.is_empty() {
                     return;
@@ -595,7 +616,54 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
                 }
                 if let Err(payload) =
                     std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                        sync_hydrate_ordered(&sc, batch);
+                        let mut sets: Vec<(String, WireValue)> = Vec::new();
+                        let mut deletes: Vec<String> = Vec::new();
+                        let reg = registry(&sc);
+                        for patch in batch {
+                            match patch.op {
+                                PatchOp::Set => sets.push((patch.key, patch.value)),
+                                PatchOp::Delete => {
+                                    sync_delete_keyed(&sc, &patch.key);
+                                    deletes.push(patch.key);
+                                }
+                                PatchOp::Fields => {
+                                    let merged = {
+                                        let mut r = lock(&reg);
+                                        r.tombstones.remove(&patch.key);
+                                        let mut map = if let Some(id) = sc.keyed_atom(&patch.key)
+                                            && let Some(codec) = r.codecs.get(&id).copied()
+                                            && let Ok(snap) = sc.atom_snapshot(id)
+                                        {
+                                            match (codec.encode)(snap.committed()) {
+                                                WireValue::Object(m) => m,
+                                                _ => BTreeMap::new(),
+                                            }
+                                        } else {
+                                            match r.pending.get(&patch.key) {
+                                                Some(WireValue::Object(m)) => m.clone(),
+                                                _ => BTreeMap::new(),
+                                            }
+                                        };
+                                        for dk in &patch.deletes {
+                                            map.remove(dk);
+                                        }
+                                        for (fk, fv) in &patch.fields {
+                                            map.insert(fk.clone(), fv.clone());
+                                        }
+                                        WireValue::Object(map)
+                                    };
+                                    sets.push((patch.key, merged));
+                                }
+                            }
+                        }
+                        if !sets.is_empty() {
+                            sync_hydrate_ordered(&sc, sets);
+                        }
+                        if let Some(cb) = &on_delete {
+                            for key in deletes {
+                                cb(&key);
+                            }
+                        }
                     }))
                 {
                     lock(&history).received.retain(|id| !accepted.contains(id));

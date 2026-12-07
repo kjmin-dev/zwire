@@ -197,7 +197,23 @@
     "[{\"key\":\"a\",\"origin\":\"local\",\"txId\":\"t1\",\"value\":1,\"extra\":true}]",
     "[{\"key\":\"\",\"origin\":\"local\",\"txId\":\"t1\",\"value\":1}]",
     "[{\"key\":\"a\",\"origin\":\"local\",\"txId\":\"\",\"value\":1}]",
-    "[{\"key\":\"a\",\"origin\":\"peer\",\"txId\":\"t1\",\"value\":1}]"
+    "[{\"key\":\"a\",\"origin\":\"peer\",\"txId\":\"t1\",\"value\":1}]",
+    "[{\"key\":\"a\",\"op\":\"delete\",\"origin\":\"local\",\"txId\":\"t1\",\"value\":null}]",
+    "[{\"key\":\"a\",\"op\":\"fields\",\"origin\":\"local\",\"txId\":\"t1\"}]",
+    "[{\"key\":\"a\",\"op\":\"fields\",\"origin\":\"local\",\"txId\":\"t1\",\"value\":{}}]",
+    "[{\"key\":\"a\",\"op\":\"unknown\",\"origin\":\"local\",\"txId\":\"t1\",\"value\":1}]"
+  ],
+  "v5DeltaFixtures": {
+    "deletePatchJson": "[{\"key\":\"session\",\"op\":\"delete\",\"origin\":\"remote\",\"txId\":\"srv_del_1\"}]",
+    "fieldsPatchJson": "[{\"deletes\":[\"nickname\"],\"fields\":{\"bio\":null,\"score\":42},\"key\":\"profile\",\"op\":\"fields\",\"origin\":\"local\",\"txId\":\"cli_f_1\"}]",
+    "collectionPatchesJson": "[{\"collection\":\"orders\",\"item\":{\"id\":1,\"price\":100},\"op\":\"upsert\",\"origin\":\"remote\",\"txId\":\"srv_c_1\"},{\"collection\":\"orders\",\"id\":2,\"op\":\"delete\",\"origin\":\"remote\",\"txId\":\"srv_c_1\"},{\"collection\":\"orders\",\"op\":\"clear\",\"origin\":\"remote\",\"txId\":\"srv_c_2\"}]"
+  },
+  "invalidCollectionPatches": [
+    "[{\"collection\":\"\",\"op\":\"clear\",\"origin\":\"local\",\"txId\":\"t1\"}]",
+    "[{\"collection\":\"orders\",\"op\":\"upsert\",\"origin\":\"local\",\"txId\":\"t1\"}]",
+    "[{\"collection\":\"orders\",\"op\":\"delete\",\"origin\":\"local\",\"txId\":\"t1\"}]",
+    "[{\"collection\":\"orders\",\"op\":\"clear\",\"id\":1,\"origin\":\"local\",\"txId\":\"t1\"}]",
+    "[{\"collection\":\"orders\",\"op\":\"upsert\",\"item\":{},\"id\":1,\"origin\":\"local\",\"txId\":\"t1\"}]"
   ],
   "v5WireFixtures": {
     "hello": "{\"afterSeq\":0,\"capabilities\":[\"ack\",\"heartbeat\",\"resume\"],\"peerId\":\"cli_1\",\"type\":\"hello\",\"v\":5}",

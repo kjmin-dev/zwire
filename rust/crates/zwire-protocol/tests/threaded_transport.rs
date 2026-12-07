@@ -140,12 +140,12 @@ struct Inbound(Arc<Mutex<Option<Deliver>>>);
 impl Inbound {
     fn deliver(&self, value: i64) {
         let callback = self.0.lock().unwrap().clone().unwrap();
-        callback(&[StatePatch {
-            key: String::from("n"),
-            value: WireValue::Int(value),
-            origin: PatchOrigin::Remote,
-            tx_id: format!("r{value}"),
-        }]);
+        callback(&[StatePatch::set(
+            "n",
+            WireValue::Int(value),
+            PatchOrigin::Remote,
+            format!("r{value}"),
+        )]);
     }
 }
 

@@ -1,5 +1,6 @@
 import type { HydratedState } from './ssr.ts';
 import type { StatePatch } from './index.ts';
+import { decodeCollectionPatches, type CollectionPatch } from './collections.ts';
 import { decodePatches } from './transports/wire.ts';
 import { encode } from './wire.ts';
 
@@ -52,7 +53,8 @@ export interface PatchFrame {
   readonly type: 'patch';
   readonly txId: string;
   readonly seq?: WireSeq;
-  readonly patches: readonly StatePatch[];
+  readonly patches?: readonly StatePatch[];
+  readonly collections?: readonly CollectionPatch[];
   readonly requiresAck?: boolean;
 }
 
@@ -61,6 +63,7 @@ export interface SnapshotFrame {
   readonly type: 'snapshot';
   readonly seq: WireSeq;
   readonly state: HydratedState;
+  readonly collections?: Record<string, readonly unknown[]>;
 }
 
 export interface ResumeFrame {
@@ -76,6 +79,7 @@ export interface AckFrame {
   readonly txId: string;
   readonly seq?: WireSeq;
   readonly patches?: readonly StatePatch[];
+  readonly collections?: readonly CollectionPatch[];
 }
 
 export interface NackFrame {
@@ -341,9 +345,11 @@ export function decodeFrame(input: unknown): WireFrame {
       };
     }
     case 'patch': {
-      assertAllowedKeys(raw, ['v', 'type', 'txId', 'seq', 'patches', 'requiresAck']);
-      if (!Object.hasOwn(raw, 'patches')) {
-        throw new TypeError("Missing required field 'patches'");
+      assertAllowedKeys(raw, ['v', 'type', 'txId', 'seq', 'patches', 'collections', 'requiresAck']);
+      const hasPatches = Object.hasOwn(raw, 'patches') && raw.patches !== undefined;
+      const hasCollections = Object.hasOwn(raw, 'collections') && raw.collections !== undefined;
+      if (!hasPatches && !hasCollections) {
+        throw new TypeError("PatchFrame requires 'patches' or 'collections'");
       }
       const seq = readOptionalWireSeq(raw, 'seq');
       const requiresAck = readOptionalBoolean(raw, 'requiresAck');
@@ -352,20 +358,36 @@ export function decodeFrame(input: unknown): WireFrame {
         type: 'patch',
         txId: readNonEmptyString(raw, 'txId'),
         ...(seq !== undefined ? { seq } : {}),
-        patches: decodePatches(raw.patches),
+        ...(hasPatches ? { patches: decodePatches(raw.patches) } : {}),
+        ...(hasCollections ? { collections: decodeCollectionPatches(raw.collections) } : {}),
         ...(requiresAck !== undefined ? { requiresAck } : {}),
       };
     }
     case 'snapshot': {
-      assertAllowedKeys(raw, ['v', 'type', 'seq', 'state']);
+      assertAllowedKeys(raw, ['v', 'type', 'seq', 'state', 'collections']);
       if (!Object.hasOwn(raw, 'state') || !isPlainObject(raw.state)) {
         throw new TypeError("Expected HydratedState object for 'state'");
+      }
+      let collections: Record<string, readonly unknown[]> | undefined;
+      if (Object.hasOwn(raw, 'collections') && raw.collections !== undefined) {
+        if (!isPlainObject(raw.collections)) {
+          throw new TypeError("Expected object map for 'collections'");
+        }
+        collections = {};
+        for (const k of Object.keys(raw.collections)) {
+          const rows = raw.collections[k];
+          if (!Array.isArray(rows)) {
+            throw new TypeError(`Expected row array for snapshot collection '${k}'`);
+          }
+          collections[k] = rows as readonly unknown[];
+        }
       }
       return {
         v: 5,
         type: 'snapshot',
         seq: readWireSeq(raw, 'seq'),
         state: raw.state,
+        ...(collections !== undefined ? { collections } : {}),
       };
     }
     case 'resume': {
@@ -379,11 +401,15 @@ export function decodeFrame(input: unknown): WireFrame {
       };
     }
     case 'ack': {
-      assertAllowedKeys(raw, ['v', 'type', 'txId', 'seq', 'patches']);
+      assertAllowedKeys(raw, ['v', 'type', 'txId', 'seq', 'patches', 'collections']);
       const seq = readOptionalWireSeq(raw, 'seq');
       const patches =
         Object.hasOwn(raw, 'patches') && raw.patches !== undefined
           ? decodePatches(raw.patches)
+          : undefined;
+      const collections =
+        Object.hasOwn(raw, 'collections') && raw.collections !== undefined
+          ? decodeCollectionPatches(raw.collections)
           : undefined;
       return {
         v: 5,
@@ -391,6 +417,7 @@ export function decodeFrame(input: unknown): WireFrame {
         txId: readNonEmptyString(raw, 'txId'),
         ...(seq !== undefined ? { seq } : {}),
         ...(patches !== undefined ? { patches } : {}),
+        ...(collections !== undefined ? { collections } : {}),
       };
     }
     case 'nack': {

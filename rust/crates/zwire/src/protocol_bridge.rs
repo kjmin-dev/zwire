@@ -1,16 +1,23 @@
-//! Ergonomic glue between `zwire-tx` optimistic layers and `zwire-protocol` v5 sessions,
+//! Ergonomic glue between `zwire-tx` / `zwire::store` and `zwire-protocol` v5 sessions,
 //! preserving the strict 2-tier star topology (`zwire-protocol` never depends on `zwire-tx`).
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
+use zwire_protocol::{PatchOp, StatePatch, WireCodec, WireError};
+#[cfg(feature = "tx")]
 use zwire_protocol::{SettlementCallbacks, WireSession};
+#[cfg(feature = "tx")]
 use zwire_tx::OptimisticLayer;
+
+use crate::store::MapStore;
 
 /// Binds an active [`OptimisticLayer`] to an in-flight v5 `tx_id` on `session`.
 ///
 /// - On `WireFrame::Ack`, atomically settles the layer via [`OptimisticLayer::settle_with`],
 ///   applying any authoritative `ack.patches` inside the same zero-flicker batch.
 /// - On `WireFrame::Nack`, reverts the layer via [`OptimisticLayer::revert`].
+#[cfg(feature = "tx")]
 pub fn bind_optimistic_layer(
     session: &WireSession,
     tx_id: impl Into<String>,
@@ -31,4 +38,46 @@ pub fn bind_optimistic_layer(
         },
     );
     session.bind_settlement(tx_id, callbacks);
+}
+
+/// Applies an inbound [`StatePatch`] (`set`, `delete`, or `fields`) directly to a
+/// [`MapStore<String, V>`] without waking subscribers of untouched fields.
+pub fn apply_map_store_patch<V: WireCodec + Clone + PartialEq + 'static>(
+    store: &MapStore<String, V>,
+    patch: &StatePatch,
+) -> Result<(), WireError> {
+    match patch.op {
+        PatchOp::Fields => {
+            for dk in &patch.deletes {
+                store.delete_key(dk);
+            }
+            for (fk, fv) in &patch.fields {
+                let decoded = V::from_wire(fv)?;
+                store.set_key(fk.clone(), decoded);
+            }
+        }
+        PatchOp::Delete => {
+            let existing: Vec<String> = store.snapshot().into_keys().collect();
+            for k in existing {
+                store.delete_key(&k);
+            }
+        }
+        PatchOp::Set => {
+            let obj = patch
+                .value
+                .as_object()
+                .ok_or(WireError::TypeMismatch { expected: "Object" })?;
+            let existing: Vec<String> = store.snapshot().into_keys().collect();
+            for k in existing {
+                if !obj.contains_key(&k) {
+                    store.delete_key(&k);
+                }
+            }
+            for (fk, fv) in obj {
+                let decoded = V::from_wire(fv)?;
+                store.set_key(fk.clone(), decoded);
+            }
+        }
+    }
+    Ok(())
 }

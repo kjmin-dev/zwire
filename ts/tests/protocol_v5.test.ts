@@ -1,20 +1,34 @@
 import assert from 'node:assert/strict';
-import { createScope, disposeScope } from '../packages/core/src/index.ts';
+import { batch, createScope, disposeScope, subscribe } from '../packages/core/src/index.ts';
+import {
+  createQueryCollection,
+  createTransactionalCollection,
+} from '../packages/core/src/collections/index.ts';
 import {
   ReplayLog,
   WIRE_PROTOCOL_VERSION,
   WireNackError,
+  coalesceCollectionDeltas,
+  createCollectionSyncBridge,
+  createSyncBridge,
   createWireSession,
+  decodeCollectionPatches,
   decodeFrame,
   decodeWireMessage,
+  dehydrate,
+  deleteKeyed,
+  encodeCollectionPatches,
   encodeFrame,
   hydratable,
   negotiateCapabilities,
+  type CollectionPatch,
   type ErrorFrame,
+  type StatePatch,
   type WireFrame,
   type WireFrameAdapter,
 } from '../packages/core/src/protocol/index.ts';
 import { createWebSocketFrameAdapter } from '../packages/core/src/protocol/transports/index.ts';
+import { createObjectStore } from '../packages/core/src/store/index.ts';
 import { createOptimisticLayer } from '../packages/core/src/tx/index.ts';
 
 function createMemoryFramePair(): {
@@ -314,5 +328,260 @@ export async function test28WireProtocolV5(): Promise<void> {
     assert.strictEqual(reconnects, 1);
 
     unsub();
+  }
+
+  // 5. Issue #65: Tombstone (op: 'delete') vs value: null + resurrection
+  {
+    const scA = createScope();
+    const scB = createScope();
+    const aToken = hydratable<string | null | undefined>('token', 'abc', { scope: scA });
+    const aNullable = hydratable<string | null>('nullable', 'x', { scope: scA });
+    const bToken = hydratable<string | null | undefined>('token', 'abc', { scope: scB });
+    const bNullable = hydratable<string | null>('nullable', 'x', { scope: scB });
+
+    const deletedKeys: string[] = [];
+    let deliverB!: (patches: readonly StatePatch[]) => void;
+    let txSeq = 0;
+    const bridgeA = createSyncBridge(
+      scA,
+      {
+        push(patches) {
+          deliverB(patches);
+        },
+        subscribe() {
+          return () => {};
+        },
+      },
+      { createTxId: () => `a_tx_${++txSeq}` },
+    );
+    const bridgeB = createSyncBridge(
+      scB,
+      {
+        push() {},
+        subscribe(onRemote) {
+          deliverB = onRemote;
+          return () => {};
+        },
+      },
+      { onDelete: (key) => deletedKeys.push(key) },
+    );
+
+    // Setting to null keeps key in dehydrate() with value: null
+    aNullable.set(null);
+    assert.strictEqual(bNullable.get(), null);
+    assert.strictEqual(Object.hasOwn(dehydrate(scB), 'nullable'), true);
+    assert.strictEqual(dehydrate(scB).nullable, null);
+
+    // Tombstone delete removes key from dehydrate() and triggers onDelete
+    bridgeA.deleteKey('token');
+    assert.deepStrictEqual(deletedKeys, ['token']);
+    assert.strictEqual(bToken.get(), undefined);
+    assert.strictEqual(Object.hasOwn(dehydrate(scB), 'token'), false);
+
+    // Subsequent set resurrects the key cleanly
+    aToken.set('resurrected');
+    deleteKeyed(scA, 'nonexistent');
+    assert.strictEqual(bToken.get(), 'resurrected');
+    assert.strictEqual(dehydrate(scB).token, 'resurrected');
+
+    bridgeA.dispose();
+    bridgeB.dispose();
+    disposeScope(scA);
+    disposeScope(scB);
+  }
+
+  // 6. Issue #65: ObjectStore field-level deltas (op: 'fields') without waking untouched fields
+  {
+    const scA = createScope();
+    const scB = createScope();
+    const storeA = hydratable(
+      createObjectStore<{ name: string; score: number; bio?: string | null }>(scA, {
+        name: 'Ada',
+        score: 10,
+        bio: 'hi',
+      }),
+      'profile',
+    );
+    const storeB = hydratable(
+      createObjectStore<{ name: string; score: number; bio?: string | null }>(scB, {
+        name: 'Ada',
+        score: 10,
+        bio: 'hi',
+      }),
+      'profile',
+    );
+
+    const untouchedCalls: string[] = [];
+    const scoreCalls: number[] = [];
+    const unsubName = subscribe(storeB.field('name'), (v) => untouchedCalls.push(v), scB);
+    const unsubScore = subscribe(storeB.field('score'), (v) => scoreCalls.push(v), scB);
+
+    const pushed: (readonly StatePatch[])[] = [];
+    let deliverB!: (patches: readonly StatePatch[]) => void;
+    const bridgeA = createSyncBridge(
+      scA,
+      {
+        push(patches) {
+          pushed.push(patches);
+          deliverB(patches);
+        },
+        subscribe() {
+          return () => {};
+        },
+      },
+      { fieldDeltas: true },
+    );
+    const bridgeB = createSyncBridge(scB, {
+      push() {},
+      subscribe(onRemote) {
+        deliverB = onRemote;
+        return () => {};
+      },
+    });
+
+    // Coalesce multiple field mutations + field delete into one op: 'fields' patch
+    batch(() => {
+      storeA.setKey('score', 42);
+      storeA.deleteKey('bio');
+    }, scA);
+
+    assert.strictEqual(pushed.length, 1);
+    assert.strictEqual(pushed[0]![0]!.op, 'fields');
+    assert.deepStrictEqual(pushed[0]![0]!.fields, { score: 42 });
+    assert.deepStrictEqual(pushed[0]![0]!.deletes, ['bio']);
+
+    // Remote ObjectStore updated score & deleted bio WITHOUT waking untouched 'name' field!
+    assert.strictEqual(storeB.get().score, 42);
+    assert.strictEqual(Object.hasOwn(storeB.get(), 'bio'), false);
+    assert.strictEqual(storeB.get().name, 'Ada');
+    assert.deepStrictEqual(scoreCalls, [42]);
+    assert.deepStrictEqual(untouchedCalls, []);
+
+    unsubName();
+    unsubScore();
+    bridgeA.dispose();
+    bridgeB.dispose();
+    disposeScope(scA);
+    disposeScope(scB);
+  }
+
+  // 7. Issue #65: CollectionPatch coalescing, standalone bridge & WireSession integrated collections
+  {
+    type Order = { id: number; price: number };
+    const coalesced = coalesceCollectionDeltas([
+      { op: 'upsert', item: { id: 1, price: 10 } },
+      { op: 'upsert', item: { id: 1, price: 20 } },
+      { op: 'upsert', item: { id: 2, price: 30 } },
+      { op: 'delete', id: 2 },
+    ]);
+    assert.deepStrictEqual(coalesced, [
+      { op: 'upsert', item: { id: 1, price: 20 } },
+      { op: 'delete', id: 2 },
+    ]);
+
+    const scSrv = createScope();
+    const scCli = createScope();
+    const srvCol = createQueryCollection<Order, number>({
+      scope: scSrv,
+      getId: (o) => o.id,
+      compare: (a, b) => b.price - a.price,
+    });
+    const cliCol = createTransactionalCollection<Order, number>({
+      scope: scCli,
+      getId: (o) => o.id,
+      compare: (a, b) => b.price - a.price,
+    });
+
+    const pair = createMemoryFramePair();
+    const server = createWireSession(scSrv, pair.serverAdapter, {
+      role: 'server',
+      peerId: 'srv_col',
+      replayLog: new ReplayLog(16),
+      collections: { orders: srvCol },
+    });
+    const client = createWireSession(scCli, pair.clientAdapter, {
+      role: 'client',
+      peerId: 'cli_col',
+      collections: { orders: cliCol },
+    });
+
+    // Stage an optimistic row on client TransactionalCollection before authoritative server push
+    const optLayer = createOptimisticLayer(scCli);
+    cliCol.upsert({ id: 99, price: 500 }, optLayer);
+    assert.deepStrictEqual(
+      cliCol.getTopK(5).map((o) => o.id),
+      [99],
+    );
+
+    // Server upserts & deletes in a single batch -> streamed as CollectionPatch[] in v5 PatchFrame
+    batch(() => {
+      srvCol.upsert({ id: 1, price: 100 });
+      srvCol.upsert({ id: 2, price: 250 });
+      srvCol.upsert({ id: 3, price: 50 });
+      srvCol.delete(3);
+    }, scSrv);
+
+    // Client TransactionalCollection rebases optimistic row 99 on top of authoritative [2, 1]
+    assert.deepStrictEqual(
+      cliCol.getTopK(5).map((o) => o.id),
+      [99, 2, 1],
+    );
+    optLayer.revert();
+    assert.deepStrictEqual(
+      cliCol.getTopK(5).map((o) => o.id),
+      [2, 1],
+    );
+
+    // Standalone createCollectionSyncBridge round-trip & clear
+    const pushedCols: (readonly CollectionPatch[])[] = [];
+    let deliverCol!: (patches: readonly CollectionPatch[]) => void;
+    const standaloneA = createQueryCollection<Order, number>({
+      scope: scSrv,
+      getId: (o) => o.id,
+      compare: (a, b) => b.price - a.price,
+    });
+    const standaloneB = createQueryCollection<Order, number>({
+      scope: scCli,
+      getId: (o) => o.id,
+      compare: (a, b) => b.price - a.price,
+    });
+    const cBridgeA = createCollectionSyncBridge(
+      scSrv,
+      {
+        push(patches) {
+          const round = decodeCollectionPatches(encodeCollectionPatches(patches));
+          pushedCols.push(round);
+          deliverCol(round);
+        },
+        subscribe() {
+          return () => {};
+        },
+      },
+      { collections: { book: standaloneA } },
+    );
+    const cBridgeB = createCollectionSyncBridge(
+      scCli,
+      {
+        push() {},
+        subscribe(onRemote) {
+          deliverCol = onRemote;
+          return () => {};
+        },
+      },
+      { collections: { book: standaloneB } },
+    );
+
+    standaloneA.upsert({ id: 7, price: 77 });
+    assert.strictEqual(standaloneB.get(7)?.price, 77);
+    standaloneA.clear();
+    assert.strictEqual(standaloneB.size, 0);
+    assert.strictEqual(pushedCols.at(-1)?.[0]?.op, 'clear');
+
+    cBridgeA.dispose();
+    cBridgeB.dispose();
+    client.dispose();
+    server.dispose();
+    disposeScope(scCli);
+    disposeScope(scSrv);
   }
 }

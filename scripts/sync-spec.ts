@@ -48,8 +48,10 @@ function validateSpecFiles(): string {
     collectionTopKCases?: unknown[];
     wireFixtures?: Record<string, string>;
     v5WireFixtures?: Record<string, string>;
+    v5DeltaFixtures?: Record<string, string>;
     invalidStatePatches?: string[];
     invalidWireFrames?: string[];
+    invalidCollectionPatches?: string[];
     errorRecoveryDiamond?: { depth?: number; modulo?: number };
     differentialFuzz?: { seed?: number; steps?: number; expectedTraceHash?: string };
   };
@@ -75,15 +77,41 @@ function validateSpecFiles(): string {
   const isValidPatch = (item: unknown): boolean => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
     const obj = item as Record<string, unknown>;
-    return (
-      Object.keys(obj).length === 4 &&
-      typeof obj.key === 'string' &&
-      obj.key.length >= 1 &&
-      typeof obj.txId === 'string' &&
-      obj.txId.length >= 1 &&
-      (obj.origin === 'local' || obj.origin === 'remote') &&
-      Object.hasOwn(obj, 'value')
-    );
+    if (
+      typeof obj.key !== 'string' ||
+      obj.key.length < 1 ||
+      typeof obj.txId !== 'string' ||
+      obj.txId.length < 1 ||
+      (obj.origin !== 'local' && obj.origin !== 'remote')
+    ) {
+      return false;
+    }
+    const op = Object.hasOwn(obj, 'op') ? obj.op : 'set';
+    const keys = Object.keys(obj);
+    if (op === 'set') {
+      const allowed = Object.hasOwn(obj, 'op') ? 5 : 4;
+      return keys.length === allowed && Object.hasOwn(obj, 'value');
+    }
+    if (op === 'delete') {
+      return keys.length === 4;
+    }
+    if (op === 'fields') {
+      const hasFields =
+        Object.hasOwn(obj, 'fields') &&
+        obj.fields !== null &&
+        typeof obj.fields === 'object' &&
+        !Array.isArray(obj.fields) &&
+        Object.keys(obj.fields).length > 0;
+      const hasDeletes =
+        Object.hasOwn(obj, 'deletes') &&
+        Array.isArray(obj.deletes) &&
+        obj.deletes.length > 0 &&
+        obj.deletes.every((d) => typeof d === 'string' && d.length > 0);
+      if (!hasFields && !hasDeletes) return false;
+      const expectedKeys = 4 + (Object.hasOwn(obj, 'fields') ? 1 : 0) + (Object.hasOwn(obj, 'deletes') ? 1 : 0);
+      return keys.length === expectedKeys;
+    }
+    return false;
   };
   for (const [key, json] of Object.entries(spec.wireFixtures)) {
     const parsed: unknown = JSON.parse(json);

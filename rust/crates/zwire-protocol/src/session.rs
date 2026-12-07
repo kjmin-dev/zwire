@@ -2,8 +2,9 @@
 //! bounded [`ReplayLog`], monotonic LSN gap detection & `resume(afterSeq)`, ACK/NACK optimistic
 //! settlement callbacks, sans-I/O heartbeat probing, and structured error routing.
 
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -14,15 +15,20 @@ use core::fmt;
 use core::mem::DropGuard;
 
 use zwire_core::internal::{
-    ScopeInstrumentation, alloc_token, delete_hydrated_key, find_atom_key, find_keyed_atom,
-    is_hydrating, register_instrumentation, remove_flush_hook, report_error, schedule_flush_hook,
-    write_atom_base_raw,
+    ScopeInstrumentation, alloc_token, find_atom_key, is_hydrating, register_instrumentation,
+    remove_flush_hook, report_error, schedule_flush_hook,
 };
 use zwire_core::{Atom, CleanupFn, ErrorSource, HookGuard, NodeId, Scope};
 
+use crate::collection::{
+    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, coalesce_collection_deltas,
+};
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
-use crate::ssr::{WireRegistry, dehydrate, hydrate};
-use crate::sync_bridge::{MAX_SENT_TX_IDS, PatchOrigin, StatePatch, accept_transactions};
+use crate::ssr::{WireRegistry, dehydrate, delete_keyed, hydrate};
+use crate::sync_bridge::{
+    MAX_SENT_TX_IDS, PatchOrigin, PendingLocalPatch, StatePatch, accept_transactions,
+    apply_remote_state_patch, diff_object_into_pending, materialize_pending_patches,
+};
 use crate::wire::{WireCodec, WireValue};
 
 /// Result of querying a [`ReplayLog`] for sequenced frames after a given LSN.
@@ -86,12 +92,23 @@ impl ReplayLog {
 
     /// Appends a new patch batch, assigning the next monotonic LSN and returning the `WireFrame::Patch`.
     pub fn append(&mut self, tx_id: String, patches: Vec<StatePatch>) -> WireFrame {
+        self.append_with_collections(tx_id, patches, Vec::new())
+    }
+
+    /// Appends a new state + collection patch batch, assigning the next monotonic LSN.
+    pub fn append_with_collections(
+        &mut self,
+        tx_id: String,
+        patches: Vec<StatePatch>,
+        collections: Vec<CollectionPatch>,
+    ) -> WireFrame {
         self.head_seq = self.head_seq.saturating_add(1);
         let seq = self.head_seq;
         let frame = WireFrame::Patch {
             tx_id,
             seq: Some(seq),
             patches,
+            collections,
             requires_ack: None,
         };
         self.entries.push_back((seq, frame.clone()));
@@ -234,6 +251,9 @@ pub struct WireSessionOptions {
     explicit_by_key: BTreeMap<String, NodeId>,
     explicit_by_id: BTreeMap<NodeId, String>,
     explicit_codecs: Vec<(NodeId, Box<dyn Fn(&WireRegistry)>)>,
+    collections: BTreeMap<String, Rc<dyn CollectionBridgeTarget>>,
+    field_deltas: Option<bool>,
+    on_delete: Option<Rc<dyn Fn(&str)>>,
     filter: Option<Rc<dyn Fn(&str) -> bool>>,
     create_tx_id: Option<Rc<dyn Fn() -> String>>,
     replay_log: Option<Rc<RefCell<ReplayLog>>>,
@@ -252,13 +272,19 @@ impl Default for WireSessionOptions {
             session_id: None,
             capabilities: vec![
                 WireCapability::Ack,
+                WireCapability::Collections,
+                WireCapability::Fields,
                 WireCapability::Heartbeat,
                 WireCapability::Resume,
+                WireCapability::Tombstone,
             ],
             auto_handshake: true,
             explicit_by_key: BTreeMap::new(),
             explicit_by_id: BTreeMap::new(),
             explicit_codecs: Vec::new(),
+            collections: BTreeMap::new(),
+            field_deltas: None,
+            on_delete: None,
             filter: None,
             create_tx_id: None,
             replay_log: None,
@@ -335,6 +361,29 @@ impl WireSessionOptions {
         self
     }
 
+    /// Binds a [`CollectionBridgeTarget`] under `name` for v5 `CollectionPatch` & `snapshot` sync.
+    pub fn bind_collection<C: CollectionBridgeTarget>(
+        mut self,
+        name: impl Into<String>,
+        collection: C,
+    ) -> Self {
+        self.collections.insert(name.into(), Rc::new(collection));
+        self
+    }
+
+    /// Explicitly enables or disables `op: "fields"` delta emission (defaults to negotiated
+    /// `WireCapability::Fields`).
+    pub const fn field_deltas(mut self, enabled: bool) -> Self {
+        self.field_deltas = Some(enabled);
+        self
+    }
+
+    /// Registers a callback invoked when an inbound `op: "delete"` tombstone arrives.
+    pub fn on_delete(mut self, f: impl Fn(&str) + 'static) -> Self {
+        self.on_delete = Some(Rc::new(f));
+        self
+    }
+
     /// Filters which keys are synchronized in both directions.
     pub fn filter(mut self, f: impl Fn(&str) -> bool + 'static) -> Self {
         self.filter = Some(Rc::new(f));
@@ -406,15 +455,18 @@ pub struct WireSession {
     session_id: Option<String>,
     local_capabilities: Vec<WireCapability>,
     filter: Option<Rc<dyn Fn(&str) -> bool>>,
+    collections: Rc<BTreeMap<String, Rc<dyn CollectionBridgeTarget>>>,
     adapter: Rc<dyn WireFrameAdapter>,
     shared: Rc<RefCell<SessionShared>>,
     replay_log: Option<Rc<RefCell<ReplayLog>>>,
     mk_tx_id: Rc<dyn Fn() -> String>,
-    pending: Rc<RefCell<BTreeMap<String, WireValue>>>,
+    pending: Rc<RefCell<BTreeMap<String, PendingLocalPatch>>>,
+    pending_collections: Rc<RefCell<BTreeMap<String, Vec<CollectionWireDelta>>>>,
     flush_token: u64,
     flush_fn: Rc<dyn Fn()>,
     disposed: Rc<Cell<bool>>,
     inst_guard: HookGuard,
+    col_cleanups: Vec<CleanupFn>,
     remote_cleanup: Rc<RefCell<Option<CleanupFn>>>,
 }
 
@@ -457,9 +509,15 @@ impl WireSession {
         self.shared.borrow().last_rtt_ms
     }
 
-    /// Number of coalesced local key writes awaiting flush.
+    /// Number of coalesced local key writes and collection deltas awaiting flush.
     pub fn pending_count(&self) -> usize {
-        self.pending.borrow().len()
+        let cols: usize = self
+            .pending_collections
+            .borrow()
+            .values()
+            .map(Vec::len)
+            .sum();
+        self.pending.borrow().len() + cols
     }
 
     /// Initiates a v5 `hello` handshake, optionally requesting immediate resume from `after_seq`.
@@ -542,7 +600,7 @@ impl WireSession {
         }
     }
 
-    /// Sends a full `snapshot` frame of the current committed scope state.
+    /// Sends a full `snapshot` frame of the current committed scope state and bound collections.
     pub fn send_snapshot(&self) {
         if self.disposed.get() {
             return;
@@ -555,8 +613,38 @@ impl WireSession {
         if let Some(f) = &self.filter {
             state.retain(|k, _| f(k));
         }
-        let frame = WireFrame::Snapshot { seq, state };
+        let mut collections = BTreeMap::new();
+        for (name, target) in self.collections.iter() {
+            if let Some(f) = &self.filter
+                && !f(name)
+            {
+                continue;
+            }
+            collections.insert(name.clone(), target.snapshot_wire());
+        }
+        let frame = WireFrame::Snapshot {
+            seq,
+            state,
+            collections,
+        };
         self.adapter.send(&frame);
+    }
+
+    /// Marks `key` tombstoned in the scope and queues an outbound `op: "delete"` patch.
+    pub fn delete_key(&self, key: &str) {
+        if self.disposed.get() {
+            return;
+        }
+        if let Some(f) = &self.filter
+            && !f(key)
+        {
+            return;
+        }
+        delete_keyed(&self.scope, key);
+        self.pending
+            .borrow_mut()
+            .insert(key.to_owned(), PendingLocalPatch::Delete);
+        schedule_flush_hook(&self.scope, self.flush_token, Rc::clone(&self.flush_fn));
     }
 
     /// Binds an [`OptimisticSettlement`] handler to `tx_id` so incoming `ack`/`nack` settles or
@@ -593,17 +681,13 @@ impl WireSession {
         }
         let patches: Vec<StatePatch> = entries
             .into_iter()
-            .map(|(key, value)| StatePatch {
-                key,
-                value,
-                origin: PatchOrigin::Local,
-                tx_id: tx_id.clone(),
-            })
+            .map(|(key, value)| StatePatch::set(key, value, PatchOrigin::Local, tx_id.clone()))
             .collect();
         let frame = WireFrame::Patch {
             tx_id: tx_id.clone(),
             seq: None,
             patches,
+            collections: Vec::new(),
             requires_ack: Some(true),
         };
         self.adapter.send(&frame);
@@ -617,6 +701,17 @@ impl WireSession {
         seq: Option<u64>,
         patches: Option<Vec<StatePatch>>,
     ) {
+        self.ack_with_collections(tx_id, seq, patches, None);
+    }
+
+    /// Sends an authoritative `ack` frame with optional state and collection patches.
+    pub fn ack_with_collections(
+        &self,
+        tx_id: impl Into<String>,
+        seq: Option<u64>,
+        patches: Option<Vec<StatePatch>>,
+        collections: Option<Vec<CollectionPatch>>,
+    ) {
         if self.disposed.get() {
             return;
         }
@@ -624,6 +719,7 @@ impl WireSession {
             tx_id: tx_id.into(),
             seq,
             patches,
+            collections,
         };
         self.adapter.send(&frame);
     }
@@ -698,8 +794,12 @@ impl WireSession {
             st.pending_settlements.clear();
         }
         self.pending.borrow_mut().clear();
+        self.pending_collections.borrow_mut().clear();
         remove_flush_hook(&self.scope, self.flush_token);
         self.inst_guard.unregister();
+        for cleanup in self.col_cleanups.drain(..) {
+            cleanup();
+        }
         if let Some(cleanup) = self.remote_cleanup.borrow_mut().take() {
             cleanup();
         }
@@ -746,6 +846,9 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let filter = options.filter;
     let explicit_by_key = Rc::new(options.explicit_by_key);
     let explicit_by_id = Rc::new(options.explicit_by_id);
+    let collections = Rc::new(options.collections);
+    let field_deltas_override = options.field_deltas;
+    let on_delete = options.on_delete;
     let local_capabilities = options.capabilities;
     let session_id = options.session_id;
     let replay_log = options.replay_log;
@@ -780,7 +883,10 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         last_rtt_ms: None,
     }));
 
-    let pending: Rc<RefCell<BTreeMap<String, WireValue>>> = Rc::new(RefCell::new(BTreeMap::new()));
+    let pending: Rc<RefCell<BTreeMap<String, PendingLocalPatch>>> =
+        Rc::new(RefCell::new(BTreeMap::new()));
+    let pending_collections: Rc<RefCell<BTreeMap<String, Vec<CollectionWireDelta>>>> =
+        Rc::new(RefCell::new(BTreeMap::new()));
     let applying_remote = Rc::new(Cell::new(false));
     let disposed = Rc::new(Cell::new(false));
     let flush_token = alloc_token(scope);
@@ -788,16 +894,54 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let flush_fn: Rc<dyn Fn()> = {
         let disposed = Rc::clone(&disposed);
         let pending = Rc::clone(&pending);
+        let pending_collections = Rc::clone(&pending_collections);
         let shared = Rc::clone(&shared);
         let replay_log = replay_log.clone();
         let adapter = Rc::clone(&adapter);
         let mk_tx_id = Rc::clone(&mk_tx_id);
         Rc::new(move || {
-            if disposed.get() || pending.borrow().is_empty() {
+            if disposed.get()
+                || (pending.borrow().is_empty() && pending_collections.borrow().is_empty())
+            {
                 return;
             }
             let entries = core::mem::take(&mut *pending.borrow_mut());
+            let col_entries = core::mem::take(&mut *pending_collections.borrow_mut());
             let tx_id = mk_tx_id();
+            let patches = materialize_pending_patches(entries, &tx_id);
+            let mut col_patches = Vec::new();
+            for (name, deltas) in col_entries {
+                for delta in coalesce_collection_deltas(&deltas) {
+                    match delta {
+                        CollectionWireDelta::Upsert { item, .. } => {
+                            col_patches.push(CollectionPatch::upsert(
+                                name.clone(),
+                                item,
+                                PatchOrigin::Local,
+                                tx_id.clone(),
+                            ));
+                        }
+                        CollectionWireDelta::Delete(id) => {
+                            col_patches.push(CollectionPatch::delete(
+                                name.clone(),
+                                id,
+                                PatchOrigin::Local,
+                                tx_id.clone(),
+                            ));
+                        }
+                        CollectionWireDelta::Clear => {
+                            col_patches.push(CollectionPatch::clear(
+                                name.clone(),
+                                PatchOrigin::Local,
+                                tx_id.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if patches.is_empty() && col_patches.is_empty() {
+                return;
+            }
             {
                 let mut st = shared.borrow_mut();
                 if st.sent_tx_ids.len() >= MAX_SENT_TX_IDS {
@@ -805,17 +949,10 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                 }
                 st.sent_tx_ids.push_back(tx_id.clone());
             }
-            let patches: Vec<StatePatch> = entries
-                .into_iter()
-                .map(|(key, value)| StatePatch {
-                    key,
-                    value,
-                    origin: PatchOrigin::Local,
-                    tx_id: tx_id.clone(),
-                })
-                .collect();
             let frame = if let Some(log) = &replay_log {
-                let frame = log.borrow_mut().append(tx_id, patches);
+                let frame = log
+                    .borrow_mut()
+                    .append_with_collections(tx_id, patches, col_patches);
                 if let WireFrame::Patch { seq: Some(s), .. } = &frame {
                     let mut st = shared.borrow_mut();
                     if *s > st.last_applied_seq {
@@ -828,6 +965,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     tx_id,
                     seq: None,
                     patches,
+                    collections: col_patches,
                     requires_ack: None,
                 }
             };
@@ -839,13 +977,15 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let inst_guard = {
         struct DetachOnDrop {
             disposed: Rc<Cell<bool>>,
-            pending: Rc<RefCell<BTreeMap<String, WireValue>>>,
+            pending: Rc<RefCell<BTreeMap<String, PendingLocalPatch>>>,
+            pending_collections: Rc<RefCell<BTreeMap<String, Vec<CollectionWireDelta>>>>,
             remote_cleanup: Rc<RefCell<Option<CleanupFn>>>,
         }
         impl Drop for DetachOnDrop {
             fn drop(&mut self) {
                 self.disposed.set(true);
                 self.pending.borrow_mut().clear();
+                self.pending_collections.borrow_mut().clear();
                 if let Some(cleanup) = self.remote_cleanup.borrow_mut().take() {
                     cleanup();
                 }
@@ -854,6 +994,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         let detach_on_scope_dispose = DetachOnDrop {
             disposed: Rc::clone(&disposed),
             pending: Rc::clone(&pending),
+            pending_collections: Rc::clone(&pending_collections),
             remote_cleanup: Rc::clone(&remote_cleanup),
         };
         let weak_sc = scope.downgrade();
@@ -863,12 +1004,13 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         let filter = filter.clone();
         let reg = Rc::clone(&reg);
         let pending = Rc::clone(&pending);
+        let shared = Rc::clone(&shared);
         let flush_fn = Rc::clone(&flush_fn);
 
         register_instrumentation(
             scope,
             ScopeInstrumentation {
-                on_write: Some(Rc::new(move |id, _prev_base, next_base, _prev_ver| {
+                on_write: Some(Rc::new(move |id, prev_base, next_base, _prev_ver| {
                     let _ = &detach_on_scope_dispose;
                     if disposed.get() || applying_remote.get() {
                         return;
@@ -891,87 +1033,161 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     {
                         return;
                     }
-                    let Some(wire_val) = reg.encode(id, next_base) else {
+                    let Some(next_wire) = reg.encode(id, next_base) else {
                         return;
                     };
-                    pending.borrow_mut().insert(key, wire_val);
-                    schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
+                    reg.clear_tombstone(&key);
+                    let use_fields = field_deltas_override.unwrap_or_else(|| {
+                        shared.borrow().negotiated.contains(&WireCapability::Fields)
+                    });
+                    let queued = if use_fields && let Some(prev_wire) = reg.encode(id, prev_base) {
+                        diff_object_into_pending(
+                            &mut pending.borrow_mut(),
+                            key,
+                            &prev_wire,
+                            &next_wire,
+                        )
+                    } else {
+                        pending
+                            .borrow_mut()
+                            .insert(key, PendingLocalPatch::Set(next_wire));
+                        true
+                    };
+                    if queued {
+                        schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
+                    }
                 })),
                 ..ScopeInstrumentation::default()
             },
         )
     };
 
+    let mut col_cleanups = Vec::with_capacity(collections.len());
+    for (name, target) in collections.iter() {
+        let weak_sc = scope.downgrade();
+        let disposed = Rc::clone(&disposed);
+        let applying_remote = Rc::clone(&applying_remote);
+        let filter = filter.clone();
+        let pending_collections = Rc::clone(&pending_collections);
+        let flush_fn = Rc::clone(&flush_fn);
+        let col_name = name.clone();
+        col_cleanups.push(target.subscribe_changes(Rc::new(
+            move |deltas: &[CollectionWireDelta]| {
+                if disposed.get() || applying_remote.get() || deltas.is_empty() {
+                    return;
+                }
+                let Some(sc) = weak_sc.upgrade() else {
+                    return;
+                };
+                if is_hydrating(&sc) {
+                    return;
+                }
+                if let Some(f) = &filter
+                    && !f(&col_name)
+                {
+                    return;
+                }
+                pending_collections
+                    .borrow_mut()
+                    .entry(col_name.clone())
+                    .or_default()
+                    .extend_from_slice(deltas);
+                schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
+            },
+        )));
+    }
+
     let apply_patches_batch = {
         let applying_remote = Rc::clone(&applying_remote);
         let explicit_by_key = Rc::clone(&explicit_by_key);
+        let collections = Rc::clone(&collections);
         let filter = filter.clone();
+        let on_delete = on_delete.clone();
         let reg = Rc::clone(&reg);
         let shared = Rc::clone(&shared);
 
-        Rc::new(move |sc: &Scope, patches: &[StatePatch]| {
-            if patches.is_empty() {
-                return;
-            }
-            let accepted = {
-                let mut st = shared.borrow_mut();
-                let SessionShared {
-                    received_tx_ids,
-                    sent_tx_ids,
-                    ..
-                } = &mut *st;
-                accept_transactions(received_tx_ids, sent_tx_ids, patches)
-            };
-            if accepted.is_empty() {
-                return;
-            }
-            let failed = DropGuard::new(&accepted, |ids| {
-                shared
-                    .borrow_mut()
-                    .received_tx_ids
-                    .retain(|id| !ids.contains(id));
-            });
-            sc.batch(|| {
-                let prev_applying = applying_remote.replace(true);
-                let _guard = DropGuard::new(prev_applying, |p| applying_remote.set(p));
-
-                for patch in patches {
-                    if !accepted.contains(&patch.tx_id) {
-                        continue;
-                    }
-                    if let Some(f) = &filter
-                        && !f(&patch.key)
-                    {
-                        continue;
-                    }
-                    let target = explicit_by_key
-                        .get(&patch.key)
-                        .copied()
-                        .or_else(|| find_keyed_atom(sc, &patch.key));
-                    if let Some(id) = target {
-                        reg.remove_pending(&patch.key);
-                        delete_hydrated_key(sc, &patch.key);
-                        match reg.decode(id, &patch.value) {
-                            Ok(Some(typed_val)) => write_atom_base_raw(sc, id, typed_val),
-                            Ok(None) => {}
-                            Err(err) => {
-                                report_error(
-                                    sc,
-                                    &format!(
-                                        "zwire-protocol: remote patch decode error for key '{}': {err}",
-                                        patch.key
-                                    ),
-                                    ErrorSource::Effect,
-                                );
-                            }
-                        }
-                    } else {
-                        reg.put_pending(patch.key.clone(), patch.value.clone());
-                    }
+        Rc::new(
+            move |sc: &Scope, patches: &[StatePatch], col_patches: &[CollectionPatch]| {
+                if patches.is_empty() && col_patches.is_empty() {
+                    return;
                 }
-            });
-            DropGuard::dismiss(failed);
-        })
+                let accepted: BTreeSet<String> = {
+                    let mut st = shared.borrow_mut();
+                    let SessionShared {
+                        received_tx_ids,
+                        sent_tx_ids,
+                        ..
+                    } = &mut *st;
+                    let mut acc = accept_transactions(received_tx_ids, sent_tx_ids, patches);
+                    for cp in col_patches {
+                        if !sent_tx_ids.contains(&cp.tx_id)
+                            && !received_tx_ids.contains(&cp.tx_id)
+                            && acc.insert(cp.tx_id.clone())
+                        {
+                            if received_tx_ids.len() == MAX_SENT_TX_IDS {
+                                received_tx_ids.pop_front();
+                            }
+                            received_tx_ids.push_back(cp.tx_id.clone());
+                        }
+                    }
+                    acc
+                };
+                if accepted.is_empty() {
+                    return;
+                }
+                let failed = DropGuard::new(&accepted, |ids| {
+                    shared
+                        .borrow_mut()
+                        .received_tx_ids
+                        .retain(|id| !ids.contains(id));
+                });
+                sc.batch(|| {
+                    let prev_applying = applying_remote.replace(true);
+                    let _guard = DropGuard::new(prev_applying, |p| applying_remote.set(p));
+
+                    for patch in patches {
+                        if !accepted.contains(&patch.tx_id) {
+                            continue;
+                        }
+                        if let Some(f) = &filter
+                            && !f(&patch.key)
+                        {
+                            continue;
+                        }
+                        apply_remote_state_patch(
+                            sc,
+                            &reg,
+                            &explicit_by_key,
+                            on_delete.as_ref(),
+                            patch,
+                        );
+                    }
+                    for cp in col_patches {
+                        if !accepted.contains(&cp.tx_id) {
+                            continue;
+                        }
+                        if let Some(f) = &filter
+                            && !f(&cp.collection)
+                        {
+                            continue;
+                        }
+                        if let Some(target) = collections.get(&cp.collection)
+                            && let Err(err) = target.apply_patch(cp)
+                        {
+                            report_error(
+                                sc,
+                                &format!(
+                                    "zwire-protocol: collection patch error for '{}': {err}",
+                                    cp.collection
+                                ),
+                                ErrorSource::Effect,
+                            );
+                        }
+                    }
+                });
+                DropGuard::dismiss(failed);
+            },
+        )
     };
 
     let cleanup = {
@@ -982,6 +1198,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         let adapter = Rc::clone(&adapter);
         let replay_log = replay_log.clone();
         let filter = filter.clone();
+        let collections = Rc::clone(&collections);
         let local_caps = local_capabilities.clone();
         let peer_id = peer_id.clone();
         let session_id = session_id.clone();
@@ -998,8 +1215,14 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                         st.gap_buffer.remove(&next_seq)
                     };
                     let Some(buffered) = next else { break };
-                    if let WireFrame::Patch { seq, patches, .. } = buffered {
-                        apply_patches_batch(sc, &patches);
+                    if let WireFrame::Patch {
+                        seq,
+                        patches,
+                        collections: col_patches,
+                        ..
+                    } = buffered
+                    {
+                        apply_patches_batch(sc, &patches, &col_patches);
                         if let Some(s) = seq {
                             let mut st = shared.borrow_mut();
                             if s > st.last_applied_seq {
@@ -1021,6 +1244,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             let replay_log = replay_log.clone();
             let shared = Rc::clone(&shared);
             let filter = filter.clone();
+            let collections = Rc::clone(&collections);
             move |sc: &Scope| {
                 let seq = replay_log.as_ref().map_or_else(
                     || shared.borrow().last_applied_seq,
@@ -1030,7 +1254,20 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                 if let Some(f) = &filter {
                     state.retain(|k, _| f(k));
                 }
-                adapter.send(&WireFrame::Snapshot { seq, state });
+                let mut cols = BTreeMap::new();
+                for (name, target) in collections.iter() {
+                    if let Some(f) = &filter
+                        && !f(name)
+                    {
+                        continue;
+                    }
+                    cols.insert(name.clone(), target.snapshot_wire());
+                }
+                adapter.send(&WireFrame::Snapshot {
+                    seq,
+                    state,
+                    collections: cols,
+                });
             }
         };
 
@@ -1105,9 +1342,14 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     }
                     st.state = WireSessionState::Ready;
                 }
-                WireFrame::Patch { seq, patches, .. } => {
+                WireFrame::Patch {
+                    seq,
+                    patches,
+                    collections: col_patches,
+                    ..
+                } => {
                     let Some(seq_num) = *seq else {
-                        apply_patches_batch(&sc, patches);
+                        apply_patches_batch(&sc, patches, col_patches);
                         return;
                     };
                     let (last, should_request_resume) = {
@@ -1144,7 +1386,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                         }
                         return;
                     }
-                    apply_patches_batch(&sc, patches);
+                    apply_patches_batch(&sc, patches, col_patches);
                     {
                         let mut st = shared.borrow_mut();
                         if seq_num > st.last_applied_seq {
@@ -1153,11 +1395,37 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     }
                     drain_gap(&sc);
                 }
-                WireFrame::Snapshot { seq, state } => {
+                WireFrame::Snapshot {
+                    seq,
+                    state,
+                    collections: snap_cols,
+                } => {
                     {
                         let prev = applying_remote.replace(true);
                         let _guard = DropGuard::new(prev, |p| applying_remote.set(p));
                         hydrate(&sc, state.clone());
+                        if !snap_cols.is_empty() {
+                            sc.batch(|| {
+                                for (name, rows) in snap_cols {
+                                    if let Some(f) = &filter
+                                        && !f(name)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(target) = collections.get(name)
+                                        && let Err(err) = target.replace_snapshot(rows)
+                                    {
+                                        report_error(
+                                            &sc,
+                                            &format!(
+                                                "zwire-protocol: snapshot collection decode error for '{name}': {err}"
+                                            ),
+                                            ErrorSource::Effect,
+                                        );
+                                    }
+                                }
+                            });
+                        }
                     }
                     {
                         let mut st = shared.borrow_mut();
@@ -1189,6 +1457,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     tx_id,
                     seq,
                     patches,
+                    collections: col_patches,
                 } => {
                     let settlement = {
                         let mut st = shared.borrow_mut();
@@ -1199,18 +1468,16 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                         }
                         st.pending_settlements.remove(tx_id)
                     };
+                    let ps = patches.as_deref().unwrap_or(&[]);
+                    let cs = col_patches.as_deref().unwrap_or(&[]);
                     if let Some(mut s) = settlement {
-                        if let Some(ps) = patches
-                            && !ps.is_empty()
-                        {
-                            s.settle_with(&mut || apply_patches_batch(&sc, ps));
+                        if !ps.is_empty() || !cs.is_empty() {
+                            s.settle_with(&mut || apply_patches_batch(&sc, ps, cs));
                         } else {
                             s.settle_with(&mut || {});
                         }
-                    } else if let Some(ps) = patches
-                        && !ps.is_empty()
-                    {
-                        apply_patches_batch(&sc, ps);
+                    } else if !ps.is_empty() || !cs.is_empty() {
+                        apply_patches_batch(&sc, ps, cs);
                     }
                     drain_gap(&sc);
                 }
@@ -1235,7 +1502,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     if let Some(ps) = patches
                         && !ps.is_empty()
                     {
-                        apply_patches_batch(&sc, ps);
+                        apply_patches_batch(&sc, ps, &[]);
                     }
                     drain_gap(&sc);
                 }
@@ -1286,15 +1553,18 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         session_id,
         local_capabilities,
         filter,
+        collections,
         adapter,
         shared,
         replay_log,
         mk_tx_id,
         pending,
+        pending_collections,
         flush_token,
         flush_fn,
         disposed,
         inst_guard,
+        col_cleanups,
         remote_cleanup,
     };
 
