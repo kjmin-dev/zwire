@@ -411,11 +411,18 @@ import { createDraft, createOptimisticLayer, runOptimistic, StmConflictError } f
 import { createCollection } from '@zwire/core/collections';
 import {
   attachInspector,
+  createCollectionSyncBridge,
   createSyncBridge,
+  createWireSession,
+  decodeFrame,
   dehydrate,
+  deleteKeyed,
+  encodeFrame,
   fromExternalSource,
   hydratable,
   hydrate,
+  ReplayLog,
+  type WireFrame,
 } from '@zwire/core/protocol';
 import { createDeepStore, createObjectStore } from '@zwire/core/store';
 import { resource } from '@zwire/core/resource';
@@ -467,17 +474,39 @@ const bridge = createSyncBridge(scope, {
   push: () => {},
   subscribe: () => () => {},
 });
+deleteKeyed(scope, 'k');
+const replayLog = new ReplayLog(16);
+const encodedPing = encodeFrame({ v: 5, type: 'ping', ts: 1 });
+const decodedPing: WireFrame = decodeFrame(encodedPing);
+const session = createWireSession(
+  scope,
+  {
+    send: () => {},
+    subscribe: () => () => {},
+  },
+  { role: 'client', replayLog },
+);
 
 const col = createCollection({
   scope,
   getId: (r: { id: number; score: number }) => r.id,
   compare: (a, b) => b.score - a.score,
 });
+const colBridge = createCollectionSyncBridge(
+  scope,
+  {
+    push: () => {},
+    subscribe: () => () => {},
+  },
+  { collections: { items: col } },
+);
 const top = col.topK(5);
 
 export {
   StmConflictError,
   bridge,
+  colBridge,
+  decodedPing,
   deepStore,
   doubled,
   ext,
@@ -487,6 +516,7 @@ export {
   namePath,
   objStore,
   runOptimistic,
+  session,
   top,
   unsubInsp,
 };

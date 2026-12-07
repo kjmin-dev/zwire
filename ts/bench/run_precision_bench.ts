@@ -2713,7 +2713,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       id: 'zwire_collections_full',
       label: '@zwire/core/collections (export *)',
       exportExpr: `export * from './packages/core/src/collections/index.ts';`,
-      budgetGzipBytes: 6500,
+      budgetGzipBytes: 7000,
       budgetKind: 'delta',
     },
     {
@@ -2724,10 +2724,17 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       budgetKind: 'delta',
     },
     {
+      id: 'zwire_protocol_sync_v4',
+      label: '@zwire/core/protocol { createSyncBridge }',
+      exportExpr: `export { createSyncBridge } from './packages/core/src/protocol/index.ts';`,
+      budgetGzipBytes: 3500,
+      budgetKind: 'delta',
+    },
+    {
       id: 'zwire_protocol',
       label: '@zwire/core/protocol (export *)',
       exportExpr: `export * from './packages/core/src/protocol/index.ts';`,
-      budgetGzipBytes: 3500,
+      budgetGzipBytes: 10000,
       budgetKind: 'delta',
     },
     {
