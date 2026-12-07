@@ -126,6 +126,11 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
         Some((*item).clone())
     }
 
+    #[cfg(feature = "protocol")]
+    pub(super) fn id_of(&self, item: &T) -> K {
+        (self.id)(item)
+    }
+
     pub(super) fn materialize(&self, view: TopKViewId, refresh: bool) -> Option<Vec<T>> {
         if refresh && !self.data.borrow_mut().sync_view(view) {
             return None;

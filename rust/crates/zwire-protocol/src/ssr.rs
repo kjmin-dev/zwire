@@ -1,5 +1,5 @@
 use alloc::borrow::ToOwned;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -25,6 +25,7 @@ pub(crate) struct WireRegistry {
     encoders: RefCell<BTreeMap<NodeId, EncodeFn>>,
     decoders: RefCell<BTreeMap<NodeId, DecodeFn>>,
     pending_wire: RefCell<BTreeMap<String, WireValue>>,
+    tombstones: RefCell<BTreeSet<String>>,
 }
 
 impl WireRegistry {
@@ -33,6 +34,7 @@ impl WireRegistry {
             encoders: RefCell::new(BTreeMap::new()),
             decoders: RefCell::new(BTreeMap::new()),
             pending_wire: RefCell::new(BTreeMap::new()),
+            tombstones: RefCell::new(BTreeSet::new()),
         })
     }
 
@@ -86,6 +88,33 @@ impl WireRegistry {
     pub(crate) fn remove_pending(&self, key: &str) {
         self.pending_wire.borrow_mut().remove(key);
     }
+
+    pub(crate) fn mark_tombstone(&self, key: String) {
+        self.pending_wire.borrow_mut().remove(&key);
+        self.tombstones.borrow_mut().insert(key);
+    }
+
+    pub(crate) fn clear_tombstone(&self, key: &str) {
+        self.tombstones.borrow_mut().remove(key);
+    }
+
+    pub(crate) fn is_tombstone(&self, key: &str) -> bool {
+        self.tombstones.borrow().contains(key)
+    }
+
+    pub(crate) fn get_pending(&self, key: &str) -> Option<WireValue> {
+        self.pending_wire.borrow().get(key).cloned()
+    }
+}
+
+/// Marks `key` as deleted (tombstoned) in `scope` and clears any pending hydrated value.
+///
+/// Unlike setting a key to `WireValue::Null`, tombstoned keys are omitted from [`dehydrate`]
+/// until a subsequent [`hydrate`] or committed write resurrects them.
+pub fn delete_keyed(scope: &Scope, key: &str) {
+    let reg = WireRegistry::for_scope(scope);
+    delete_hydrated_key(scope, key);
+    reg.mark_tombstone(key.to_owned());
 }
 
 /// Creates a keyed, hydratable [`Atom<T>`] bound to `key` inside `scope`.
@@ -159,6 +188,9 @@ pub fn dehydrate(scope: &Scope) -> HydratedState {
     reg.prune_disposed(scope);
     let mut out = HydratedState::new();
     for (key, id) in keyed_atoms(scope) {
+        if reg.is_tombstone(&key) {
+            continue;
+        }
         if let Ok(committed) = get_committed_val(scope, id)
             && let Some(wire) = reg.encode(id, &committed)
         {
@@ -183,6 +215,7 @@ pub fn hydrate(scope: &Scope, state: HydratedState) {
     scope.batch(|| {
         with_hydrating(scope, || {
             for (key, wire) in state {
+                reg.clear_tombstone(&key);
                 if let Some(id) = find_keyed_atom(scope, &key) {
                     reg.remove_pending(&key);
                     delete_hydrated_key(scope, &key);

@@ -71,6 +71,7 @@ export interface DraftStoreTarget<T = any> {
   _draftVersion(base: 'committed' | 'effective'): number;
   _draftCommit(next: T): void;
   _draftSetKey?(prev: T, key: string | symbol, val: unknown): T;
+  _applyFields?(fields?: Record<string, unknown>, deletes?: readonly string[]): void;
 }
 
 export interface DraftInterceptor {
@@ -822,6 +823,7 @@ export class ScopeImpl implements ReactiveScope {
   declare _cleanups: Set<CleanupFn> | undefined;
   declare _keyed: KeyedSignals | undefined;
   declare _hydrated: Map<string, unknown> | undefined;
+  declare _tombstones: Set<string> | undefined;
   declare _hydrating: boolean | undefined;
   declare _hasExt: boolean;
   declare _inst: ScopeInstrumentation | undefined;
@@ -849,6 +851,7 @@ export class ScopeImpl implements ReactiveScope {
     this._cleanups = undefined;
     this._keyed = undefined;
     this._hydrated = undefined;
+    this._tombstones = undefined;
     this._hydrating = undefined;
     this._hasExt = false;
     this._inst = undefined;
@@ -952,6 +955,8 @@ export function disposeScope(scope: ReactiveScope): void {
   sc._keyed = undefined;
   sc._hydrated?.clear();
   sc._hydrated = undefined;
+  sc._tombstones?.clear();
+  sc._tombstones = undefined;
   sc._inst = undefined;
   sc._draft = undefined;
   sc._parent = undefined;

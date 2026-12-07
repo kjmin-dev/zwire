@@ -58,21 +58,39 @@ export function hydratable<T>(
   );
 }
 
+export function deleteKeyed(scope: ReactiveScope, key: string): void;
+export function deleteKeyed(key: string): void;
+export function deleteKeyed(scopeOrKey: ReactiveScope | string, maybeKey?: string): void {
+  const isScope = scopeOrKey instanceof ScopeImpl;
+  const sc = isScope ? scopeOrKey : resolveScope();
+  const key = (isScope ? maybeKey : scopeOrKey) as string;
+  const hyd = sc._hydrated;
+  if (hyd !== undefined && hyd.delete(key) && hyd.size === 0) {
+    sc._hydrated = undefined;
+  }
+  (sc._tombstones ??= new Set()).add(key);
+  const sig = sc._keyed?.get(key);
+  if (sig instanceof AtomNode) {
+    writeSignalBase(sc, sig, undefined);
+  }
+}
+
 export function dehydrate(scope?: ReactiveScope): HydratedState {
   const sc = resolveScope(scope);
   const out: HydratedState = {};
   const keyed = sc._keyed;
+  const tombstones = sc._tombstones;
   if (keyed !== undefined) {
     for (const [k, sig] of keyed) {
-      defineProp(
-        out,
-        k,
+      if (tombstones !== undefined && tombstones.has(k)) continue;
+      const val =
         sig instanceof AtomNode
           ? sig._ext !== undefined
             ? sig._ext.baseVal
             : sig._val
-          : readSignalCommitted(sc, sig),
-      );
+          : readSignalCommitted(sc, sig);
+      if (val === undefined) continue;
+      defineProp(out, k, val);
     }
   }
   return out;
@@ -100,6 +118,9 @@ export function hydrate(
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i]!;
       const val = data[k];
+      if (sc._tombstones !== undefined && sc._tombstones.delete(k) && sc._tombstones.size === 0) {
+        sc._tombstones = undefined;
+      }
       const sig = keyed?.get(k);
       if (sig !== undefined) {
         if (hyd !== undefined && hyd.delete(k) && hyd.size === 0) {

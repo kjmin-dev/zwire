@@ -10,8 +10,8 @@ use core::mem::DropGuard;
 
 use zwire_core::internal::{
     ScopeInstrumentation, alloc_token, delete_hydrated_key, find_atom_key, find_keyed_atom,
-    is_hydrating, register_instrumentation, remove_flush_hook, report_error, schedule_flush_hook,
-    write_atom_base_raw,
+    get_committed_val, is_hydrating, register_instrumentation, remove_flush_hook, report_error,
+    schedule_flush_hook, write_atom_base_raw,
 };
 use zwire_core::{Atom, CleanupFn, ErrorSource, HookGuard, NodeId, Scope};
 
@@ -63,14 +63,44 @@ impl PatchOrigin {
     }
 }
 
+/// Operation kind for a [`StatePatch`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PatchOp {
+    /// Full key replacement (default; omitted on wire for byte-identical v4 compatibility).
+    #[default]
+    Set,
+    /// Explicit key deletion (tombstone), distinct from `WireValue::Null`.
+    Delete,
+    /// Shallow field-level delta (`fields` updates and/or sorted `deletes`) for object states.
+    Fields,
+}
+
+impl PatchOp {
+    /// Canonical wire string representation (`"set"`, `"delete"`, or `"fields"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Delete => "delete",
+            Self::Fields => "fields",
+        }
+    }
+}
+
 /// Wire patch emitted and consumed by [`SyncBridge`], identical in schema to
 /// `@zwire/core/protocol`'s `StatePatch`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatePatch {
     /// Registered state key.
     pub key: String,
-    /// JSON-compatible value payload.
+    /// Patch operation (`Set`, `Delete`, or `Fields`).
+    pub op: PatchOp,
+    /// JSON-compatible value payload (used when `op == PatchOp::Set`).
     pub value: WireValue,
+    /// Updated object fields (used when `op == PatchOp::Fields`).
+    pub fields: BTreeMap<String, WireValue>,
+    /// Deleted object field keys (used when `op == PatchOp::Fields`).
+    pub deletes: Vec<String>,
     /// Patch origin (`local` or `remote`).
     pub origin: PatchOrigin,
     /// Coalesced transaction identifier shared across patches in one batch.
@@ -78,11 +108,85 @@ pub struct StatePatch {
 }
 
 impl StatePatch {
+    /// Constructs a `set` patch.
+    pub fn set(
+        key: impl Into<String>,
+        value: WireValue,
+        origin: PatchOrigin,
+        tx_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            op: PatchOp::Set,
+            value,
+            fields: BTreeMap::new(),
+            deletes: Vec::new(),
+            origin,
+            tx_id: tx_id.into(),
+        }
+    }
+
+    /// Constructs a tombstone `delete` patch.
+    pub fn delete(key: impl Into<String>, origin: PatchOrigin, tx_id: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            op: PatchOp::Delete,
+            value: WireValue::Null,
+            fields: BTreeMap::new(),
+            deletes: Vec::new(),
+            origin,
+            tx_id: tx_id.into(),
+        }
+    }
+
+    /// Constructs a shallow field-level delta `fields` patch.
+    pub fn fields(
+        key: impl Into<String>,
+        fields: BTreeMap<String, WireValue>,
+        mut deletes: Vec<String>,
+        origin: PatchOrigin,
+        tx_id: impl Into<String>,
+    ) -> Self {
+        deletes.sort();
+        deletes.dedup();
+        Self {
+            key: key.into(),
+            op: PatchOp::Fields,
+            value: WireValue::Null,
+            fields,
+            deletes,
+            origin,
+            tx_id: tx_id.into(),
+        }
+    }
+
     /// Encodes this patch as a [`WireValue::Object`] matching `@zwire/core/protocol`.
     pub fn to_wire(&self) -> WireValue {
         let mut map = BTreeMap::new();
         map.insert("key".to_owned(), WireValue::String(self.key.clone()));
-        map.insert("value".to_owned(), self.value.clone());
+        match self.op {
+            PatchOp::Set => {
+                map.insert("value".to_owned(), self.value.clone());
+            }
+            PatchOp::Delete => {
+                map.insert("op".to_owned(), WireValue::String("delete".to_owned()));
+            }
+            PatchOp::Fields => {
+                map.insert("op".to_owned(), WireValue::String("fields".to_owned()));
+                if !self.fields.is_empty() {
+                    map.insert("fields".to_owned(), WireValue::Object(self.fields.clone()));
+                }
+                if !self.deletes.is_empty() {
+                    let mut sorted = self.deletes.clone();
+                    sorted.sort();
+                    sorted.dedup();
+                    map.insert(
+                        "deletes".to_owned(),
+                        WireValue::Array(sorted.into_iter().map(WireValue::String).collect()),
+                    );
+                }
+            }
+        }
         map.insert(
             "origin".to_owned(),
             WireValue::String(self.origin.as_str().to_owned()),
@@ -96,13 +200,6 @@ impl StatePatch {
         let obj = val
             .as_object()
             .ok_or(WireError::TypeMismatch { expected: "Object" })?;
-        for k in obj.keys() {
-            if !matches!(k.as_str(), "key" | "value" | "origin" | "txId") {
-                return Err(WireError::TypeMismatch {
-                    expected: "StatePatch fields (key, value, origin, txId)",
-                });
-            }
-        }
         let key_val = obj.get("key").ok_or(WireError::MissingField("key"))?;
         let key = key_val
             .as_str()
@@ -111,10 +208,6 @@ impl StatePatch {
                 expected: "non-empty String for key",
             })?
             .to_owned();
-        let value = obj
-            .get("value")
-            .ok_or(WireError::MissingField("value"))?
-            .clone();
         let origin_val = obj.get("origin").ok_or(WireError::MissingField("origin"))?;
         let origin_str = origin_val.as_str().ok_or(WireError::TypeMismatch {
             expected: "'local' | 'remote'",
@@ -136,12 +229,87 @@ impl StatePatch {
                 expected: "non-empty String for txId",
             })?
             .to_owned();
-        Ok(Self {
-            key,
-            value,
-            origin,
-            tx_id,
-        })
+
+        let op_str = match obj.get("op") {
+            None => "set",
+            Some(v) => v.as_str().ok_or(WireError::TypeMismatch {
+                expected: "'set' | 'delete' | 'fields'",
+            })?,
+        };
+
+        match op_str {
+            "set" => {
+                for k in obj.keys() {
+                    if !matches!(k.as_str(), "key" | "op" | "value" | "origin" | "txId") {
+                        return Err(WireError::TypeMismatch {
+                            expected: "StatePatch set fields (key, op?, value, origin, txId)",
+                        });
+                    }
+                }
+                let value = obj
+                    .get("value")
+                    .ok_or(WireError::MissingField("value"))?
+                    .clone();
+                Ok(Self::set(key, value, origin, tx_id))
+            }
+            "delete" => {
+                for k in obj.keys() {
+                    if !matches!(k.as_str(), "key" | "op" | "origin" | "txId") {
+                        return Err(WireError::TypeMismatch {
+                            expected: "StatePatch delete fields (key, op, origin, txId)",
+                        });
+                    }
+                }
+                Ok(Self::delete(key, origin, tx_id))
+            }
+            "fields" => {
+                for k in obj.keys() {
+                    if !matches!(
+                        k.as_str(),
+                        "key" | "op" | "fields" | "deletes" | "origin" | "txId"
+                    ) {
+                        return Err(WireError::TypeMismatch {
+                            expected: "StatePatch fields delta (key, op, fields?, deletes?, origin, txId)",
+                        });
+                    }
+                }
+                let fields = match obj.get("fields") {
+                    Some(v) => v
+                        .as_object()
+                        .ok_or(WireError::TypeMismatch { expected: "Object" })?
+                        .clone(),
+                    None => BTreeMap::new(),
+                };
+                let mut deletes = Vec::new();
+                if let Some(v) = obj.get("deletes") {
+                    let arr = v.as_array().ok_or(WireError::TypeMismatch {
+                        expected: "Array of non-empty field names",
+                    })?;
+                    if arr.is_empty() {
+                        return Err(WireError::TypeMismatch {
+                            expected: "non-empty deletes array",
+                        });
+                    }
+                    for item in arr {
+                        let s = item.as_str().filter(|s| !s.is_empty()).ok_or(
+                            WireError::TypeMismatch {
+                                expected: "non-empty String in deletes",
+                            },
+                        )?;
+                        deletes.push(s.to_owned());
+                    }
+                }
+                if fields.is_empty() && deletes.is_empty() {
+                    return Err(WireError::TypeMismatch {
+                        expected: "non-empty fields or deletes",
+                    });
+                }
+                Ok(Self::fields(key, fields, deletes, origin, tx_id))
+            }
+            _ => Err(WireError::TypeMismatch {
+                expected: "'set' | 'delete' | 'fields'",
+            }),
+        }
     }
 
     /// Serializes a slice of patches to compact JSON (`StatePatch[]`).
@@ -186,6 +354,8 @@ pub struct SyncBridgeOptions {
     explicit_codecs: Vec<(NodeId, Box<dyn Fn(&WireRegistry)>)>,
     filter: Option<Rc<dyn Fn(&str) -> bool>>,
     create_tx_id: Option<Rc<dyn Fn() -> String>>,
+    field_deltas: bool,
+    on_delete: Option<Rc<dyn Fn(&str)>>,
 }
 
 impl core::fmt::Debug for SyncBridgeOptions {
@@ -194,6 +364,8 @@ impl core::fmt::Debug for SyncBridgeOptions {
             .field("explicit_keys", &self.explicit_by_key.len())
             .field("has_filter", &self.filter.is_some())
             .field("has_tx_id_fn", &self.create_tx_id.is_some())
+            .field("field_deltas", &self.field_deltas)
+            .field("has_on_delete", &self.on_delete.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -230,6 +402,206 @@ impl SyncBridgeOptions {
         self.create_tx_id = Some(Rc::new(f));
         self
     }
+
+    /// Enables shallow `op: "fields"` delta emission when object-encoded atoms change.
+    pub const fn field_deltas(mut self, enabled: bool) -> Self {
+        self.field_deltas = enabled;
+        self
+    }
+
+    /// Registers a callback invoked when an inbound `op: "delete"` tombstone arrives.
+    pub fn on_delete(mut self, f: impl Fn(&str) + 'static) -> Self {
+        self.on_delete = Some(Rc::new(f));
+        self
+    }
+}
+
+pub(crate) enum PendingLocalPatch {
+    Set(WireValue),
+    Delete,
+    Fields {
+        fields: BTreeMap<String, WireValue>,
+        deletes: BTreeSet<String>,
+    },
+}
+
+pub(crate) fn diff_object_into_pending(
+    pending: &mut BTreeMap<String, PendingLocalPatch>,
+    key: String,
+    prev: &WireValue,
+    next: &WireValue,
+) -> bool {
+    let (Some(prev_obj), Some(next_obj)) = (prev.as_object(), next.as_object()) else {
+        pending.insert(key, PendingLocalPatch::Set(next.clone()));
+        return true;
+    };
+    let mut changed = BTreeMap::new();
+    let mut deleted = BTreeSet::new();
+    for (fk, nv) in next_obj {
+        if prev_obj.get(fk) != Some(nv) {
+            changed.insert(fk.clone(), nv.clone());
+        }
+    }
+    for fk in prev_obj.keys() {
+        if !next_obj.contains_key(fk) {
+            deleted.insert(fk.clone());
+        }
+    }
+    if changed.is_empty() && deleted.is_empty() {
+        return false;
+    }
+    match pending.get_mut(&key) {
+        None => {
+            pending.insert(
+                key,
+                PendingLocalPatch::Fields {
+                    fields: changed,
+                    deletes: deleted,
+                },
+            );
+        }
+        Some(PendingLocalPatch::Fields { fields, deletes }) => {
+            for (fk, fv) in changed {
+                deletes.remove(&fk);
+                fields.insert(fk, fv);
+            }
+            for dk in deleted {
+                fields.remove(&dk);
+                deletes.insert(dk);
+            }
+        }
+        Some(slot) => {
+            *slot = PendingLocalPatch::Set(next.clone());
+        }
+    }
+    true
+}
+
+pub(crate) fn materialize_pending_patches(
+    entries: BTreeMap<String, PendingLocalPatch>,
+    tx_id: &str,
+) -> Vec<StatePatch> {
+    let mut out = Vec::with_capacity(entries.len());
+    for (key, entry) in entries {
+        match entry {
+            PendingLocalPatch::Set(value) => {
+                out.push(StatePatch::set(key, value, PatchOrigin::Local, tx_id));
+            }
+            PendingLocalPatch::Delete => {
+                out.push(StatePatch::delete(key, PatchOrigin::Local, tx_id));
+            }
+            PendingLocalPatch::Fields { fields, deletes } => {
+                if fields.is_empty() && deletes.is_empty() {
+                    continue;
+                }
+                out.push(StatePatch::fields(
+                    key,
+                    fields,
+                    deletes.into_iter().collect(),
+                    PatchOrigin::Local,
+                    tx_id,
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_remote_state_patch(
+    sc: &Scope,
+    reg: &WireRegistry,
+    explicit_by_key: &BTreeMap<String, NodeId>,
+    on_delete: Option<&Rc<dyn Fn(&str)>>,
+    patch: &StatePatch,
+) {
+    match patch.op {
+        PatchOp::Delete => {
+            delete_hydrated_key(sc, &patch.key);
+            reg.mark_tombstone(patch.key.clone());
+            if let Some(cb) = on_delete {
+                cb(&patch.key);
+            }
+        }
+        PatchOp::Fields => {
+            reg.clear_tombstone(&patch.key);
+            let target = explicit_by_key
+                .get(&patch.key)
+                .copied()
+                .or_else(|| find_keyed_atom(sc, &patch.key));
+            if let Some(id) = target {
+                reg.remove_pending(&patch.key);
+                delete_hydrated_key(sc, &patch.key);
+                let mut map = get_committed_val(sc, id)
+                    .ok()
+                    .and_then(|cur| reg.encode(id, &cur))
+                    .and_then(|w| match w {
+                        WireValue::Object(m) => Some(m),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                for dk in &patch.deletes {
+                    map.remove(dk);
+                }
+                for (fk, fv) in &patch.fields {
+                    map.insert(fk.clone(), fv.clone());
+                }
+                let merged = WireValue::Object(map);
+                match reg.decode(id, &merged) {
+                    Ok(Some(typed_val)) => write_atom_base_raw(sc, id, typed_val),
+                    Ok(None) => {}
+                    Err(err) => {
+                        report_error(
+                            sc,
+                            &format!(
+                                "zwire-protocol: remote fields patch decode error for key '{}': {err}",
+                                patch.key
+                            ),
+                            ErrorSource::Effect,
+                        );
+                    }
+                }
+            } else {
+                let mut map = match reg.get_pending(&patch.key) {
+                    Some(WireValue::Object(m)) => m,
+                    _ => BTreeMap::new(),
+                };
+                for dk in &patch.deletes {
+                    map.remove(dk);
+                }
+                for (fk, fv) in &patch.fields {
+                    map.insert(fk.clone(), fv.clone());
+                }
+                reg.put_pending(patch.key.clone(), WireValue::Object(map));
+            }
+        }
+        PatchOp::Set => {
+            reg.clear_tombstone(&patch.key);
+            let target = explicit_by_key
+                .get(&patch.key)
+                .copied()
+                .or_else(|| find_keyed_atom(sc, &patch.key));
+            if let Some(id) = target {
+                reg.remove_pending(&patch.key);
+                delete_hydrated_key(sc, &patch.key);
+                match reg.decode(id, &patch.value) {
+                    Ok(Some(typed_val)) => write_atom_base_raw(sc, id, typed_val),
+                    Ok(None) => {}
+                    Err(err) => {
+                        report_error(
+                            sc,
+                            &format!(
+                                "zwire-protocol: remote patch decode error for key '{}': {err}",
+                                patch.key
+                            ),
+                            ErrorSource::Effect,
+                        );
+                    }
+                }
+            } else {
+                reg.put_pending(patch.key.clone(), patch.value.clone());
+            }
+        }
+    }
 }
 
 /// Handle to an active [`SyncBridge`] (automatically disposes on `Drop`).
@@ -237,7 +609,8 @@ impl SyncBridgeOptions {
 pub struct SyncBridge {
     scope: Scope,
     flush_token: u64,
-    pending: Rc<RefCell<BTreeMap<String, WireValue>>>,
+    pending: Rc<RefCell<BTreeMap<String, PendingLocalPatch>>>,
+    filter: Option<Rc<dyn Fn(&str) -> bool>>,
     flush_fn: Rc<dyn Fn()>,
     disposed: Rc<Cell<bool>>,
     inst_guard: HookGuard,
@@ -270,6 +643,23 @@ impl SyncBridge {
         }
         remove_flush_hook(&self.scope, self.flush_token);
         (self.flush_fn)();
+    }
+
+    /// Marks `key` tombstoned in the scope and queues an outbound `op: "delete"` patch.
+    pub fn delete_key(&self, key: &str) {
+        if self.disposed.get() {
+            return;
+        }
+        if let Some(f) = &self.filter
+            && !f(key)
+        {
+            return;
+        }
+        crate::ssr::delete_keyed(&self.scope, key);
+        self.pending
+            .borrow_mut()
+            .insert(key.to_owned(), PendingLocalPatch::Delete);
+        schedule_flush_hook(&self.scope, self.flush_token, Rc::clone(&self.flush_fn));
     }
 
     /// Disposes this bridge, detaching both local write hooks and remote transport subscriptions.
@@ -312,6 +702,8 @@ pub fn create_sync_bridge<A: SyncAdapter>(
 
     let adapter = Rc::new(adapter);
     let filter = options.filter;
+    let field_deltas = options.field_deltas;
+    let on_delete = options.on_delete;
     let explicit_by_key = Rc::new(options.explicit_by_key);
     let explicit_by_id = Rc::new(options.explicit_by_id);
 
@@ -335,7 +727,8 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         })
     };
 
-    let pending: Rc<RefCell<BTreeMap<String, WireValue>>> = Rc::new(RefCell::new(BTreeMap::new()));
+    let pending: Rc<RefCell<BTreeMap<String, PendingLocalPatch>>> =
+        Rc::new(RefCell::new(BTreeMap::new()));
     let sent_tx_ids: Rc<RefCell<VecDeque<String>>> = Rc::new(RefCell::new(VecDeque::new()));
     let applying_remote = Rc::new(Cell::new(false));
     let disposed = Rc::new(Cell::new(false));
@@ -353,22 +746,17 @@ pub fn create_sync_bridge<A: SyncAdapter>(
             }
             let entries = core::mem::take(&mut *pending.borrow_mut());
             let tx_id = mk_tx_id();
+            let patches = materialize_pending_patches(entries, &tx_id);
+            if patches.is_empty() {
+                return;
+            }
             {
                 let mut recent = sent_tx_ids.borrow_mut();
                 if recent.len() >= MAX_SENT_TX_IDS {
                     recent.pop_front();
                 }
-                recent.push_back(tx_id.clone());
+                recent.push_back(tx_id);
             }
-            let patches: Vec<StatePatch> = entries
-                .into_iter()
-                .map(|(key, value)| StatePatch {
-                    key,
-                    value,
-                    origin: PatchOrigin::Local,
-                    tx_id: tx_id.clone(),
-                })
-                .collect();
             adapter.push(&patches);
         })
     };
@@ -377,7 +765,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
     let inst_guard = {
         struct DetachOnDrop {
             disposed: Rc<Cell<bool>>,
-            pending: Rc<RefCell<BTreeMap<String, WireValue>>>,
+            pending: Rc<RefCell<BTreeMap<String, PendingLocalPatch>>>,
             remote_cleanup: Rc<RefCell<Option<CleanupFn>>>,
         }
         impl Drop for DetachOnDrop {
@@ -406,7 +794,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         register_instrumentation(
             scope,
             ScopeInstrumentation {
-                on_write: Some(Rc::new(move |id, _prev_base, next_base, _prev_ver| {
+                on_write: Some(Rc::new(move |id, prev_base, next_base, _prev_ver| {
                     let _ = &detach_on_scope_dispose;
                     if disposed.get() || applying_remote.get() {
                         return;
@@ -429,11 +817,27 @@ pub fn create_sync_bridge<A: SyncAdapter>(
                     {
                         return;
                     }
-                    let Some(wire_val) = reg.encode(id, next_base) else {
+                    let Some(next_wire) = reg.encode(id, next_base) else {
                         return;
                     };
-                    pending.borrow_mut().insert(key, wire_val);
-                    schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
+                    reg.clear_tombstone(&key);
+                    let queued = if field_deltas && let Some(prev_wire) = reg.encode(id, prev_base)
+                    {
+                        diff_object_into_pending(
+                            &mut pending.borrow_mut(),
+                            key,
+                            &prev_wire,
+                            &next_wire,
+                        )
+                    } else {
+                        pending
+                            .borrow_mut()
+                            .insert(key, PendingLocalPatch::Set(next_wire));
+                        true
+                    };
+                    if queued {
+                        schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
+                    }
                 })),
                 ..ScopeInstrumentation::default()
             },
@@ -446,6 +850,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         let applying_remote = Rc::clone(&applying_remote);
         let explicit_by_key = Rc::clone(&explicit_by_key);
         let filter = filter.clone();
+        let on_delete = on_delete.clone();
         let sent_tx_ids = Rc::clone(&sent_tx_ids);
         let reg = Rc::clone(&reg);
 
@@ -472,30 +877,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
                     {
                         continue;
                     }
-                    let target = explicit_by_key
-                        .get(&patch.key)
-                        .copied()
-                        .or_else(|| find_keyed_atom(sc, &patch.key));
-                    if let Some(id) = target {
-                        reg.remove_pending(&patch.key);
-                        delete_hydrated_key(sc, &patch.key);
-                        match reg.decode(id, &patch.value) {
-                            Ok(Some(typed_val)) => write_atom_base_raw(sc, id, typed_val),
-                            Ok(None) => {}
-                            Err(err) => {
-                                report_error(
-                                    sc,
-                                    &format!(
-                                        "zwire-protocol: remote patch decode error for key '{}': {err}",
-                                        patch.key
-                                    ),
-                                    ErrorSource::Effect,
-                                );
-                            }
-                        }
-                    } else {
-                        reg.put_pending(patch.key.clone(), patch.value.clone());
-                    }
+                    apply_remote_state_patch(sc, &reg, &explicit_by_key, on_delete.as_ref(), patch);
                 }
             });
             DropGuard::dismiss(failed);
@@ -538,6 +920,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         scope: scope.clone(),
         flush_token,
         pending,
+        filter,
         flush_fn,
         disposed,
         inst_guard,

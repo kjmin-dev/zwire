@@ -248,6 +248,80 @@ fn conformance_wire_json_fixtures() {
             "expected invalid StatePatch to be rejected: {bad_json}"
         );
     }
+
+    // v5 WireFrame canonical round-trip & negative validation
+    let v5_fixtures = root
+        .as_object()
+        .unwrap()
+        .get("v5WireFixtures")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    for (name, val) in v5_fixtures {
+        let json = val.as_str().unwrap();
+        let frame = WireFrame::from_json(json)
+            .unwrap_or_else(|e| panic!("failed to decode v5 fixture '{name}': {e}"));
+        assert_eq!(
+            frame.to_json(),
+            json,
+            "v5 fixture canonical round-trip mismatch for '{name}'"
+        );
+        let msg = WireMessage::from_json(json).unwrap();
+        assert!(matches!(msg, WireMessage::V5(_)));
+    }
+    let invalid_frames = root
+        .as_object()
+        .unwrap()
+        .get("invalidWireFrames")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    for bad in invalid_frames {
+        let bad_json = bad.as_str().unwrap();
+        assert!(
+            WireFrame::from_json(bad_json).is_err(),
+            "expected invalid v5 WireFrame to be rejected: {bad_json}"
+        );
+    }
+
+    // v5 Delta & CollectionPatch canonical round-trip & negative validation
+    let delta_fixtures = root
+        .as_object()
+        .unwrap()
+        .get("v5DeltaFixtures")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let del_json = delta_fixtures["deletePatchJson"].as_str().unwrap();
+    let del_patches = StatePatch::vec_from_json(del_json).unwrap();
+    assert_eq!(del_patches.len(), 1);
+    assert_eq!(del_patches[0].op, PatchOp::Delete);
+    assert_eq!(StatePatch::slice_to_json(&del_patches), del_json);
+
+    let fields_json = delta_fixtures["fieldsPatchJson"].as_str().unwrap();
+    let fields_patches = StatePatch::vec_from_json(fields_json).unwrap();
+    assert_eq!(fields_patches.len(), 1);
+    assert_eq!(fields_patches[0].op, PatchOp::Fields);
+    assert_eq!(StatePatch::slice_to_json(&fields_patches), fields_json);
+
+    let col_json = delta_fixtures["collectionPatchesJson"].as_str().unwrap();
+    let col_patches = CollectionPatch::vec_from_json(col_json).unwrap();
+    assert_eq!(CollectionPatch::slice_to_json(&col_patches), col_json);
+
+    let invalid_cols = root
+        .as_object()
+        .unwrap()
+        .get("invalidCollectionPatches")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    for bad in invalid_cols {
+        let bad_json = bad.as_str().unwrap();
+        assert!(
+            CollectionPatch::vec_from_json(bad_json).is_err(),
+            "expected invalid CollectionPatch to be rejected: {bad_json}"
+        );
+    }
 }
 
 #[test]

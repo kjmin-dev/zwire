@@ -258,18 +258,13 @@ fn sync_bridge_batches_local_writes_and_rebases_active_optimistic_layers_on_remo
     assert_eq!(scope.get(likes), 13);
 
     adapter.emit_remote(&[
-        StatePatch {
-            key: "likes".into(),
-            value: WireValue::Int(20),
-            origin: PatchOrigin::Remote,
-            tx_id: "srv_1".into(),
-        },
-        StatePatch {
-            key: "lazy.title".into(),
-            value: WireValue::String("Buffered".into()),
-            origin: PatchOrigin::Remote,
-            tx_id: "srv_1".into(),
-        },
+        StatePatch::set("likes", WireValue::Int(20), PatchOrigin::Remote, "srv_1"),
+        StatePatch::set(
+            "lazy.title",
+            WireValue::String("Buffered".into()),
+            PatchOrigin::Remote,
+            "srv_1",
+        ),
     ]);
 
     assert_eq!(
@@ -491,12 +486,12 @@ fn sync_bridge_pushes_subscriber_writes_skips_hydrate_dedups_echo_and_reports_de
     assert!(adapter.pushed.borrow().is_empty());
 
     // 2. Remote patch triggers subscriber write -> subscriber write MUST be pushed!
-    adapter.emit_remote(&[StatePatch {
-        key: "a".into(),
-        value: WireValue::Int(10),
-        origin: PatchOrigin::Remote,
-        tx_id: "srv_10".into(),
-    }]);
+    adapter.emit_remote(&[StatePatch::set(
+        "a",
+        WireValue::Int(10),
+        PatchOrigin::Remote,
+        "srv_10",
+    )]);
     assert_eq!(scope.get(a), 10);
     assert_eq!(scope.get(b), 20);
     assert_eq!(adapter.pushed.borrow().len(), 1);
@@ -511,12 +506,12 @@ fn sync_bridge_pushes_subscriber_writes_skips_hydrate_dedups_echo_and_reports_de
     adapter.emit_remote(&echoed_batch);
     assert_eq!(scope.get(b), 25, "loopback echo must be ignored");
 
-    adapter.emit_remote(&[StatePatch {
-        key: "b".into(),
-        value: WireValue::Int(30),
-        origin: PatchOrigin::Local,
-        tx_id: "peer_tx_99".into(),
-    }]);
+    adapter.emit_remote(&[StatePatch::set(
+        "b",
+        WireValue::Int(30),
+        PatchOrigin::Local,
+        "peer_tx_99",
+    )]);
     assert_eq!(
         scope.get(b),
         30,
@@ -526,35 +521,20 @@ fn sync_bridge_pushes_subscriber_writes_skips_hydrate_dedups_echo_and_reports_de
     // A repeated peer transaction cannot restore an obsolete committed value.
     scope.set(b, 45);
     adapter.emit_remote(&[
-        StatePatch {
-            key: "b".into(),
-            value: WireValue::Int(30),
-            origin: PatchOrigin::Local,
-            tx_id: "peer_tx_99".into(),
-        },
-        StatePatch {
-            key: "a".into(),
-            value: WireValue::Int(10),
-            origin: PatchOrigin::Remote,
-            tx_id: "fresh".into(),
-        },
-        StatePatch {
-            key: "other".into(),
-            value: WireValue::Int(7),
-            origin: PatchOrigin::Remote,
-            tx_id: "fresh".into(),
-        },
+        StatePatch::set("b", WireValue::Int(30), PatchOrigin::Local, "peer_tx_99"),
+        StatePatch::set("a", WireValue::Int(10), PatchOrigin::Remote, "fresh"),
+        StatePatch::set("other", WireValue::Int(7), PatchOrigin::Remote, "fresh"),
     ]);
     assert_eq!(scope.get(b), 45);
     assert_eq!(scope.get(hydratable(&scope, "other", 0_i64)), 7);
 
     // 4. Decode failures in both SyncBridge remote patch and hydrate_json report via on_error.
-    adapter.emit_remote(&[StatePatch {
-        key: "a".into(),
-        value: WireValue::String("not-an-int".into()),
-        origin: PatchOrigin::Remote,
-        tx_id: "srv_bad".into(),
-    }]);
+    adapter.emit_remote(&[StatePatch::set(
+        "a",
+        WireValue::String("not-an-int".into()),
+        PatchOrigin::Remote,
+        "srv_bad",
+    )]);
     assert_eq!(scope.get(a), 10);
 
     hydrate_json(&scope, r#"{"a":"still-bad"}"#).unwrap();
@@ -601,11 +581,13 @@ fn reentrant_remote_filters_preserve_arrival_order() {
     let adapter = MockSyncAdapter::new();
     let nested = adapter.clone();
     let delivered = Cell::new(false);
-    let patch = |n| StatePatch {
-        key: String::from("n"),
-        origin: PatchOrigin::Remote,
-        value: WireValue::Int(n),
-        tx_id: alloc::format!("r{n}"),
+    let patch = |n| {
+        StatePatch::set(
+            "n",
+            WireValue::Int(n),
+            PatchOrigin::Remote,
+            alloc::format!("r{n}"),
+        )
     };
     let _bridge = create_sync_bridge(
         &scope,
@@ -690,4 +672,188 @@ fn sync_bridge_detaches_on_scope_dispose() {
         adapter.remote_cb.borrow().is_none(),
         "SyncBridge must detach remote listener when its scope is disposed"
     );
+}
+
+#[test]
+fn wire_v5_session_handshake_gap_resume_ack_nack_and_heartbeat() {
+    use crate::{
+        HeartbeatStatus, ReplayLog, SettlementCallbacks, WireCapability, WireErrorCode, WireFrame,
+        WireFrameAdapter, WireSessionOptions, WireSessionRole, WireSessionState,
+        create_wire_session,
+    };
+
+    type FrameCb = Rc<dyn Fn(&WireFrame)>;
+    #[derive(Clone, Default)]
+    struct PairEndpoint {
+        sent: Rc<RefCell<Vec<WireFrame>>>,
+        local_cb: Rc<RefCell<Option<FrameCb>>>,
+        peer_cb: Rc<RefCell<Option<FrameCb>>>,
+    }
+    impl WireFrameAdapter for PairEndpoint {
+        fn send(&self, frame: &WireFrame) {
+            let round = WireFrame::from_json(&frame.to_json()).unwrap();
+            self.sent.borrow_mut().push(round.clone());
+            let cb = self.peer_cb.borrow().clone();
+            if let Some(f) = cb {
+                f(&round);
+            }
+        }
+        fn subscribe(&self, on_frame: Box<dyn Fn(&WireFrame)>) -> CleanupFn {
+            *self.local_cb.borrow_mut() = Some(Rc::from(on_frame));
+            let slot = Rc::clone(&self.local_cb);
+            Box::new(move || {
+                *slot.borrow_mut() = None;
+            })
+        }
+    }
+
+    let c_cb: Rc<RefCell<Option<FrameCb>>> = Rc::new(RefCell::new(None));
+    let s_cb: Rc<RefCell<Option<FrameCb>>> = Rc::new(RefCell::new(None));
+    let client_ep = PairEndpoint {
+        sent: Rc::new(RefCell::new(Vec::new())),
+        local_cb: Rc::clone(&c_cb),
+        peer_cb: Rc::clone(&s_cb),
+    };
+    let server_ep = PairEndpoint {
+        sent: Rc::new(RefCell::new(Vec::new())),
+        local_cb: Rc::clone(&s_cb),
+        peer_cb: Rc::clone(&c_cb),
+    };
+
+    let srv_scope = Scope::new();
+    let cli_scope = Scope::new();
+    let srv_count = hydratable(&srv_scope, "count", 1_i64);
+    let cli_count = hydratable(&cli_scope, "count", 0_i64);
+
+    let gaps: Rc<RefCell<Vec<(u64, u64)>>> = Rc::new(RefCell::new(Vec::new()));
+    let gaps_ref = Rc::clone(&gaps);
+    let proto_errs: Rc<RefCell<Vec<WireFrame>>> = Rc::new(RefCell::new(Vec::new()));
+    let errs_ref = Rc::clone(&proto_errs);
+
+    let mut server = create_wire_session(
+        &srv_scope,
+        server_ep,
+        WireSessionOptions::new()
+            .role(WireSessionRole::Server)
+            .peer_id("srv_1")
+            .replay_log(ReplayLog::new(4))
+            .capabilities(vec![
+                WireCapability::Ack,
+                WireCapability::Heartbeat,
+                WireCapability::Resume,
+            ]),
+    );
+    let mut client = create_wire_session(
+        &cli_scope,
+        client_ep,
+        WireSessionOptions::new()
+            .role(WireSessionRole::Client)
+            .peer_id("cli_1")
+            .capabilities(vec![
+                WireCapability::Resume,
+                WireCapability::Ack,
+                WireCapability::Fields,
+            ])
+            .on_gap(move |exp, got| gaps_ref.borrow_mut().push((exp, got)))
+            .on_protocol_error(move |frame| errs_ref.borrow_mut().push(frame.clone())),
+    );
+
+    assert_eq!(client.state(), WireSessionState::Ready);
+    assert_eq!(server.state(), WireSessionState::Ready);
+    assert_eq!(
+        client.negotiated_capabilities(),
+        vec![WireCapability::Ack, WireCapability::Resume]
+    );
+
+    // Sequenced push from server -> client
+    srv_scope.set(srv_count, 10);
+    assert_eq!(cli_scope.get(cli_count), 10);
+    assert_eq!(client.last_applied_seq(), 1);
+
+    // Heartbeat sans-I/O check + ping/pong
+    assert_eq!(
+        client.check_heartbeat(1000, 500, 1500),
+        HeartbeatStatus::SendPing
+    );
+    client.ping(1000);
+    assert_eq!(client.last_rtt_ms(), Some(0));
+    assert_eq!(client.check_heartbeat(1200, 500, 1500), HeartbeatStatus::Ok);
+
+    // Error frame routing
+    server.send_error(
+        WireErrorCode::RateLimited,
+        "slow down",
+        true,
+        None,
+        Some(1),
+        None,
+    );
+    assert_eq!(proto_errs.borrow().len(), 1);
+
+    // ACK / NACK optimistic settlement callbacks
+    let settled = Rc::new(Cell::new(false));
+    let reverted = Rc::new(Cell::new(false));
+    let s_flag = Rc::clone(&settled);
+    let r_flag = Rc::clone(&reverted);
+    let tx_ok = client.send_optimistic(
+        vec![(String::from("count"), WireValue::Int(20))],
+        SettlementCallbacks::new(
+            move |apply_server| {
+                apply_server();
+                s_flag.set(true);
+            },
+            move || r_flag.set(true),
+        ),
+    );
+    server.ack(
+        tx_ok,
+        Some(2),
+        Some(vec![StatePatch::set(
+            "count",
+            WireValue::Int(22),
+            PatchOrigin::Remote,
+            "srv_ack_2",
+        )]),
+    );
+    assert!(settled.get());
+    assert!(!reverted.get());
+    assert_eq!(cli_scope.get(cli_count), 22);
+
+    let s2 = Rc::new(Cell::new(false));
+    let r2 = Rc::new(Cell::new(false));
+    let s2_flag = Rc::clone(&s2);
+    let r2_flag = Rc::clone(&r2);
+    let tx_bad = client.send_optimistic(
+        vec![(String::from("count"), WireValue::Int(999))],
+        SettlementCallbacks::new(move |_| s2_flag.set(true), move || r2_flag.set(true)),
+    );
+    server.nack(
+        tx_bad,
+        WireErrorCode::Conflict,
+        Some(String::from("rejected")),
+        None,
+        Some(false),
+        None,
+    );
+    assert!(!s2.get());
+    assert!(r2.get());
+
+    // Gap detection -> resume -> snapshot fallback
+    let cb = c_cb.borrow().clone().unwrap();
+    cb(&WireFrame::Patch {
+        tx_id: String::from("future_5"),
+        seq: Some(5),
+        patches: vec![StatePatch::set(
+            "count",
+            WireValue::Int(55),
+            PatchOrigin::Remote,
+            "future_5",
+        )],
+        collections: Vec::new(),
+        requires_ack: None,
+    });
+    assert_eq!(*gaps.borrow(), vec![(3, 5)]);
+
+    client.dispose();
+    server.dispose();
 }

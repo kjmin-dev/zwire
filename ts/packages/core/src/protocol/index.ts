@@ -1,4 +1,11 @@
 import { TransactionHistory, remember } from './history.ts';
+import {
+  applyRemoteStatePatch,
+  enqueueSetOrDelete,
+  enqueueStoreDiff,
+  materializePendingPatches,
+  type PendingOp,
+} from './patch_ops.ts';
 import { registerInstrumentation } from '../core/instrumentation.ts';
 import { F_EXTERNAL, F_MUTABLE } from '../core/flags.ts';
 import {
@@ -15,7 +22,6 @@ import {
   resolveScope,
   runUntracked,
   scheduleFlushHook,
-  writeSignalBase,
   type LiftedWritableSignal,
   type ScopeInstrumentation,
 } from '../core/internal.ts';
@@ -30,12 +36,68 @@ import type {
 
 export {
   dehydrate,
+  deleteKeyed,
   hydratable,
   hydrate,
   type HydratableOptions,
   type HydratableSignalOptions,
   type HydratedState,
 } from './ssr.ts';
+
+export {
+  coalesceCollectionDeltas,
+  createCollectionSyncBridge,
+  decodeCollectionPatches,
+  encodeCollectionPatches,
+  type CollectionBinding,
+  type CollectionDelta,
+  type CollectionPatch,
+  type CollectionPatchOp,
+  type CollectionSyncAdapter,
+  type CollectionSyncBridgeHandle,
+  type CollectionSyncBridgeOptions,
+  type SyncableCollection,
+} from './collections.ts';
+
+export {
+  WIRE_PROTOCOL_VERSION,
+  WireNackError,
+  decodeFrame,
+  decodeWireMessage,
+  encodeFrame,
+  negotiateCapabilities,
+  type AckFrame,
+  type ErrorFrame,
+  type HelloFrame,
+  type NackFrame,
+  type PatchFrame,
+  type PingFrame,
+  type PongFrame,
+  type ResumeFrame,
+  type SnapshotFrame,
+  type WelcomeFrame,
+  type WireCapability,
+  type WireErrorCode,
+  type WireFrame,
+  type WireMessage,
+  type WireSeq,
+} from './frame.ts';
+
+export {
+  ReplayLog,
+  createWireSession,
+  type AckOptions,
+  type BindOptimisticOptions,
+  type NackOptions,
+  type OptimisticLayerLike,
+  type ReplaySinceResult,
+  type SendErrorOptions,
+  type SendOptimisticResult,
+  type WireFrameAdapter,
+  type WireSessionHandle,
+  type WireSessionOptions,
+  type WireSessionState,
+} from './session.ts';
 
 export interface ExternalSource<TView> {
   getSnapshot(): TView;
@@ -49,9 +111,14 @@ export interface FromExternalSourceOptions<TView> {
   equals?: EqualityFn<TView>;
 }
 
+export type PatchOp = 'set' | 'delete' | 'fields';
+
 export interface StatePatch {
   readonly key: string;
-  readonly value: unknown;
+  readonly op?: PatchOp;
+  readonly value?: unknown;
+  readonly fields?: Record<string, unknown>;
+  readonly deletes?: readonly string[];
   readonly origin: 'local' | 'remote';
   readonly txId: string;
 }
@@ -67,11 +134,14 @@ export interface SyncBridgeOptions {
   filter?: (key: string) => boolean;
   createTxId?: () => string;
   historySize?: number;
+  fieldDeltas?: boolean;
+  onDelete?: (key: string) => void;
   onPushError?: (error: unknown, patches: readonly StatePatch[]) => void;
 }
 
 export interface SyncBridgeHandle {
   readonly pendingCount: number;
+  deleteKey(key: string): void;
   flush(): void;
   dispose(): void;
 }
@@ -325,7 +395,8 @@ export function createSyncBridge(
     }
   }
 
-  const pending = new Map<string, unknown>();
+  const pending = new Map<string, PendingOp>();
+  const fieldDeltas = opts?.fieldDeltas === true;
   const history = new TransactionHistory(opts?.historySize);
   let applyingRemote = false;
   let disposed = false;
@@ -342,10 +413,10 @@ export function createSyncBridge(
   const flushPending = (): void => {
     if (disposed || pending.size === 0) return;
     const txId = mkTxId();
-    remember(history.sent, txId, history.limit);
-    const patches: StatePatch[] = [];
-    for (const [key, value] of pending) patches.push({ key, value, origin: 'local', txId });
+    const patches = materializePendingPatches(pending, txId);
     pending.clear();
+    if (patches.length === 0) return;
+    remember(history.sent, txId, history.limit);
     let res: void | Promise<void>;
     if (opts?.onPushError) {
       try {
@@ -366,7 +437,10 @@ export function createSyncBridge(
 
   const enqueueKey = (key: string, value: unknown): void => {
     if (filter !== undefined && !filter(key)) return;
-    pending.set(key, value);
+    if (sc._tombstones !== undefined && value !== undefined) {
+      if (sc._tombstones.delete(key) && sc._tombstones.size === 0) sc._tombstones = undefined;
+    }
+    enqueueSetOrDelete(pending, key, value);
     scheduleFlushHook(sc, flushPending);
   };
 
@@ -389,13 +463,35 @@ export function createSyncBridge(
     }
   };
 
-  const onLocal = (t: object, p: unknown, n: unknown): void => {
+  const onLocalWrite = (t: object, p: unknown, n: unknown): void => {
     if (disposed || applyingRemote || sc._hydrating) return;
     const key = explicitByTarget?.get(t) ?? findSignalKey(sc, t);
     if (key !== undefined) enqueueKey(key, n);
     emitDerived(t, p, n);
   };
-  const unsubInst = registerInstrumentation(sc, { onWrite: onLocal, onStoreWrite: onLocal });
+  const onLocalStoreWrite = (t: object, p: unknown, n: unknown): void => {
+    if (disposed || applyingRemote || sc._hydrating) return;
+    const key = explicitByTarget?.get(t) ?? findSignalKey(sc, t);
+    if (key !== undefined) {
+      if (fieldDeltas) {
+        if (filter === undefined || filter(key)) {
+          if (sc._tombstones !== undefined) {
+            if (sc._tombstones.delete(key) && sc._tombstones.size === 0) sc._tombstones = undefined;
+          }
+          if (enqueueStoreDiff(pending, key, p, n)) {
+            scheduleFlushHook(sc, flushPending);
+          }
+        }
+      } else {
+        enqueueKey(key, n);
+      }
+    }
+    emitDerived(t, p, n);
+  };
+  const unsubInst = registerInstrumentation(sc, {
+    onWrite: onLocalWrite,
+    onStoreWrite: onLocalStoreWrite,
+  });
 
   function applyRemote(patches: readonly StatePatch[]): void {
     sc._batchDepth++;
@@ -405,13 +501,7 @@ export function createSyncBridge(
         const key = patch.key;
         if (filter && !filter(key)) continue;
         const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
-        if (target) {
-          const hyd = sc._hydrated;
-          if (hyd?.delete(key) && !hyd.size) sc._hydrated = undefined;
-          writeSignalBase(sc, target, patch.value);
-        } else {
-          (sc._hydrated ??= new Map()).set(key, patch.value);
-        }
+        applyRemoteStatePatch(sc, patch, target, opts?.onDelete);
       }
     } finally {
       applyingRemote = false;
@@ -468,6 +558,15 @@ export function createSyncBridge(
   return {
     get pendingCount(): number {
       return pending.size;
+    },
+    deleteKey(key: string): void {
+      if (disposed) return;
+      if (filter !== undefined && !filter(key)) return;
+      const hyd = sc._hydrated;
+      if (hyd !== undefined && hyd.delete(key) && hyd.size === 0) sc._hydrated = undefined;
+      (sc._tombstones ??= new Set()).add(key);
+      pending.set(key, { kind: 'delete' });
+      scheduleFlushHook(sc, flushPending);
     },
     flush(): void {
       if (disposed) return;

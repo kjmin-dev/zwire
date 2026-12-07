@@ -1,4 +1,6 @@
 import type { StatePatch, SyncAdapter } from '../index.ts';
+import { decodeFrame, encodeFrame, type WireFrame } from '../frame.ts';
+import type { WireFrameAdapter } from '../session.ts';
 import { decodePatches, encode, report, type ErrorReporter, type PatchListener } from './wire.ts';
 
 export interface NetworkOptions {
@@ -15,6 +17,16 @@ export interface NetworkOptions {
 export interface WebSocketOptions extends NetworkOptions {
   url: string;
   open?: (url: string) => WebSocket;
+}
+
+export interface WebSocketFrameOptions {
+  url: string;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  maxPending?: number;
+  open?: (url: string) => WebSocket;
+  onReconnect?: () => void;
+  onError?: ErrorReporter;
 }
 
 export interface EventSourceOptions extends NetworkOptions {
@@ -315,4 +327,171 @@ export function createEventSourceAdapter(options: EventSourceOptions): SyncAdapt
       },
     };
   });
+}
+
+interface OutboundFrame {
+  text: string;
+  resolve(): void;
+  reject(error: unknown): void;
+}
+
+/** WebSocket transport exchanging Wire Protocol v5 JSON envelope frames with reconnect backoff. */
+export function createWebSocketFrameAdapter(options: WebSocketFrameOptions): WireFrameAdapter {
+  const initial = options.initialDelayMs ?? 250;
+  const maxDelay = options.maxDelayMs ?? 30_000;
+  const maxPending = options.maxPending ?? 256;
+  if (
+    !Number.isFinite(initial) ||
+    initial < 0 ||
+    !Number.isFinite(maxDelay) ||
+    maxDelay < initial ||
+    !Number.isSafeInteger(maxPending) ||
+    maxPending < 1
+  ) {
+    throw new RangeError('Invalid network retry settings');
+  }
+  let delay = initial;
+  let generation = 0;
+  let connectedOnce = false;
+  let listener: ((frame: WireFrame) => void) | undefined;
+  let socket: WebSocket | undefined;
+  let abort: AbortController | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ready = false;
+  const queue: OutboundFrame[] = [];
+
+  function disconnect(): void {
+    ++generation;
+    ready = false;
+    const prevAbort = abort;
+    const prevSocket = socket;
+    abort = undefined;
+    socket = undefined;
+    prevAbort?.abort();
+    prevSocket?.close();
+  }
+
+  function drain(): void {
+    if (!ready || !socket) return;
+    while (queue.length > 0) {
+      const ws = socket;
+      if (!ready || !ws) return;
+      const item = queue[0]!;
+      try {
+        if (ws.readyState !== 1) throw new Error('WebSocket is disconnected');
+        ws.send(item.text);
+        delay = initial;
+        queue.shift();
+        item.resolve();
+      } catch (error) {
+        reconnect();
+        report(options.onError, error);
+        return;
+      }
+    }
+  }
+
+  function reconnect(): void {
+    disconnect();
+    if (!listener || timer !== undefined) return;
+    const jittered =
+      delay === 0 ? 0 : Math.max(1, Math.round(delay * (0.75 + Math.random() * 0.5)));
+    timer = setTimeout(() => {
+      timer = undefined;
+      connect();
+    }, jittered);
+    (timer as { unref?: () => void }).unref?.();
+    delay = Math.min(maxDelay, Math.max(1, delay * 2));
+  }
+
+  function connect(): void {
+    const active = ++generation;
+    try {
+      const ws = options.open?.(options.url) ?? new WebSocket(options.url);
+      const ac = new AbortController();
+      socket = ws;
+      abort = ac;
+      const { signal } = ac;
+      ws.addEventListener(
+        'open',
+        () => {
+          if (active !== generation) return;
+          ready = true;
+          if (!queue.length) delay = initial;
+          if (connectedOnce) options.onReconnect?.();
+          connectedOnce = true;
+          drain();
+        },
+        { signal },
+      );
+      ws.addEventListener(
+        'close',
+        () => {
+          if (active === generation) reconnect();
+        },
+        { signal },
+      );
+      ws.addEventListener(
+        'error',
+        () => {
+          if (active === generation) reconnect();
+        },
+        { signal },
+      );
+      ws.addEventListener(
+        'message',
+        (event: MessageEvent<unknown>) => {
+          if (active !== generation) return;
+          try {
+            if (typeof event.data !== 'string') {
+              throw new TypeError('Expected WireFrame JSON text');
+            }
+            const frame = decodeFrame(event.data);
+            listener?.(frame);
+          } catch (error) {
+            report(options.onError, error);
+          }
+        },
+        { signal },
+      );
+    } catch (error) {
+      reconnect();
+      report(options.onError, error);
+    }
+  }
+
+  return {
+    subscribe(onFrame) {
+      if (listener) throw new Error('WebSocket frame adapter already subscribed');
+      listener = onFrame;
+      connect();
+      let subscribed = true;
+      return () => {
+        if (!subscribed) return;
+        subscribed = false;
+        listener = undefined;
+        clearTimeout(timer);
+        timer = undefined;
+        disconnect();
+        delay = initial;
+        connectedOnce = false;
+        for (const item of queue.splice(0)) {
+          item.reject(new Error('WebSocket frame adapter detached'));
+        }
+      };
+    },
+    send(frame) {
+      if (!listener) throw new Error('WebSocket frame adapter is detached');
+      if (queue.length >= maxPending) throw new RangeError('WebSocket frame adapter queue is full');
+      const text = encodeFrame(frame);
+      if (ready && socket && socket.readyState === 1 && queue.length === 0) {
+        socket.send(text);
+        return undefined;
+      }
+      return new Promise<void>((resolve, reject) => {
+        queue.push({ text, resolve, reject });
+        drain();
+      });
+    },
+  };
 }

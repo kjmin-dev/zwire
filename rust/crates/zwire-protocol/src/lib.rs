@@ -7,34 +7,54 @@
 
 extern crate alloc;
 
+mod collection;
 #[cfg(feature = "derive")]
 mod derive;
 mod external;
+mod frame;
 mod inspector;
+mod session;
 mod ssr;
 mod sync_bridge;
 #[cfg(feature = "sync")]
 mod threaded;
 mod wire;
 #[cfg(feature = "sync")]
+pub use collection::SyncCollectionBridgeTarget;
+pub use collection::{
+    CollectionBridgeTarget, CollectionPatch, CollectionPatchOp, CollectionSyncAdapter,
+    CollectionSyncBridge, CollectionSyncBridgeOptions, CollectionWireDelta,
+    coalesce_collection_deltas, create_collection_sync_bridge,
+};
+#[cfg(feature = "sync")]
 pub use threaded::{
     SyncExternalSource, SyncInspectorGuard, SyncInspectorHook, ThreadSyncAdapter, ThreadSyncBridge,
     ThreadSyncBridgeOptions, attach_sync_inspector, create_thread_sync_bridge,
     create_thread_sync_bridge_with, from_sync_external_source, from_sync_external_source_with_eq,
-    register_sync_hydratable, sync_dehydrate, sync_dehydrate_json, sync_hydratable, sync_hydrate,
-    sync_hydrate_json,
+    register_sync_hydratable, sync_dehydrate, sync_dehydrate_json, sync_delete_keyed,
+    sync_hydratable, sync_hydrate, sync_hydrate_json,
 };
 
 pub use external::{ExternalSource, from_external_source, from_external_source_with_eq};
+pub use frame::{
+    WIRE_PROTOCOL_VERSION, WireCapability, WireErrorCode, WireFrame, WireMessage,
+    negotiate_capabilities,
+};
 pub use inspector::{
     ComputeTraceEvent, FlushTraceEvent, InspectorHook, WriteTraceEvent, attach_inspector,
 };
+pub use session::{
+    HeartbeatStatus, OptimisticSettlement, ReplayLog, ReplayResult, SettlementCallbacks,
+    WireFrameAdapter, WireSession, WireSessionOptions, WireSessionRole, WireSessionState,
+    create_wire_session,
+};
 pub use ssr::{
-    HydratedState, dehydrate, dehydrate_json, hydratable, hydrate, hydrate_json,
+    HydratedState, dehydrate, dehydrate_json, delete_keyed, hydratable, hydrate, hydrate_json,
     register_hydratable,
 };
 pub use sync_bridge::{
-    PatchOrigin, StatePatch, SyncAdapter, SyncBridge, SyncBridgeOptions, create_sync_bridge,
+    PatchOp, PatchOrigin, StatePatch, SyncAdapter, SyncBridge, SyncBridgeOptions,
+    create_sync_bridge,
 };
 pub use wire::{JsonError, WireCodec, WireError, WireValue};
 #[cfg(feature = "derive")]

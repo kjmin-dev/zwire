@@ -57,6 +57,11 @@ export interface Collection<T, K = number> {
   ): Unsubscribe;
 }
 
+export type CollectionChange<T, K = number> =
+  | { readonly op: 'upsert'; readonly item: T }
+  | { readonly op: 'delete'; readonly id: K }
+  | { readonly op: 'clear' };
+
 /** A queryable index with reactive windows, point queries and reconfiguration. */
 export interface QueryCollection<T, K = number> extends Collection<T, K> {
   readonly sizeSignal: Computed<number>;
@@ -69,6 +74,7 @@ export interface QueryCollection<T, K = number> extends Collection<T, K> {
   [Symbol.iterator](): IterableIterator<T>;
   setFilter(filter?: (item: T) => boolean): void;
   setCompare(compare: (a: T, b: T) => number): void;
+  subscribeChanges(listener: (changes: readonly CollectionChange<T, K>[]) => void): Unsubscribe;
 }
 
 const BLOCK_TARGET = 128;
@@ -1201,8 +1207,96 @@ export function createCollection<T, K = number>(
 class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCollection<T, K> {
   declare _revision?: AtomNode<number>;
   declare _ksMap?: Map<K, WeakRef<AtomNode<number>>>;
+  declare _ch?: Set<(changes: readonly CollectionChange<T, K>[]) => void>;
   private sizeView?: Computed<number>;
   private indexedSizeView?: Computed<number>;
+
+  private _emitChanges(changes: readonly CollectionChange<T, K>[]): void {
+    const ch = this._ch;
+    if (ch === undefined || ch.size === 0 || changes.length === 0) return;
+    for (const listener of Array.from(ch)) listener(changes);
+  }
+
+  subscribeChanges(listener: (changes: readonly CollectionChange<T, K>[]) => void): Unsubscribe {
+    const ch = (this._ch ??= new Set());
+    ch.add(listener);
+    return () => {
+      ch.delete(listener);
+      if (ch.size === 0) this._ch = undefined;
+    };
+  }
+
+  override upsert(item: T): void {
+    const ch = this._ch;
+    if (ch === undefined) {
+      super.upsert(item);
+      return;
+    }
+    const prevVer = this._ver;
+    super.upsert(item);
+    if (this._ver !== prevVer) this._emitChanges([{ op: 'upsert', item }]);
+  }
+
+  override upsertMany(items: Iterable<T> | readonly T[]): void {
+    const ch = this._ch;
+    if (ch === undefined) {
+      super.upsertMany(items);
+      return;
+    }
+    const arr = Array.isArray(items) ? (items as readonly T[]) : Array.from(items);
+    if (arr.length === 0) return;
+    const prevVer = this._ver;
+    super.upsertMany(arr);
+    if (this._ver !== prevVer) {
+      const changes: CollectionChange<T, K>[] = [];
+      for (let i = 0; i < arr.length; i++) changes.push({ op: 'upsert', item: arr[i]! });
+      this._emitChanges(changes);
+    }
+  }
+
+  override update(id: K, patchOrUpdater: Partial<T> | ((prev: T) => T)): boolean {
+    const ch = this._ch;
+    if (ch === undefined) return super.update(id, patchOrUpdater);
+    const prevVer = this._ver;
+    let updatedItem: T | undefined;
+    const wrapped = (prev: T): T => {
+      const next =
+        typeof patchOrUpdater === 'function'
+          ? patchOrUpdater(prev)
+          : { ...prev, ...patchOrUpdater };
+      updatedItem = next;
+      return next;
+    };
+    const ok = super.update(id, wrapped);
+    if (ok && this._ver !== prevVer && updatedItem !== undefined) {
+      const nextId = this._gid(updatedItem);
+      if (Object.is(id, nextId)) {
+        this._emitChanges([{ op: 'upsert', item: updatedItem }]);
+      } else {
+        this._emitChanges([
+          { op: 'delete', id },
+          { op: 'upsert', item: updatedItem },
+        ]);
+      }
+    }
+    return ok;
+  }
+
+  override delete(id: K): boolean {
+    const removed = super.delete(id);
+    if (removed && this._ch !== undefined) {
+      this._emitChanges([{ op: 'delete', id }]);
+    }
+    return removed;
+  }
+
+  override clear(): void {
+    const had = this.size > 0;
+    super.clear();
+    if (had && this._ch !== undefined) {
+      this._emitChanges([{ op: 'clear' }]);
+    }
+  }
 
   private _keyAtom(id: K): AtomNode<number> {
     let map = this._ksMap;
@@ -1397,6 +1491,7 @@ export interface TransactionalCollection<T, K> {
   clear(layer?: IntentWriter): void;
   setFilter(filter?: (item: T) => boolean): void;
   setCompare(compare: (a: T, b: T) => number): void;
+  subscribeChanges(listener: (changes: readonly CollectionChange<T, K>[]) => void): Unsubscribe;
 }
 
 const TOMBSTONE = /* @__PURE__ */ Symbol();
@@ -1929,6 +2024,9 @@ export function createTransactionalCollection<T, K = number>(
         base.setCompare(nextCompare);
         overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
       });
+    },
+    subscribeChanges(listener) {
+      return base.subscribeChanges(listener);
     },
   };
 }

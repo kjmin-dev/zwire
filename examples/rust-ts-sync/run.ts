@@ -8,15 +8,23 @@ import {
   computed,
   createScope,
   disposeScope,
+  subscribe,
   type ReactiveScope,
 } from '../../ts/packages/core/src/index.ts';
+import { createTransactionalCollection } from '../../ts/packages/core/src/collections/index.ts';
 import {
   createSyncBridge,
+  createWireSession,
+  decodeFrame,
+  dehydrate,
+  encodeFrame,
   hydratable,
   hydrate,
   type HydratedState,
   type StatePatch,
+  type WireFrame,
 } from '../../ts/packages/core/src/protocol/index.ts';
+import { createObjectStore } from '../../ts/packages/core/src/store/index.ts';
 import { createOptimisticLayer } from '../../ts/packages/core/src/tx/index.ts';
 
 const EXAMPLE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -149,6 +157,190 @@ async function main(): Promise<void> {
     assert.strictEqual(noteAck, 'ACK:balance=1450,note=synced-from-ts');
 
     bridge.dispose();
+
+    // 7. Live Wire Protocol v5 phase: capability negotiation, ping/pong, gap/resume,
+    //    ACK/NACK optimistic settle, tombstone vs null, ObjectStore op:'fields', and CollectionPatch
+    child.stdin.write('CMD:START_V5\n');
+    const readyLine = await nextLine();
+    assert.strictEqual(readyLine, 'V5_READY');
+
+    const v5Scope = createScope();
+    let v5Session: ReturnType<typeof createWireSession> | undefined;
+    try {
+      const v5Balance = hydratable<number>('balance', 1000, { scope: v5Scope });
+      const v5Token = hydratable<string | undefined>('token', 'secret-1', { scope: v5Scope });
+      const v5Nullable = hydratable<string | null>('nullable', 'keep', { scope: v5Scope });
+      const v5Prefs = hydratable(
+        createObjectStore<{ theme: string; lang: string }>(v5Scope, {
+          theme: 'light',
+          lang: 'en',
+        }),
+        'prefs',
+      );
+
+      let themeCalls = 0;
+      let langCalls = 0;
+      const unsubTheme = subscribe(v5Prefs.field('theme'), () => themeCalls++, v5Scope);
+      const unsubLang = subscribe(v5Prefs.field('lang'), () => langCalls++, v5Scope);
+
+      interface V5Order {
+        id: string;
+        price: number;
+      }
+      const v5Orders = createTransactionalCollection<V5Order, string>({
+        scope: v5Scope,
+        getId: (o) => o.id,
+        compare: (a, b) => b.price - a.price,
+      });
+
+      const deletedKeys: string[] = [];
+      const sentV5Frames: WireFrame[] = [];
+      let deliverV5: ((frame: WireFrame) => void) | undefined;
+
+      v5Session = createWireSession(
+        v5Scope,
+        {
+          send(frame) {
+            sentV5Frames.push(frame);
+            child.stdin.write(`V5:${encodeFrame(frame)}\n`);
+          },
+          subscribe(onFrame) {
+            deliverV5 = onFrame;
+            return () => {
+              deliverV5 = undefined;
+            };
+          },
+        },
+        {
+          role: 'client',
+          fieldDeltas: true,
+          collections: { orders: v5Orders },
+          onDelete: (key) => deletedKeys.push(key),
+        },
+      );
+
+      const nextV5Frame = async (): Promise<WireFrame> => {
+        const line = await nextLine();
+        assert.ok(line.startsWith('V5:'), `Expected V5 line, got: ${line}`);
+        return decodeFrame(line.slice('V5:'.length));
+      };
+
+      // 7a. hello -> welcome capability negotiation (hello was sent automatically on connect)
+      const welcome = await nextV5Frame();
+      assert.strictEqual(welcome.type, 'welcome');
+      deliverV5!(welcome);
+      assert.strictEqual(v5Session.state, 'ready');
+      assert.ok(v5Session.negotiatedCapabilities.includes('resume'));
+      assert.ok(v5Session.negotiatedCapabilities.includes('ack'));
+      assert.ok(v5Session.negotiatedCapabilities.includes('heartbeat'));
+      assert.ok(v5Session.negotiatedCapabilities.includes('tombstone'));
+      assert.ok(v5Session.negotiatedCapabilities.includes('fields'));
+      assert.ok(v5Session.negotiatedCapabilities.includes('collections'));
+
+      // 7b. ping -> pong heartbeat
+      v5Session.ping();
+      const pong = await nextV5Frame();
+      assert.strictEqual(pong.type, 'pong');
+      deliverV5!(pong);
+
+      // 7c. Gap simulation -> resume(afterSeq: 0) replay from Rust ReplayLog
+      child.stdin.write('V5_CMD:EMIT_GAP_PAIR\n');
+      const droppedSeq1 = await nextV5Frame();
+      const seq2 = await nextV5Frame();
+      assert.strictEqual(droppedSeq1.type, 'patch');
+      assert.strictEqual(seq2.type, 'patch');
+      assert.strictEqual(droppedSeq1.seq, 1);
+      assert.strictEqual(seq2.seq, 2);
+
+      // Deliver seq 2 while dropping seq 1 -> TS emits resume(afterSeq: 0)
+      deliverV5!(seq2);
+      assert.strictEqual(sentV5Frames.at(-1)?.type, 'resume');
+      const replay1 = await nextV5Frame();
+      const replay2 = await nextV5Frame();
+      deliverV5!(replay1);
+      deliverV5!(replay2);
+      assert.strictEqual(v5Balance.get(), 1200);
+      assert.strictEqual(v5Session.lastAppliedSeq, 2);
+
+      // 7d. ACK zero-flicker settle + NACK revert on bound OptimisticLayers
+      const optOk = createOptimisticLayer(v5Scope);
+      optOk.update(v5Balance, (b) => b + 150); // UI: 1350
+      const { txId: okTxId, ack: okAck } = v5Session.sendOptimistic(optOk, [
+        { key: 'balance', value: 1350 },
+      ]);
+
+      const optFail = createOptimisticLayer(v5Scope);
+      optFail.update(v5Balance, (b) => b - 500); // UI: 850
+      const { txId: failTxId, ack: failAck } = v5Session.sendOptimistic(optFail, [
+        { key: 'balance', value: 850 },
+      ]);
+      assert.strictEqual(v5Balance.get(), 850);
+
+      child.stdin.write(`V5_CMD:ACK_TX:${okTxId}\n`);
+      const ackFrame = await nextV5Frame();
+      assert.strictEqual(ackFrame.type, 'ack');
+      deliverV5!(ackFrame);
+      assert.strictEqual((await okAck).type, 'ack');
+      // optOk settled to 1350, optFail still active (-500 -> 850)
+      assert.strictEqual(v5Balance.get(), 850);
+
+      child.stdin.write(`V5_CMD:NACK_TX:${failTxId}\n`);
+      const nackFrame = await nextV5Frame();
+      assert.strictEqual(nackFrame.type, 'nack');
+      const failAckAssertion = assert.rejects(failAck, { code: 'CONFLICT' });
+      deliverV5!(nackFrame);
+      await failAckAssertion;
+      assert.strictEqual(v5Balance.get(), 1350);
+
+      // 7e. Tombstone op:'delete' vs null
+      child.stdin.write('V5_CMD:TOMBSTONE_AND_NULL\n');
+      const nullFrame = await nextV5Frame();
+      const tombstoneFrame = await nextV5Frame();
+      deliverV5!(nullFrame);
+      deliverV5!(tombstoneFrame);
+      assert.strictEqual(v5Nullable.get(), null);
+      assert.strictEqual(Object.hasOwn(dehydrate(v5Scope), 'nullable'), true);
+      assert.strictEqual(dehydrate(v5Scope).nullable, null);
+      assert.deepStrictEqual(deletedKeys, ['token']);
+      assert.strictEqual(v5Token.get(), undefined);
+      assert.strictEqual(Object.hasOwn(dehydrate(v5Scope), 'token'), false);
+
+      // 7f. ObjectStore field-level delta (op: 'fields') without waking untouched 'lang'
+      child.stdin.write('V5_CMD:FIELD_DELTA\n');
+      const fieldsFrame = await nextV5Frame();
+      assert.strictEqual(fieldsFrame.type, 'patch');
+      assert.strictEqual(fieldsFrame.patches[0]?.op, 'fields');
+      deliverV5!(fieldsFrame);
+      assert.strictEqual(v5Prefs.field('theme').get(), 'dark');
+      assert.strictEqual(v5Prefs.field('lang').get(), 'en');
+      assert.strictEqual(themeCalls, 1);
+      assert.strictEqual(langCalls, 0);
+
+      // 7g. Rust ReactiveCollection -> TS TransactionalCollection CollectionPatch + optimistic rebase
+      const colLayer = createOptimisticLayer(v5Scope);
+      v5Orders.upsert({ id: 'o_local', price: 150 }, colLayer);
+      child.stdin.write('V5_CMD:COLLECTION_UPSERT_DELETE\n');
+      const colFrame = await nextV5Frame();
+      assert.strictEqual(colFrame.type, 'patch');
+      assert.ok((colFrame.collections?.length ?? 0) >= 1);
+      deliverV5!(colFrame);
+      assert.deepStrictEqual(
+        v5Orders.getTopK(5).map((o) => o.id),
+        ['o_local', 'o2'],
+      );
+      colLayer.revert();
+      assert.deepStrictEqual(
+        v5Orders.getTopK(5).map((o) => o.id),
+        ['o2'],
+      );
+
+      unsubTheme();
+      unsubLang();
+    } finally {
+      v5Session?.dispose();
+      disposeScope(v5Scope);
+    }
+
     child.stdin.write('CMD:QUIT\n');
     child.stdin.end();
 
@@ -157,7 +349,7 @@ async function main(): Promise<void> {
     });
     assert.strictEqual(exitCode, 0, `Rust server exited with code ${String(exitCode)}`);
     console.log(
-      `examples/rust-ts-sync passed: Rust zwire <-> TS @zwire/core hydration, BigInt u64, ReactiveCollection Top-K, SyncBridge, and optimistic rebase verified (${summary.get()}).`,
+      `examples/rust-ts-sync passed: Rust zwire <-> TS @zwire/core v4 + v5 (hello/welcome, resume, ACK/NACK, tombstone, field deltas, CollectionPatch) verified (${summary.get()}).`,
     );
   } finally {
     if (clientScope !== undefined) {

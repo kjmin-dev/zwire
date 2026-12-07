@@ -43,7 +43,7 @@ pub use pure_reactive_collection::PureReactiveCollection;
 #[cfg(all(feature = "core", feature = "collections"))]
 mod reactive_collection;
 #[cfg(all(feature = "core", feature = "collections"))]
-pub use reactive_collection::ReactiveCollection;
+pub use reactive_collection::{CollectionChange, ReactiveCollection};
 
 #[cfg(all(feature = "sync", feature = "collections"))]
 mod sync_pure_reactive_collection;
@@ -62,6 +62,13 @@ mod transactional_collection;
 #[cfg(all(feature = "tx", feature = "collections"))]
 pub use transactional_collection::{RowEdit, TransactionalCollection};
 
+#[cfg(all(feature = "core", feature = "protocol"))]
+mod protocol_bridge;
+#[cfg(all(feature = "core", feature = "protocol"))]
+pub use protocol_bridge::apply_map_store_patch;
+#[cfg(all(feature = "tx", feature = "protocol"))]
+pub use protocol_bridge::bind_optimistic_layer;
+
 /// Convenient re-exports of the most commonly used `zwire` primitives.
 pub mod prelude {
     #[cfg(feature = "derive")]
@@ -70,6 +77,10 @@ pub mod prelude {
     pub use crate::SyncReactiveStore;
     #[cfg(all(feature = "tx", feature = "collections"))]
     pub use crate::TransactionalCollection;
+    #[cfg(all(feature = "core", feature = "protocol"))]
+    pub use crate::apply_map_store_patch;
+    #[cfg(all(feature = "tx", feature = "protocol"))]
+    pub use crate::bind_optimistic_layer;
     #[cfg(feature = "collections")]
     pub use crate::collections::{AcceptAll, Collection, KeyedCollection, TopKViewId};
     #[cfg(feature = "core")]
@@ -88,22 +99,29 @@ pub mod prelude {
     pub use crate::optics::Lens;
     #[cfg(feature = "protocol")]
     pub use crate::protocol::{
-        ExternalSource, HydratedState, InspectorHook, PatchOrigin, StatePatch, SyncAdapter,
-        SyncBridge, SyncBridgeOptions, WireCodec, WireValue, attach_inspector, create_sync_bridge,
-        dehydrate, dehydrate_json, from_external_source, hydratable, hydrate, hydrate_json,
+        CollectionBridgeTarget, CollectionPatch, CollectionPatchOp, CollectionSyncAdapter,
+        CollectionSyncBridge, CollectionSyncBridgeOptions, CollectionWireDelta, ExternalSource,
+        HeartbeatStatus, HydratedState, InspectorHook, OptimisticSettlement, PatchOp, PatchOrigin,
+        ReplayLog, ReplayResult, SettlementCallbacks, StatePatch, SyncAdapter, SyncBridge,
+        SyncBridgeOptions, WIRE_PROTOCOL_VERSION, WireCapability, WireCodec, WireErrorCode,
+        WireFrame, WireFrameAdapter, WireMessage, WireSession, WireSessionOptions, WireSessionRole,
+        WireSessionState, WireValue, attach_inspector, coalesce_collection_deltas,
+        create_collection_sync_bridge, create_sync_bridge, create_wire_session, dehydrate,
+        dehydrate_json, delete_keyed, from_external_source, hydratable, hydrate, hydrate_json,
+        negotiate_capabilities,
     };
     #[cfg(all(feature = "protocol", feature = "sync"))]
     pub use crate::protocol::{
-        SyncExternalSource, SyncInspectorGuard, SyncInspectorHook, ThreadSyncAdapter,
-        ThreadSyncBridge, ThreadSyncBridgeOptions, attach_sync_inspector,
+        SyncCollectionBridgeTarget, SyncExternalSource, SyncInspectorGuard, SyncInspectorHook,
+        ThreadSyncAdapter, ThreadSyncBridge, ThreadSyncBridgeOptions, attach_sync_inspector,
         create_thread_sync_bridge, create_thread_sync_bridge_with, from_sync_external_source,
         from_sync_external_source_with_eq, register_sync_hydratable, sync_dehydrate,
-        sync_dehydrate_json, sync_hydratable, sync_hydrate, sync_hydrate_json,
+        sync_dehydrate_json, sync_delete_keyed, sync_hydratable, sync_hydrate, sync_hydrate_json,
     };
     #[cfg(feature = "core")]
     pub use crate::resource::{Resource, ResourceState};
     #[cfg(feature = "core")]
-    pub use crate::store::{MapStore, projection};
+    pub use crate::store::{MapStore, MapStoreChange, projection};
     #[cfg(feature = "tx")]
     pub use crate::tx::{
         Draft, DraftBase, DraftError, OptimisticGuard, OptimisticLayer, run_optimistic,
@@ -113,7 +131,7 @@ pub mod prelude {
         SyncDraft, SyncOptimisticGuard, SyncOptimisticLayer, SyncSettlement, run_sync_optimistic,
     };
     #[cfg(all(feature = "core", feature = "collections"))]
-    pub use crate::{PureReactiveCollection, ReactiveCollection};
+    pub use crate::{CollectionChange, PureReactiveCollection, ReactiveCollection};
     #[cfg(all(feature = "sync", feature = "collections"))]
     pub use crate::{SyncPureReactiveCollection, SyncReactiveCollection};
 }
