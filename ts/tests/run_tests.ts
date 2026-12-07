@@ -44,6 +44,8 @@ import { test23Solid2Adapter } from './solid.test.ts';
 import { testCorePrimitives } from './core_primitives.test.ts';
 import { test24Svelte5Adapter } from './svelte.test.ts';
 import { test28WireProtocolV5 } from './protocol_v5.test.ts';
+import { test29WsFaultInjectionChaos } from './ws_chaos.test.ts';
+import { test30ApiFreezeAndSoak } from './soak.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 const noop = (): void => {};
@@ -1848,6 +1850,16 @@ const SUITES: readonly Suite[] = [
     id: 28,
     name: 'Wire Protocol v5: opt-in envelope, capability negotiation, seq/resume, ACK/NACK settle, heartbeat & WS frame adapter',
     fn: test28WireProtocolV5,
+  },
+  {
+    id: 29,
+    name: 'Chaos: WebSocket fault-injection (drop, reorder, duplicate, eviction snapshot, reconnect storm, ACK/NACK, heartbeat)',
+    fn: test29WsFaultInjectionChaos,
+  },
+  {
+    id: 30,
+    name: 'Soak: v0.5.0 API freeze export verification + rapid scope/tx/collection/session create-dispose GC soak',
+    fn: test30ApiFreezeAndSoak,
   },
 ];
 

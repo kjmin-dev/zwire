@@ -358,9 +358,9 @@ Bundle budgets (gzip). The root is measured over core and stays at `1500` bytes 
 | :--- | :--- | :--- |
 | O1 | Resolved in PR 3: Solid's `useSuspenseResource` is a memo that returns the pending promise, which Solid 2 treats as not ready; `<Loading>` and `<Errored>` behavior is covered by the Solid client suite. | Done |
 | O2 | Resolved in PR 1: the largest root (React) measures 992 bytes. | Done |
-| O3 | Add `getSignal` and `sizeSignal` to `TransactionalCollection` so item and size hooks accept it. | After v0.4.0 |
-| O4 | Optional inheritance for `scoped()` across nested scopes. | After v0.4.0 |
-| O5 | Suspense variants for Vue and Svelte once their async rendering APIs are stable. | After v0.4.0 |
+| O3 | Resolved in v0.5.0: `TransactionalCollection` now exposes `getSignal`, `hasSignal`, `sizeSignal`, and `indexedSizeSignal`. | Done |
+| O4 | Resolved in v0.5.0: `scoped(factory, { inherit: true })` supports nearest-ancestor scope inheritance. | Done |
+| O5 | Resolved in v0.5.0: `@zwire/vue/resource` exports `async useSuspenseResource` (`Promise<ComputedRef<T>>` for `<Suspense>`) and `@zwire/svelte/resource` exports `useSuspenseResource` (`Promise<SignalRef<T>>` for `{#await}` and async components). | Done |
 
 ---
 
