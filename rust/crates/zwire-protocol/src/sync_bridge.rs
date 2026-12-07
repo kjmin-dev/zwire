@@ -96,19 +96,29 @@ impl StatePatch {
         let obj = val
             .as_object()
             .ok_or(WireError::TypeMismatch { expected: "Object" })?;
-        let key = obj
-            .get("key")
-            .and_then(WireValue::as_str)
-            .ok_or(WireError::MissingField("key"))?
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "key" | "value" | "origin" | "txId") {
+                return Err(WireError::TypeMismatch {
+                    expected: "StatePatch fields (key, value, origin, txId)",
+                });
+            }
+        }
+        let key_val = obj.get("key").ok_or(WireError::MissingField("key"))?;
+        let key = key_val
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(WireError::TypeMismatch {
+                expected: "non-empty String for key",
+            })?
             .to_owned();
         let value = obj
             .get("value")
             .ok_or(WireError::MissingField("value"))?
             .clone();
-        let origin_str = obj
-            .get("origin")
-            .and_then(WireValue::as_str)
-            .ok_or(WireError::MissingField("origin"))?;
+        let origin_val = obj.get("origin").ok_or(WireError::MissingField("origin"))?;
+        let origin_str = origin_val.as_str().ok_or(WireError::TypeMismatch {
+            expected: "'local' | 'remote'",
+        })?;
         let origin = match origin_str {
             "local" => PatchOrigin::Local,
             "remote" => PatchOrigin::Remote,
@@ -118,10 +128,13 @@ impl StatePatch {
                 });
             }
         };
-        let tx_id = obj
-            .get("txId")
-            .and_then(WireValue::as_str)
-            .ok_or(WireError::MissingField("txId"))?
+        let tx_id_val = obj.get("txId").ok_or(WireError::MissingField("txId"))?;
+        let tx_id = tx_id_val
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(WireError::TypeMismatch {
+                expected: "non-empty String for txId",
+            })?
             .to_owned();
         Ok(Self {
             key,
@@ -228,7 +241,7 @@ pub struct SyncBridge {
     flush_fn: Rc<dyn Fn()>,
     disposed: Rc<Cell<bool>>,
     inst_guard: HookGuard,
-    remote_cleanup: Option<CleanupFn>,
+    remote_cleanup: Rc<RefCell<Option<CleanupFn>>>,
 }
 
 impl core::fmt::Debug for SyncBridge {
@@ -268,7 +281,7 @@ impl SyncBridge {
         self.pending.borrow_mut().clear();
         remove_flush_hook(&self.scope, self.flush_token);
         self.inst_guard.unregister();
-        if let Some(cleanup) = self.remote_cleanup.take() {
+        if let Some(cleanup) = self.remote_cleanup.borrow_mut().take() {
             cleanup();
         }
     }
@@ -360,7 +373,27 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         })
     };
 
+    let remote_cleanup: Rc<RefCell<Option<CleanupFn>>> = Rc::new(RefCell::new(None));
     let inst_guard = {
+        struct DetachOnDrop {
+            disposed: Rc<Cell<bool>>,
+            pending: Rc<RefCell<BTreeMap<String, WireValue>>>,
+            remote_cleanup: Rc<RefCell<Option<CleanupFn>>>,
+        }
+        impl Drop for DetachOnDrop {
+            fn drop(&mut self) {
+                self.disposed.set(true);
+                self.pending.borrow_mut().clear();
+                if let Some(cleanup) = self.remote_cleanup.borrow_mut().take() {
+                    cleanup();
+                }
+            }
+        }
+        let detach_on_scope_dispose = DetachOnDrop {
+            disposed: Rc::clone(&disposed),
+            pending: Rc::clone(&pending),
+            remote_cleanup: Rc::clone(&remote_cleanup),
+        };
         let weak_sc = scope.downgrade();
         let disposed = Rc::clone(&disposed);
         let applying_remote = Rc::clone(&applying_remote);
@@ -374,6 +407,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
             scope,
             ScopeInstrumentation {
                 on_write: Some(Rc::new(move |id, _prev_base, next_base, _prev_ver| {
+                    let _ = &detach_on_scope_dispose;
                     if disposed.get() || applying_remote.get() {
                         return;
                     }
@@ -406,7 +440,7 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         )
     };
 
-    let remote_cleanup = {
+    let cleanup = {
         let weak_sc = scope.downgrade();
         let disposed = Rc::clone(&disposed);
         let applying_remote = Rc::clone(&applying_remote);
@@ -493,6 +527,13 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         }))
     };
 
+    *remote_cleanup.borrow_mut() = Some(cleanup);
+    if disposed.get()
+        && let Some(c) = remote_cleanup.borrow_mut().take()
+    {
+        c();
+    }
+
     SyncBridge {
         scope: scope.clone(),
         flush_token,
@@ -500,6 +541,6 @@ pub fn create_sync_bridge<A: SyncAdapter>(
         flush_fn,
         disposed,
         inst_guard,
-        remote_cleanup: Some(remote_cleanup),
+        remote_cleanup,
     }
 }

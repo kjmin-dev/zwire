@@ -348,3 +348,67 @@ fn try_settle_rolls_back_plain_atom_attached_to_optimistic_layer_mid_closure() {
     l2.revert();
     assert_eq!(scope.get(plain), 10);
 }
+
+#[test]
+fn draft_repeatable_reads_and_diamond_memoization() {
+    use core::cell::Cell;
+
+    let scope = Scope::new();
+    let root = scope.atom(1i32);
+    let evals = Rc::new(Cell::new(0usize));
+    let evals_c = Rc::clone(&evals);
+    let mid = scope.computed(move |cx| {
+        evals_c.set(evals_c.get() + 1);
+        cx.get(root) * 2
+    });
+    let left = scope.computed(move |cx| cx.get(mid) + 1);
+    let right = scope.computed(move |cx| cx.get(mid) + 2);
+    let top = scope.computed(move |cx| cx.get(left) + cx.get(right));
+
+    let mut draft = Draft::new(&scope);
+    assert_eq!(draft.get(root).unwrap(), 1);
+    // Concurrent mutation outside the draft must not change repeatable reads inside the draft.
+    scope.set(root, 99);
+    assert_eq!(draft.get(root).unwrap(), 1);
+
+    evals.set(0);
+    assert_eq!(draft.get(top).unwrap(), 7);
+    assert_eq!(
+        evals.get(),
+        1,
+        "diamond computed must evaluate once per draft read"
+    );
+    assert!(matches!(
+        draft.commit_verified(),
+        Err(DraftError::StmConflict { .. })
+    ));
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_draft_diamond_memoization() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use zwire_core::SyncScope;
+
+    let scope = SyncScope::new();
+    let root = scope.atom(3i32);
+    let evals = Arc::new(AtomicUsize::new(0));
+    let evals_c = Arc::clone(&evals);
+    let mid = scope.computed(move |cx| {
+        evals_c.fetch_add(1, Ordering::Relaxed);
+        cx.get(root) * 2
+    });
+    let left = scope.computed(move |cx| cx.get(mid) + 1);
+    let right = scope.computed(move |cx| cx.get(mid) + 2);
+    let top = scope.computed(move |cx| cx.get(left) + cx.get(right));
+
+    let mut draft = crate::SyncDraft::new(&scope);
+    evals.store(0, Ordering::Relaxed);
+    assert_eq!(draft.get(top).unwrap(), 15);
+    assert_eq!(
+        evals.load(Ordering::Relaxed),
+        1,
+        "SyncDraft diamond computed must evaluate once"
+    );
+}

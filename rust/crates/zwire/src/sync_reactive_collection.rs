@@ -11,6 +11,7 @@
 //! readers, and new subscribers can never regress a signal or miss a committed write.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -237,6 +238,36 @@ where
         state.index.get(key).cloned()
     }
 
+    /// Returns `true` if a row with `key` exists.
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .index
+            .contains_key(key)
+    }
+
+    /// Returns a snapshot of the first `k` indexed rows in sort order.
+    pub fn get_top_k(&self, k: usize) -> Vec<T> {
+        self.get_range(0, k)
+    }
+
+    /// Returns a snapshot of `limit` indexed rows starting at `offset` in sort order.
+    pub fn get_range(&self, offset: usize, limit: usize) -> Vec<T> {
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        state
+            .index
+            .range(offset, limit)
+            .into_iter()
+            .map(|r| (**r).clone())
+            .collect()
+    }
+
     /// Returns the total number of rows.
     pub fn len(&self) -> usize {
         self.inner
@@ -373,6 +404,146 @@ where
         })
     }
 
+    /// Derives a thread-safe reactive aggregate over all indexed rows in sort order.
+    pub fn aggregate_signal<R>(
+        &self,
+        reducer: impl Fn(&[T]) -> R + Send + Sync + 'static,
+    ) -> SyncComputed<R>
+    where
+        R: PartialEq + Send + Sync + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            let rows: Vec<T> = {
+                let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                let total = state.index.indexed_len();
+                state
+                    .index
+                    .range(0, total)
+                    .into_iter()
+                    .map(|r| (**r).clone())
+                    .collect()
+            };
+            reducer(&rows)
+        })
+    }
+
+    /// Groups all indexed rows into a sorted [`BTreeMap<G, Vec<T>>`] preserving index order within
+    /// each group.
+    pub fn group_by_signal<G>(
+        &self,
+        key_of: impl Fn(&T) -> G + Send + Sync + 'static,
+    ) -> SyncComputed<BTreeMap<G, Vec<T>>>
+    where
+        G: Ord + Send + Sync + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            let rows: Vec<T> = {
+                let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+                let total = state.index.indexed_len();
+                state
+                    .index
+                    .range(0, total)
+                    .into_iter()
+                    .map(|r| (**r).clone())
+                    .collect()
+            };
+            let mut groups: BTreeMap<G, Vec<T>> = BTreeMap::new();
+            for row in rows {
+                let key = key_of(&row);
+                groups.entry(key).or_default().push(row);
+            }
+            groups
+        })
+    }
+
+    /// A reactive signal tracking total row count.
+    pub fn len_signal(&self) -> SyncComputed<usize> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .len()
+        })
+    }
+
+    /// A reactive signal tracking indexed (filter-matching) row count.
+    pub fn indexed_len_signal(&self) -> SyncComputed<usize> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .indexed_len()
+        })
+    }
+
+    /// A reactive signal tracking one row by key.
+    pub fn get_signal(&self, key: K) -> SyncComputed<Option<T>> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .get(&key)
+                .map(|r| (**r).clone())
+        })
+    }
+
+    /// A reactive signal tracking membership of one key.
+    pub fn has_signal(&self, key: K) -> SyncComputed<bool> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .contains_key(&key)
+        })
+    }
+
+    /// A reactive filtered Top-K signal.
+    pub fn top_k_filtered_signal(
+        &self,
+        k: usize,
+        predicate: impl Fn(&T) -> bool + Send + Sync + 'static,
+    ) -> SyncComputed<Vec<T>> {
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(inner.rev);
+            let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+            let total = state.index.indexed_len();
+            if k == 0 || total == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(k.min(total));
+            for row in state.index.range(0, total) {
+                if predicate(row) {
+                    out.push((**row).clone());
+                    if out.len() >= k {
+                        break;
+                    }
+                }
+            }
+            out
+        })
+    }
+
     /// Applies `mutate` under the index write lock. When it reports a change (`Some`), stamps
     /// the next revision under the same lock and publishes every affected signal after the
     /// lock is released.
@@ -392,20 +563,22 @@ where
                 + 1;
             (out, rev, collect_dirty_watched(&mut state))
         };
-        for (view, version, rows) in dirty {
-            view.publish(&self.scope, version, rows, false);
-        }
-        let clock = &self.inner.clock;
-        let observed = self.scope.has_commit_observers();
-        if observed || clock.watchers.load(AtomicOrdering::SeqCst) > 0 {
-            let advanced = clock.publish(&self.scope, rev, false);
-            if observed && !advanced {
-                // A racing writer already published a newer revision, which also invalidates
-                // every window for this write. Re-commit that revision unchanged so commit
-                // observers still receive exactly one revision event per write.
-                self.scope.update(self.inner.rev, |current| *current);
+        self.scope.batch(|| {
+            for (view, version, rows) in dirty {
+                view.publish(&self.scope, version, rows, false);
             }
-        }
+            let clock = &self.inner.clock;
+            let observed = self.scope.has_commit_observers();
+            if observed || clock.watchers.load(AtomicOrdering::SeqCst) > 0 {
+                let advanced = clock.publish(&self.scope, rev, false);
+                if observed && !advanced {
+                    // A racing writer already published a newer revision, which also invalidates
+                    // every window for this write. Re-commit that revision unchanged so commit
+                    // observers still receive exactly one revision event per write.
+                    self.scope.update(self.inner.rev, |current| *current);
+                }
+            }
+        });
         Some(out)
     }
 }

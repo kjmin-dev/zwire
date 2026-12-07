@@ -4,7 +4,12 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-import { computed, createScope } from '../../ts/packages/core/src/index.ts';
+import {
+  computed,
+  createScope,
+  disposeScope,
+  type ReactiveScope,
+} from '../../ts/packages/core/src/index.ts';
 import {
   createSyncBridge,
   hydratable,
@@ -58,13 +63,14 @@ async function main(): Promise<void> {
     });
   };
 
+  let clientScope: ReactiveScope | undefined;
   try {
     // 1. Receive dehydrated snapshot from Rust and hydrate client scope OUT OF ORDER
     const hydrateLine = await nextLine();
     assert.ok(hydrateLine.startsWith('HYDRATE:'), `Expected HYDRATE line, got: ${hydrateLine}`);
     const payload = JSON.parse(hydrateLine.slice('HYDRATE:'.length)) as HydratedState;
 
-    const clientScope = createScope();
+    clientScope = createScope();
     hydrate(clientScope, payload);
 
     // Lazily register signals AFTER hydrate() — each consumes its buffered server value
@@ -154,6 +160,9 @@ async function main(): Promise<void> {
       `examples/rust-ts-sync passed: Rust zwire <-> TS @zwire/core hydration, BigInt u64, ReactiveCollection Top-K, SyncBridge, and optimistic rebase verified (${summary.get()}).`,
     );
   } finally {
+    if (clientScope !== undefined) {
+      disposeScope(clientScope);
+    }
     lines.close();
     if (child.exitCode === null) {
       child.kill();

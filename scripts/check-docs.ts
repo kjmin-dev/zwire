@@ -275,6 +275,23 @@ function main(): void {
     );
   }
 
+  // 4. Scan docs/guides/* and bridges/wasm/README.md for deprecated JS `scope.dispose()` snippets
+  const snippetPaths: string[] = [path.join(ROOT_DIR, 'bridges', 'wasm', 'README.md')];
+  const guidesDir = path.join(ROOT_DIR, 'docs', 'guides');
+  if (fs.existsSync(guidesDir)) {
+    for (const entry of fs.readdirSync(guidesDir)) {
+      if (entry.endsWith('.md')) snippetPaths.push(path.join(guidesDir, entry));
+    }
+  }
+  for (const docPath of snippetPaths) {
+    const content = fs.readFileSync(docPath, 'utf8');
+    if (/\bscope\.dispose\(\)/.test(content)) {
+      errors.push(
+        `${path.relative(ROOT_DIR, docPath)} contains deprecated JS 'scope.dispose()' (use 'disposeScope(scope)')`,
+      );
+    }
+  }
+
   if (errors.length > 0) {
     console.error(`docs/API.md drift check FAILED (${errors.length} issue(s)):`);
     for (const err of errors) console.error(`  - ${err}`);

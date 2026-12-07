@@ -6,11 +6,17 @@ export interface PersistenceOptions {
   key: string;
   /** Application data version, independent of the IndexedDB structural version. Defaults to 1. */
   version?: number;
+  /** Optional migration hook invoked when a stored snapshot has a different version. */
+  migrate?: (storedVersion: number, patches: readonly StatePatch[]) => readonly StatePatch[];
+  /** Policy when stored version mismatches and no `migrate` hook is supplied. Defaults to `'error'`. */
+  onVersionMismatch?: 'error' | 'reset';
   onError?: ErrorReporter;
 }
 
 export interface LocalStorageOptions extends PersistenceOptions {
   storage?: Pick<Storage, 'getItem' | 'setItem'>;
+  /** Listen to `storage` events on `globalThis` to synchronize across browser tabs (default: false). */
+  syncTabs?: boolean;
 }
 
 export interface IndexedDbOptions extends PersistenceOptions {
@@ -18,7 +24,7 @@ export interface IndexedDbOptions extends PersistenceOptions {
   factory?: IDBFactory;
 }
 
-function load(raw: unknown, version: number): StatePatch[] {
+function load(raw: unknown, version: number, options: PersistenceOptions): StatePatch[] {
   if (raw === null || raw === undefined) return [];
   if (typeof raw !== 'string') throw new TypeError('Invalid stored snapshot');
   const snapshot: unknown = JSON.parse(raw);
@@ -26,21 +32,32 @@ function load(raw: unknown, version: number): StatePatch[] {
     !snapshot ||
     typeof snapshot !== 'object' ||
     !('version' in snapshot) ||
-    snapshot.version !== version ||
+    typeof snapshot.version !== 'number' ||
     !('patches' in snapshot)
   ) {
     throw new Error('Incompatible stored snapshot version');
   }
-  return decodePatches(snapshot.patches);
+  const patches = decodePatches(snapshot.patches);
+  if (snapshot.version !== version) {
+    if (options.migrate) return [...options.migrate(snapshot.version, patches)];
+    if (options.onVersionMismatch === 'reset') return [];
+    throw new Error('Incompatible stored snapshot version');
+  }
+  return patches;
 }
 
-function merge(raw: unknown, version: number, patches: readonly StatePatch[]): string {
-  const values = new Map(load(raw, version).map((p) => [p.key, p]));
+function merge(
+  raw: unknown,
+  version: number,
+  patches: readonly StatePatch[],
+  options: PersistenceOptions,
+): string {
+  const values = new Map(load(raw, version, options).map((p) => [p.key, p]));
   for (const patch of patches) values.set(patch.key, patch);
   return encode({ version, patches: [...values.values()] });
 }
 
-/** A version mismatch leaves the previous snapshot intact and raises an error. */
+/** A version mismatch leaves the previous snapshot intact and raises an error unless migrated or reset. */
 export function createLocalStorageAdapter(options: LocalStorageOptions): SyncAdapter {
   const storage = (): Pick<Storage, 'getItem' | 'setItem'> =>
     options.storage ?? globalThis.localStorage;
@@ -49,18 +66,45 @@ export function createLocalStorageAdapter(options: LocalStorageOptions): SyncAda
     subscribe(listener) {
       let snapshot: StatePatch[];
       try {
-        snapshot = load(storage().getItem(options.key), version);
+        snapshot = load(storage().getItem(options.key), version, options);
       } catch (error) {
         report(options.onError, error);
         return () => {};
       }
       if (snapshot.length) listener(snapshot);
-      return () => {};
+      if (options.syncTabs !== true || typeof globalThis.addEventListener !== 'function') {
+        return () => {};
+      }
+      const expectedStorage = options.storage;
+      const onStorage = (event: Event): void => {
+        const se = event as StorageEvent;
+        if (se.key !== options.key) return;
+        if (
+          expectedStorage !== undefined &&
+          se.storageArea != null &&
+          se.storageArea !== expectedStorage
+        ) {
+          return;
+        }
+        if (se.newValue === null || se.newValue === undefined) return;
+        let patches: StatePatch[];
+        try {
+          patches = load(se.newValue, version, options);
+        } catch (error) {
+          report(options.onError, error);
+          return;
+        }
+        if (patches.length) listener(patches);
+      };
+      globalThis.addEventListener('storage', onStorage);
+      return () => {
+        globalThis.removeEventListener('storage', onStorage);
+      };
     },
     push(patches) {
       try {
         const target = storage();
-        target.setItem(options.key, merge(target.getItem(options.key), version, patches));
+        target.setItem(options.key, merge(target.getItem(options.key), version, patches, options));
       } catch (error) {
         options.onError?.(error);
         throw error;
@@ -83,11 +127,15 @@ export function createIndexedDbAdapter(options: IndexedDbOptions): SyncAdapter {
     const opening = new Promise<IDBDatabase>((resolve, reject) => {
       const open = (options.factory ?? globalThis.indexedDB).open(options.database ?? 'zwire', 1);
       open.addEventListener('upgradeneeded', () => open.result.createObjectStore(STORE));
+      open.addEventListener('blocked', () => reject(new Error('IndexedDB open blocked')));
       open.addEventListener('error', () => reject(open.error));
       open.addEventListener('success', () => {
         const db = open.result;
         db.addEventListener('versionchange', () => {
           db.close();
+          if (connection === opening) connection = undefined;
+        });
+        db.addEventListener('close', () => {
           if (connection === opening) connection = undefined;
         });
         resolve(db);
@@ -110,8 +158,8 @@ export function createIndexedDbAdapter(options: IndexedDbOptions): SyncAdapter {
       let failure: unknown;
       request.addEventListener('success', () => {
         try {
-          if (patches) store.put(merge(request.result, version, patches), options.key);
-          else snapshot = load(request.result, version);
+          if (patches) store.put(merge(request.result, version, patches, options), options.key);
+          else snapshot = load(request.result, version, options);
         } catch (error) {
           failure = error;
           tx.abort();
@@ -160,6 +208,7 @@ export function createIndexedDbAdapter(options: IndexedDbOptions): SyncAdapter {
       };
     },
     async push(patches) {
+      if (!subscribed) throw new Error('IndexedDB adapter is detached');
       for (const { key } of patches) waiting?.add(key);
       try {
         // Freeze caller-owned mutable values before yielding to the database.

@@ -696,7 +696,87 @@ export {
   ]);
 }
 
+const COMPANION_SUBPATHS = [
+  'tx',
+  'collections',
+  'protocol',
+  'store',
+  'optics',
+  'resource',
+  'devtools',
+] as const;
+
+function verifyStarTopologyAndMirrorSubpaths(): void {
+  // 1. Core never imports companion subpaths
+  const coreDir = path.join(TS_ROOT_DIR, 'packages', 'core', 'src', 'core');
+  const coreFiles: string[] = [];
+  walkFiles(coreDir, coreFiles);
+  for (const file of coreFiles) {
+    if (!file.endsWith('.ts')) continue;
+    const content = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(TS_ROOT_DIR, file);
+    for (const spec of extractRelativeSpecifiers(content)) {
+      for (const comp of COMPANION_SUBPATHS) {
+        assert.strictEqual(
+          spec.includes(`/${comp}/`) || spec.endsWith(`/${comp}`),
+          false,
+          `Star Topology violation: ${rel} imports companion "${spec}"`,
+        );
+      }
+    }
+  }
+
+  // 2. Companions never import sibling companions (only core/ or self)
+  for (const comp of COMPANION_SUBPATHS) {
+    const compDir = path.join(TS_ROOT_DIR, 'packages', 'core', 'src', comp);
+    if (!fs.existsSync(compDir)) continue;
+    const files: string[] = [];
+    walkFiles(compDir, files);
+    for (const file of files) {
+      if (!file.endsWith('.ts')) continue;
+      const content = fs.readFileSync(file, 'utf8');
+      const rel = path.relative(TS_ROOT_DIR, file);
+      for (const spec of extractRelativeSpecifiers(content)) {
+        const resolved = path.resolve(path.dirname(file), spec);
+        for (const other of COMPANION_SUBPATHS) {
+          if (other === comp) continue;
+          const otherDir = path.join(TS_ROOT_DIR, 'packages', 'core', 'src', other) + path.sep;
+          assert.strictEqual(
+            resolved.startsWith(otherDir),
+            false,
+            `Star Topology violation: ${rel} imports sibling companion "${spec}"`,
+          );
+        }
+      }
+    }
+  }
+
+  // 3. UI adapters follow Mirror-Subpath rule
+  for (const pkgSpec of WORKSPACE_PACKAGES) {
+    if (pkgSpec.isCore) continue;
+    const srcDir = path.join(pkgSpec.dir, 'src');
+    const files: string[] = [];
+    walkFiles(srcDir, files);
+    for (const file of files) {
+      if (!file.endsWith('.ts') && !file.endsWith('.svelte')) continue;
+      const content = fs.readFileSync(file, 'utf8');
+      const rel = path.relative(TS_ROOT_DIR, file);
+      const base = path.basename(file, path.extname(file));
+      const mirror = COMPANION_SUBPATHS.find((c) => base === c || base.startsWith(`${c}-`));
+      for (const m of content.matchAll(/\bfrom\s+['"](@zwire\/[^'"]+)['"]/g)) {
+        const spec = m[1]!;
+        if (spec === '@zwire/core' || spec === pkgSpec.name) continue;
+        assert.ok(
+          mirror !== undefined && spec === `@zwire/core/${mirror}`,
+          `Mirror-Subpath violation: ${rel} imports "${spec}" (allowed: @zwire/core${mirror ? `, @zwire/core/${mirror}` : ''})`,
+        );
+      }
+    }
+  }
+}
+
 function main(): void {
+  verifyStarTopologyAndMirrorSubpaths();
   for (const pkgSpec of WORKSPACE_PACKAGES) {
     const manifest = JSON.parse(fs.readFileSync(pkgSpec.manifestPath, 'utf8')) as PackageManifest;
     verifyManifestAndExportPaths(pkgSpec, manifest);
@@ -710,7 +790,7 @@ function main(): void {
       ? `Bun ${(globalThis as unknown as { Bun: { version: string } }).Bun.version}`
       : `Node ${process.version}`;
   console.log(
-    `ts/packages/**/dist/ verification passed on ${runtime} (${WORKSPACE_PACKAGES.length} packages: exports, .d.ts, sourcemaps, tsrs/tsc declaration parity, runtime smoke, core-only & adapter NodeNext + Bundler consumer typechecks via tsrs + tsc).`,
+    `ts/packages/**/dist/ verification passed on ${runtime} (${WORKSPACE_PACKAGES.length} packages: star-topology, exports, .d.ts, sourcemaps, tsrs/tsc declaration parity, runtime smoke, core-only & adapter NodeNext + Bundler consumer typechecks via tsrs + tsc).`,
   );
 }
 

@@ -4,6 +4,7 @@ import {
   isNotReady,
   registerScopeCleanup,
   resolveScope,
+  runDetached,
   runUntracked,
 } from '../core/internal.ts';
 import type {
@@ -21,10 +22,21 @@ export type ResourceState<T> =
   | { readonly status: 'error'; readonly error: unknown; readonly value: T | undefined }
   | { readonly status: 'disposed' };
 
+export interface ResourceRetryOptions {
+  /** Maximum number of retry attempts after the initial load fails. */
+  readonly count: number;
+  /** Optional delay in milliseconds (or backoff function receiving 1-based attempt and error). */
+  readonly delayMs?: number | ((attempt: number, error: unknown) => number);
+}
+
 export interface ResourceOptions<T> {
   scope?: ReactiveScope;
   initialValue?: T;
   lazy?: boolean;
+  /** Opt-in automatic retry on failure (default: 0 retries). */
+  retry?: number | ResourceRetryOptions;
+  /** Retain previous resolved value while refreshing and on error (default: true). */
+  keepPreviousData?: boolean;
 }
 
 export interface Resource<T> {
@@ -46,6 +58,22 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
+function waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((done) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      done(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      done(!signal.aborted);
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /** Synchronous signal reads in load select its dependencies. SSR runs the loader once. */
 export function resource<T>(
   load: (signal: AbortSignal) => PromiseLike<T>,
@@ -58,6 +86,15 @@ export function resource<T>(
       ? { value: options.initialValue as T }
       : undefined;
   const isLazy = options?.lazy === true;
+  const keepPrevious = options?.keepPreviousData !== false;
+  const retryCount =
+    typeof options?.retry === 'number'
+      ? Math.max(0, Math.floor(options.retry))
+      : Math.max(0, Math.floor(options?.retry?.count ?? 0));
+  const retryDelay =
+    typeof options?.retry === 'object' && options.retry !== null
+      ? options.retry.delayMs
+      : undefined;
   const state = createAtom<ResourceState<T>>(
     scope,
     isLazy
@@ -72,28 +109,57 @@ export function resource<T>(
   let started = !isLazy;
   let disposed = false;
 
-  async function publish(
-    promise: PromiseLike<T>,
+  async function publishAttempt(
+    attempt: number,
+    currentPromise: PromiseLike<T> | undefined,
     signal: AbortSignal,
     wake: () => void,
+    syncError?: { error: unknown },
   ): Promise<void> {
-    let next: ResourceState<T>;
-    try {
-      next = { status: 'ready', value: await promise };
-    } catch (error) {
-      next = { status: 'error', error, value: previous?.value };
+    let lastError: unknown = syncError?.error;
+    let hasError = syncError !== undefined;
+
+    if (!hasError) {
+      try {
+        const value = await currentPromise!;
+        if (signal.aborted) return;
+        cancel = undefined;
+        previous = { value };
+        wake();
+        state.setValue({ status: 'ready', value });
+        return;
+      } catch (error) {
+        lastError = error;
+        hasError = true;
+      }
     }
     if (signal.aborted) return;
-    cancel = undefined;
-    if (next.status === 'ready') previous = { value: next.value };
-    wake();
-    state.setValue(next);
+    if (attempt >= retryCount) {
+      cancel = undefined;
+      wake();
+      state.setValue({ status: 'error', error: lastError, value: previous?.value });
+      return;
+    }
+    const nextAttempt = attempt + 1;
+    const delay =
+      typeof retryDelay === 'function' ? retryDelay(nextAttempt, lastError) : (retryDelay ?? 0);
+    if (!(await waitAbortable(delay, signal))) return;
+    if (signal.aborted) return;
+    let nextPromise: PromiseLike<T> | undefined;
+    let nextError: { error: unknown } | undefined;
+    try {
+      nextPromise = runUntracked(scope, () => load(signal));
+    } catch (error) {
+      nextError = { error };
+    }
+    return publishAttempt(nextAttempt, nextPromise, signal, wake, nextError);
   }
 
   function start(): void {
     reload.get();
     if (cancel) runUntracked(scope, cancel);
     if (disposed) return;
+    if (!keepPrevious) previous = undefined;
     const controller = new AbortController();
     let wake!: () => void;
     const suspended = new Promise<void>((res) => {
@@ -106,26 +172,36 @@ export function resource<T>(
 
     // Invoke load() before publishing 'pending' so reactive dependencies are always captured
     // even if a synchronous subscriber reacts to the 'pending' transition.
-    let promise: PromiseLike<T>;
+    let promise: PromiseLike<T> | undefined;
+    let syncError: { error: unknown } | undefined;
     try {
       promise = load(controller.signal);
     } catch (error) {
       if (controller.signal.aborted) return;
-      cancel = undefined;
-      wake();
-      state.setValue({ status: 'error', error, value: previous?.value });
-      return;
+      if (retryCount === 0) {
+        cancel = undefined;
+        wake();
+        state.setValue({ status: 'error', error, value: previous?.value });
+        return;
+      }
+      syncError = { error };
     }
 
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted) {
+      if (promise !== undefined) void Promise.resolve(promise).catch(() => {});
+      return;
+    }
     state.setValue(
       previous
         ? { status: 'refreshing', value: previous.value }
         : { status: 'pending', promise: suspended },
     );
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted) {
+      if (promise !== undefined) void Promise.resolve(promise).catch(() => {});
+      return;
+    }
 
-    void publish(promise, controller.signal, wake);
+    void publishAttempt(0, promise, controller.signal, wake, syncError);
   }
 
   function activate(): void {
@@ -133,7 +209,7 @@ export function resource<T>(
     started = true;
     try {
       if (scope.mode === 'ssr') runUntracked(scope, start);
-      else stop = effect(start, { scope });
+      else stop = runDetached(scope, () => effect(start, { scope }));
     } catch (error) {
       dispose();
       throw error;
@@ -147,7 +223,7 @@ export function resource<T>(
       return;
     }
     if (scope.mode === 'ssr') runUntracked(scope, start);
-    else if (stop === undefined) stop = effect(start, { scope });
+    else if (stop === undefined) stop = runDetached(scope, () => effect(start, { scope }));
     else reload.set((n) => n + 1);
   }
 
@@ -184,7 +260,7 @@ export function resource<T>(
   if (!isLazy) {
     try {
       if (scope.mode === 'ssr') runUntracked(scope, start);
-      else stop = effect(start, { scope });
+      else stop = runDetached(scope, () => effect(start, { scope }));
     } catch (error) {
       dispose();
       throw error;
@@ -205,7 +281,12 @@ export function resource<T>(
         },
         subscribe(listener: Subscriber<ResourceState<T>>): Unsubscribe {
           const unsub = state.subscribe(listener);
-          activate();
+          try {
+            activate();
+          } catch (err) {
+            unsub();
+            throw err;
+          }
           return unsub;
         },
       }
@@ -291,8 +372,11 @@ export function resolve<T>(fn: () => T, scope?: ReactiveScope): Promise<T> {
     }
 
     if (sc.mode === 'ssr') {
+      unregScope = registerScopeCleanup(sc, () => {
+        finish(false, new Error('Scope disposed'));
+      });
       const runSsr = (): void => {
-        if (settled) return;
+        if (settled || sc.disposed) return;
         try {
           finish(true, runUntracked(sc, fn));
         } catch (err) {
@@ -333,7 +417,7 @@ export function resolve<T>(fn: () => T, scope?: ReactiveScope): Promise<T> {
     unregScope = registerScopeCleanup(sc, () => {
       finish(false, new Error('Scope disposed'));
     });
-    stop = effect(run, { scope: sc });
+    stop = runDetached(sc, () => effect(run, { scope: sc }));
     if (settled) cleanup();
   });
 }

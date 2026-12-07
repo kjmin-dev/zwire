@@ -5,7 +5,7 @@ import { useCollectionSize, useCollectionTopK } from '@zwire/solid/collections';
 import { HydrationBoundary } from '@zwire/solid/protocol';
 import { useResource } from '@zwire/solid/resource';
 import { useOptimisticAction } from '@zwire/solid/tx';
-import { addOrder, type Board, type MountOptions } from '../shared/model.ts';
+import { type Board, type MountOptions } from '../shared/model.ts';
 
 type Child = string | Node | (() => unknown);
 
@@ -33,7 +33,7 @@ function el(
 
 function App(props: { board: Board }): SolidElement {
   // The instance for the scope provided above this component.
-  const { server, balance, orders, profile } = useScoped(props.board);
+  const { server, balance, orders, profile, addOrder } = useScoped(props.board);
 
   const available = useSignal(balance);
   const top = useCollectionTopK(orders, 3);
@@ -73,7 +73,7 @@ function App(props: { board: Board }): SolidElement {
     el('ol', { id: 'top' }, () =>
       top().map((order) => el('li', null, `${order.item} × ${order.qty}`)),
     ),
-    el('button', { id: 'add', onClick: () => addOrder(orders) }, 'Add order'),
+    el('button', { id: 'add', onClick: () => addOrder() }, 'Add order'),
   );
 }
 

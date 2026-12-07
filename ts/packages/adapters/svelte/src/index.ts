@@ -61,10 +61,16 @@ export function provideScope(
     if (given.disposed) throw new Error('[@zwire/svelte] provideScope() received a disposed scope');
     return given;
   };
-  onDestroy(() => {
-    if (owned) disposeScope(owned);
-  });
-  setContext(SCOPE_KEY, get);
+  try {
+    onDestroy(() => {
+      if (owned) disposeScope(owned);
+    });
+    setContext(SCOPE_KEY, get);
+  } catch {
+    throw new Error(
+      '[@zwire/svelte] provideScope() must be called during component initialization',
+    );
+  }
   return get();
 }
 
@@ -132,7 +138,9 @@ export function useAtom<T>(
       return read().get();
     },
     set current(value: T) {
-      (typeof signal === 'function' ? signal() : signal).set(() => value);
+      const sig = typeof signal === 'function' ? signal() : signal;
+      if (sig.setValue !== undefined) sig.setValue(value);
+      else sig.set(() => value);
     },
   };
 }
@@ -161,7 +169,10 @@ export function useSelector<T, S>(
         active = signal;
         subscribe = createSubscriber((update) => {
           if (isFieldSubscribable(signal)) {
-            return signal.subscribeField(selector, update, { equals: eq });
+            return signal.subscribeField(selector, update, {
+              equals: () => false,
+              scope: activeScope,
+            });
           }
           let hasActive = false;
           let activeVal: S;
@@ -176,7 +187,7 @@ export function useSelector<T, S>(
             (next) => {
               try {
                 const nextSel = selector(next);
-                if (hasActive && eq(activeVal, nextSel)) return;
+                if (hasActive && eq(activeVal, nextSel) && (!has || eq(last, nextSel))) return;
                 activeVal = nextSel;
                 hasActive = true;
                 update();
@@ -221,7 +232,8 @@ export function toWritable<T>(signal: WritableSignal<T>, options?: HookOptions):
   return {
     subscribe: toReadable(signal, options).subscribe,
     set(value) {
-      signal.set(() => value);
+      if (signal.setValue !== undefined) signal.setValue(value);
+      else signal.set(() => value);
     },
     update(updater) {
       signal.set(updater);

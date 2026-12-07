@@ -1931,3 +1931,305 @@ fn sync_nested_stale_evaluation_never_validates_an_uncommitted_value() {
     assert_eq!(scope.get(outer), 2);
     assert!(!interleave.load(Ordering::SeqCst));
 }
+
+#[test]
+fn pure_scalar_self_mutating_computed_does_not_cache_stale_value() {
+    let scope = Scope::new();
+    let count = scope.atom(0i64);
+    let weak = scope.downgrade();
+    let derived = scope.computed(move |cx| {
+        let v = cx.get(count);
+        if v == 0
+            && let Some(sc) = weak.upgrade()
+        {
+            sc.set(count, 1);
+        }
+        v * 10
+    });
+    assert_eq!(scope.get(derived), 10);
+    assert_eq!(scope.get(derived), 10);
+}
+
+#[test]
+fn dropping_hook_closure_reentrantly_does_not_panic() {
+    struct ReentrantDrop {
+        weak: crate::WeakScope,
+        atom: crate::Atom<i32>,
+    }
+    impl Drop for ReentrantDrop {
+        fn drop(&mut self) {
+            if let Some(sc) = self.weak.upgrade() {
+                let _ = sc.get(self.atom);
+            }
+        }
+    }
+
+    let scope = Scope::new();
+    let a = scope.atom(1i32);
+    let payload = ReentrantDrop {
+        weak: scope.downgrade(),
+        atom: a,
+    };
+    let guard = scope.on_watched(a, move || {
+        let _ = &payload;
+        None
+    });
+    drop(guard);
+    assert_eq!(scope.get(a), 1);
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_watched_self_mutating_computed_terminates_without_livelock() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::SyncScope;
+
+    let scope = SyncScope::new();
+    let counter = scope.atom(0i64);
+    let errors = Arc::new(AtomicUsize::new(0));
+    let errs_c = Arc::clone(&errors);
+    let _err_guard = scope.on_error(move |_, _| {
+        errs_c.fetch_add(1, Ordering::Relaxed);
+    });
+    let weak = scope.downgrade();
+    let self_mutating = scope.computed(move |cx| {
+        let v = cx.get(counter);
+        if v >= 1000
+            && let Some(sc) = weak.upgrade()
+        {
+            sc.set(counter, v + 1);
+        }
+        v
+    });
+    let _sub = scope.subscribe(self_mutating, |_| {});
+    scope.set(counter, 1000);
+    assert!(errors.load(Ordering::Relaxed) >= 1 || scope.get(counter) > 1000);
+}
+
+#[test]
+fn scope_child_scoped_scheduler_and_owner_catch_error() {
+    use alloc::rc::Rc;
+    use core::cell::{Cell, RefCell};
+
+    // 1. child_scope + on_dispose LIFO cascade
+    let parent = Scope::new();
+    let child = parent.child_scope();
+    let order = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let o1 = Rc::clone(&order);
+    child.on_dispose(move || o1.borrow_mut().push("child-1"));
+    let o2 = Rc::clone(&order);
+    child.on_dispose(move || o2.borrow_mut().push("child-2"));
+    parent.dispose_scope();
+    assert!(child.is_disposed());
+    assert_eq!(*order.borrow(), vec!["child-2", "child-1"]);
+
+    // 2. Scoped<T> RAII drop disposes scope
+    let disposed = Rc::new(Cell::new(false));
+    let d_flag = Rc::clone(&disposed);
+    {
+        let s = crate::Scoped::new(|sc| {
+            let a = sc.atom(42i32);
+            sc.on_dispose(move || d_flag.set(true));
+            a
+        });
+        assert_eq!(s.scope().get(*s), 42);
+    }
+    assert!(disposed.get());
+
+    // 3. with_scheduler defers flush until flush() or thunk runs
+    let pending: Rc<RefCell<Vec<Box<dyn FnOnce()>>>> = Rc::new(RefCell::new(Vec::new()));
+    let q = Rc::clone(&pending);
+    let sched_scope = Scope::with_scheduler(crate::ScopeMode::Client, move |thunk| {
+        q.borrow_mut().push(thunk);
+    });
+    let a = sched_scope.atom(0i32);
+    let seen = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let s_c = Rc::clone(&seen);
+    let _sub = sched_scope.subscribe(a, move |v| s_c.borrow_mut().push(*v));
+    sched_scope.set(a, 1);
+    assert!(seen.borrow().is_empty(), "deferred by scheduler");
+    assert_eq!(pending.borrow().len(), 1);
+    let thunk = pending.borrow_mut().pop().unwrap();
+    thunk();
+    assert_eq!(*seen.borrow(), vec![1]);
+
+    // 4. Owner::catch_error under std
+    #[cfg(feature = "std")]
+    {
+        let sc = Scope::new();
+        let mut owner = sc.owner();
+        let caught = Rc::new(RefCell::new(String::new()));
+        let c_ref = Rc::clone(&caught);
+        let res = owner.catch_error(
+            |_| -> i32 {
+                panic!("owner-boom");
+            },
+            move |msg| *c_ref.borrow_mut() = msg.to_owned(),
+        );
+        assert!(res.is_none());
+        assert_eq!(*caught.borrow(), "owner-boom");
+    }
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_scope_child_scoped_scheduler_projection_and_catch_error() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::{ScopeMode, SyncScope, SyncScoped};
+
+    // 1. child_scope + on_dispose
+    let parent = SyncScope::new();
+    let child = parent.child_scope();
+    let hit = Arc::new(AtomicBool::new(false));
+    let hit_c = Arc::clone(&hit);
+    child.on_dispose(move || hit_c.store(true, Ordering::SeqCst));
+    parent.dispose_scope();
+    assert!(child.is_disposed());
+    assert!(hit.load(Ordering::SeqCst));
+
+    // 2. SyncScoped RAII drop
+    let dropped = Arc::new(AtomicBool::new(false));
+    let d_c = Arc::clone(&dropped);
+    {
+        let s = SyncScoped::new(|sc| {
+            let a = sc.atom(7i32);
+            sc.on_dispose(move || d_c.store(true, Ordering::SeqCst));
+            a
+        });
+        assert_eq!(s.scope().get(*s), 7);
+    }
+    assert!(dropped.load(Ordering::SeqCst));
+
+    // 3. SyncScope::with_scheduler + flush()
+    let tasks: Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(Vec::new()));
+    let t_q = Arc::clone(&tasks);
+    let sched = SyncScope::with_scheduler(ScopeMode::Client, move |thunk| {
+        t_q.lock().unwrap().push(thunk);
+    });
+    let a = sched.atom(0i32);
+    let seen = Arc::new(Mutex::new(Vec::<i32>::new()));
+    let s_c = Arc::clone(&seen);
+    let _sub = sched.subscribe(a, move |v| s_c.lock().unwrap().push(*v));
+    sched.set(a, 5);
+    assert!(seen.lock().unwrap().is_empty());
+    sched.flush();
+    assert_eq!(*seen.lock().unwrap(), vec![5]);
+
+    // 4. SyncScope::projection
+    let sc = SyncScope::new();
+    let n = sc.atom(2i32);
+    let proj = sc.projection(Vec::<i32>::new(), move |cx, draft| {
+        let v = cx.get(n);
+        if draft.last() == Some(&v) {
+            return false;
+        }
+        draft.push(v);
+        true
+    });
+    assert_eq!(sc.get(proj), vec![2]);
+    sc.set(n, 3);
+    assert_eq!(sc.get(proj), vec![2, 3]);
+}
+
+#[test]
+fn scope_and_sync_scope_inspect_graph_v2() {
+    use crate::{ComputedOptions, GraphNodeKind, GraphNodeState};
+
+    let scope = Scope::new();
+    let a = scope.atom_with_eq(10i32, AtomOptions::new().label("price"));
+    let b = scope.computed_with(
+        move |cx, _| cx.get(a) * 2,
+        ComputedOptions::new()
+            .label("doubled")
+            .equals(|x, y| x == y),
+    );
+    let seen = Rc::new(Cell::new(0i32));
+    let seen_c = Rc::clone(&seen);
+    let _eff = scope.effect(move |cx| {
+        seen_c.set(cx.get(b));
+        None
+    });
+    assert_eq!(seen.get(), 20);
+
+    let snap = scope.inspect_graph();
+    let a_info = snap.iter().find(|n| n.id == a.id()).expect("atom");
+    let b_info = snap.iter().find(|n| n.id == b.id()).expect("computed");
+    assert_eq!(a_info.kind, GraphNodeKind::Atom);
+    assert_eq!(a_info.label.as_deref(), Some("price"));
+    assert_eq!(a_info.state, GraphNodeState::Clean);
+    assert_eq!(b_info.kind, GraphNodeKind::Computed);
+    assert_eq!(b_info.label.as_deref(), Some("doubled"));
+    assert_eq!(b_info.dependencies, vec![a.id()]);
+    assert!(a_info.subscribers.contains(&b.id()));
+    let effects: Vec<_> = snap
+        .iter()
+        .filter(|n| n.kind == GraphNodeKind::Effect)
+        .collect();
+    assert_eq!(effects.len(), 1);
+    assert_eq!(
+        snap.iter()
+            .filter(|n| n.kind == GraphNodeKind::Subscription)
+            .count(),
+        0
+    );
+    assert_eq!(effects[0].subscribers, Vec::new());
+
+    scope.dispose_scope();
+    assert_eq!(scope.inspect_graph(), Vec::new());
+
+    #[cfg(feature = "sync")]
+    {
+        use crate::{SyncAtomOptions, SyncComputedOptions, SyncScope};
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicI32, Ordering};
+
+        let sync = SyncScope::new();
+        let sa = sync.atom_with_eq(5i32, SyncAtomOptions::new().label("sync_price"));
+        let sb = sync.computed_with(
+            move |cx, _| cx.get(sa) + 1,
+            SyncComputedOptions::new()
+                .label("sync_next")
+                .equals(|x, y| x == y),
+        );
+        let s_seen = Arc::new(AtomicI32::new(0));
+        let s_seen_c = Arc::clone(&s_seen);
+        let _seff = sync.effect(move |cx| {
+            s_seen_c.store(cx.get(sb), Ordering::SeqCst);
+            None
+        });
+        assert_eq!(s_seen.load(Ordering::SeqCst), 6);
+
+        let ssnap = sync.inspect_graph();
+        let sa_info = ssnap.iter().find(|n| n.id == sa.id()).expect("sync atom");
+        let sb_info = ssnap
+            .iter()
+            .find(|n| n.id == sb.id())
+            .expect("sync computed");
+        assert_eq!(sa_info.kind, GraphNodeKind::Atom);
+        assert_eq!(sa_info.label.as_deref(), Some("sync_price"));
+        assert_eq!(sb_info.kind, GraphNodeKind::Computed);
+        assert_eq!(sb_info.label.as_deref(), Some("sync_next"));
+        assert_eq!(sb_info.dependencies, vec![sa.id()]);
+        assert_eq!(
+            ssnap
+                .iter()
+                .filter(|n| n.kind == GraphNodeKind::Effect)
+                .count(),
+            1
+        );
+        assert_eq!(
+            ssnap
+                .iter()
+                .filter(|n| n.kind == GraphNodeKind::Subscription)
+                .count(),
+            0
+        );
+
+        sync.dispose_scope();
+        assert_eq!(sync.inspect_graph(), Vec::new());
+    }
+}

@@ -20,11 +20,19 @@ export interface Server {
 export function createServer(balance: number, latencyMs = 300): Server {
   const wait = (signal: AbortSignal): Promise<void> =>
     new Promise((resolve, reject) => {
-      const timer = setTimeout(resolve, latencyMs);
-      signal.addEventListener('abort', () => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      const onAbort = (): void => {
         clearTimeout(timer);
         reject(signal.reason);
-      });
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, latencyMs);
+      signal.addEventListener('abort', onAbort, { once: true });
     });
   return {
     async reserve(amount, signal) {
@@ -45,11 +53,9 @@ export function createServer(balance: number, latencyMs = 300): Server {
  * gets its own balance, order list and profile.
  */
 export function defineBoard(server: Server) {
-  return scoped((scope) => ({
-    server,
-    // Keyed, so a dehydrated snapshot fills it before the first read.
-    balance: hydratable('balance', 0, { scope }),
-    orders: createQueryCollection<Order, number>({
+  return scoped((scope) => {
+    let nextId = 4;
+    const orders = createQueryCollection<Order, number>({
       scope,
       getId: (order) => order.id,
       compare: (a, b) => b.qty - a.qty || a.id - b.id,
@@ -58,10 +64,21 @@ export function defineBoard(server: Server) {
         { id: 2, item: 'Nuts', qty: 25 },
         { id: 3, item: 'Washers', qty: 60 },
       ],
-    }),
-    // Lazy: the request starts when the first component reads it.
-    profile: resource((signal) => server.loadProfile(signal), { scope, lazy: true }),
-  }));
+    });
+    return {
+      server,
+      // Keyed, so a dehydrated snapshot fills it before the first read.
+      balance: hydratable('balance', 0, { scope }),
+      orders,
+      /** Adds an order with a quantity high enough to enter the top of the list. */
+      addOrder(): void {
+        const id = nextId++;
+        orders.insert({ id, item: `Order ${id}`, qty: 50 + id });
+      },
+      // Lazy: the request starts when the first component reads it.
+      profile: resource((signal) => server.loadProfile(signal), { scope, lazy: true }),
+    };
+  });
 }
 
 export type Board = ReturnType<typeof defineBoard>;
@@ -71,12 +88,4 @@ export interface MountOptions {
   board: Board;
   /** Dehydrated state, as a server would send it. */
   state: Record<string, unknown>;
-}
-
-let nextId = 4;
-
-/** Adds an order with a quantity high enough to enter the top of the list. */
-export function addOrder(orders: ReturnType<Board>['orders']): void {
-  const id = nextId++;
-  orders.insert({ id, item: `Order ${id}`, qty: 50 + id });
 }

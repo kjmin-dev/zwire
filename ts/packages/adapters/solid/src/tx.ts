@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, type Accessor } from 'solid-js';
+import { createSignal, getOwner, onCleanup, type Accessor } from 'solid-js';
 import type { ReadableSignal, WritableSignal } from '@zwire/core';
 import type { DraftCommitOptions, OptimisticTx } from '@zwire/core/tx';
 import { useScope, type HookOptions } from './index.ts';
@@ -25,9 +25,11 @@ export interface OptimisticLayerHandle {
 /** An async optimistic mutation. */
 export interface OptimisticAction<A extends unknown[], R> {
   readonly pending: Accessor<boolean>;
+  readonly pendingCount: Accessor<number>;
   readonly error: Accessor<unknown>;
   run: (...args: A) => void;
   runAsync: (...args: A) => Promise<R>;
+  abort: () => void;
   reset: () => void;
 }
 
@@ -45,7 +47,14 @@ export interface DraftHandle {
  * Holds one optimistic layer for this component. The first `update` opens it, `settle` or
  * `revert` closes it, and disposing the owner reverts a layer that is still open.
  */
+function assertOwner(name: string): void {
+  if (!getOwner()) {
+    throw new Error(`[${PKG}] ${name}() must be called inside a reactive owner`);
+  }
+}
+
 export function useOptimisticLayer(options?: HookOptions): OptimisticLayerHandle {
+  assertOwner('useOptimisticLayer');
   const scope = options?.scope ?? useScope();
   const ctl = layerController(() => scope, PKG);
   // Notifications may arrive from zwire's flush, inside a Solid-owned scope.
@@ -66,18 +75,26 @@ export function useOptimisticAction<A extends unknown[], R>(
   fn: (tx: OptimisticTx, ...args: A) => Promise<R> | R,
   options?: OptimisticActionOptions<R>,
 ): OptimisticAction<A, R> {
+  assertOwner('useOptimisticAction');
   const scope = options?.scope ?? useScope();
   const ctl = actionController<A, R>(() => scope, fn, options);
-  const [state, setState] = createSignal(ctl.state(), { ownedWrite: true });
+  const [pending, setPending] = createSignal(false, { ownedWrite: true });
+  const [pendingCount, setPendingCount] = createSignal(0, { ownedWrite: true });
+  const [error, setError] = createSignal<unknown>(undefined, { ownedWrite: true });
   ctl.subscribe(() => {
-    setState(ctl.state());
+    const s = ctl.state();
+    setPending(s.pending);
+    setPendingCount(s.pendingCount);
+    setError(s.error);
   });
   onCleanup(ctl.unmount);
   return {
-    pending: () => state().pending,
-    error: () => state().error,
+    pending,
+    pendingCount,
+    error,
     run: ctl.run,
     runAsync: ctl.runAsync,
+    abort: ctl.abort,
     reset: ctl.reset,
   };
 }
@@ -87,6 +104,7 @@ export function useOptimisticAction<A extends unknown[], R>(
  * it, and disposing the owner discards a draft that is still open.
  */
 export function useDraft(options?: DraftOptions): DraftHandle {
+  assertOwner('useDraft');
   const scope = options?.scope ?? useScope();
   const ctl = draftController(() => scope, options?.base, PKG);
   const [version, setVersion] = createSignal(0, { ownedWrite: true });

@@ -19,26 +19,15 @@ import {
   getSyncEvalScope,
   linkSub,
   mkLink,
-  noop,
-  registerScopeCleanup,
-  resolveDepNode,
+  registerComputedFallback,
   runUntracked,
   safeOnError,
   setSyncEvalScope,
-  subscribeDep,
   unlinkSub,
   type DepNode,
   type Link,
 } from './scope.ts';
-import type {
-  Computed,
-  ComputedOptions,
-  EqualityFn,
-  ReactiveScope,
-  ReadableSignal,
-  Subscriber,
-  Unsubscribe,
-} from './types.ts';
+import type { Computed, ComputedOptions, EqualityFn, ReactiveScope } from './types.ts';
 
 const F_COMP_INIT = F_IS_COMPUTED | F_UNWATCHED | F_DIRTY;
 const F_CHECK_MASK = F_UNWATCHED | F_DIRTY | F_PENDING;
@@ -106,8 +95,39 @@ export function linkDep(dep: DepNode, sub: ComputedNode<any>): void {
       sub.flags |= F_EXTERNAL;
       sub._scope._hasExt = true;
     }
-    linkSub(link);
+    try {
+      linkSub(link);
+    } catch (err) {
+      if (prev !== undefined) prev.n = next;
+      else sub._deps = next;
+      if (next !== undefined) next.p = prev;
+      sub._u = prev;
+      throw err;
+    }
   }
+}
+
+function cleanupStaleLinks(node: ComputedNode<any>, unlink: boolean): unknown {
+  const tail = node._u;
+  let stale: Link | undefined = tail !== undefined ? tail.n : node._deps;
+  let staleErr: unknown = NO_ERR;
+  if (stale !== undefined) {
+    if (tail !== undefined) tail.n = undefined;
+    else node._deps = undefined;
+    do {
+      const nx: Link | undefined = stale.n;
+      stale.p = stale.n = undefined;
+      if (unlink) {
+        try {
+          unlinkSub(stale);
+        } catch (err) {
+          if (staleErr === NO_ERR) staleErr = err;
+        }
+      }
+      stale = nx;
+    } while (stale !== undefined);
+  }
+  return staleErr;
 }
 
 function eqSafe<T>(node: ComputedNode<T>, scope: ScopeImpl, eq: EqualityFn<T>, next: T): boolean {
@@ -139,6 +159,8 @@ function updateComputedWatched<T>(node: ComputedNode<T>, scope: ScopeImpl): void
   try {
     next = node._f(node._val);
   } catch (err) {
+    cleanupStaleLinks(node, (node.flags & F_UNWATCHED) === 0);
+    if ((node.flags & F_UNWATCHED) !== 0) node._r = undefined;
     if (!isNotReady(err)) {
       safeOnError(scope, err, (pf & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
     }
@@ -149,6 +171,7 @@ function updateComputedWatched<T>(node: ComputedNode<T>, scope: ScopeImpl): void
     node.flags &= ~F_RECURSED_CHECK;
   }
 
+  if ((node.flags & F_UNWATCHED) !== 0) node._r = undefined;
   const eq = node._eq;
   const changed =
     (pf & F_HAS_VALUE) === 0 ||
@@ -167,23 +190,7 @@ function updateComputedWatched<T>(node: ComputedNode<T>, scope: ScopeImpl): void
     }
   }
 
-  const tail = node._u as Link | undefined;
-  let stale: Link | undefined = tail !== undefined ? tail.n : node._deps;
-  let staleErr: unknown = NO_ERR;
-  if (stale !== undefined) {
-    if (tail !== undefined) tail.n = undefined;
-    else node._deps = undefined;
-    do {
-      const nx: Link | undefined = stale.n;
-      stale.p = stale.n = undefined;
-      try {
-        unlinkSub(stale);
-      } catch (err) {
-        if (staleErr === NO_ERR) staleErr = err;
-      }
-      stale = nx;
-    } while (stale !== undefined);
-  }
+  const staleErr = cleanupStaleLinks(node, (node.flags & F_UNWATCHED) === 0);
 
   if (onComp !== undefined) onComp(node, changed, performance.now() - t0);
   if (staleErr !== NO_ERR) throw staleErr;
@@ -209,6 +216,7 @@ function updateComputedUnwatched<T>(node: ComputedNode<T>, scope: ScopeImpl): vo
   try {
     next = node._f(node._val);
   } catch (err) {
+    cleanupStaleLinks(node, (node.flags & F_UNWATCHED) === 0);
     node._r = undefined;
     if (!isNotReady(err)) {
       safeOnError(scope, err, (pf & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
@@ -239,26 +247,7 @@ function updateComputedUnwatched<T>(node: ComputedNode<T>, scope: ScopeImpl): vo
     }
   }
 
-  const tail = node._u as Link | undefined;
-  let stale: Link | undefined = tail !== undefined ? tail.n : node._deps;
-  let staleErr: unknown = NO_ERR;
-  if (stale !== undefined) {
-    if (tail !== undefined) tail.n = undefined;
-    else node._deps = undefined;
-    const watched = (node.flags & F_UNWATCHED) === 0;
-    do {
-      const nx: Link | undefined = stale.n;
-      stale.p = stale.n = undefined;
-      if (watched) {
-        try {
-          unlinkSub(stale);
-        } catch (err) {
-          if (staleErr === NO_ERR) staleErr = err;
-        }
-      }
-      stale = nx;
-    } while (stale !== undefined);
-  }
+  const staleErr = cleanupStaleLinks(node, (node.flags & F_UNWATCHED) === 0);
 
   if (onComp !== undefined) onComp(node, changed, performance.now() - t0);
   if (staleErr !== NO_ERR) throw staleErr;
@@ -402,6 +391,7 @@ export class ComputedNode<T = any> extends BaseNode<T> implements Computed<T> {
     this._c = 0;
     this._r = undefined;
     this._rv = 0;
+    registerComputedFallback(makeComputedFallback);
   }
 
   _pull(f: number, scope: ScopeImpl): void {
@@ -427,6 +417,10 @@ export class ComputedNode<T = any> extends BaseNode<T> implements Computed<T> {
   }
 }
 
+function makeComputedFallback(scope: ScopeImpl, fn: () => any): ComputedNode<any> {
+  return new ComputedNode<any>(scope, fn);
+}
+
 /* @__NO_SIDE_EFFECTS__ */
 export function computed<T>(
   fn: (prev?: T) => T,
@@ -437,39 +431,4 @@ export function computed<T>(
     fn,
     options,
   );
-}
-
-export function subscribe<T>(
-  sig: ReadableSignal<T>,
-  listener: Subscriber<T>,
-  scope?: ReactiveScope,
-): Unsubscribe {
-  const ownerScope = scope as ScopeImpl | undefined;
-  if (ownerScope !== undefined && ownerScope._batchDepth < 0) return noop;
-  const fallback = ownerScope ?? (defaultScope as ScopeImpl);
-  let source: ScopeImpl;
-  let stop: Unsubscribe;
-  if (sig instanceof BaseNode) {
-    source = (sig as DepNode)._scope;
-    stop = subscribeDep(source, sig as DepNode, listener);
-  } else {
-    const dep = resolveDepNode(sig);
-    source = dep !== undefined ? dep._scope : fallback;
-    if (source._batchDepth < 0) return noop;
-    stop = subscribeDep(source, new ComputedNode<T>(source, () => sig.get()), listener);
-  }
-  if (ownerScope === undefined || source === ownerScope || stop === noop) return stop;
-  // An explicitly owned cross-scope subscription ends with either graph.
-  if (ownerScope._disposed) {
-    stop();
-    return noop;
-  }
-  const detach = (): void => {
-    unlinkOwner();
-    unlinkSource();
-    stop();
-  };
-  const unlinkOwner = registerScopeCleanup(ownerScope, detach);
-  const unlinkSource = registerScopeCleanup(source, detach);
-  return detach;
 }

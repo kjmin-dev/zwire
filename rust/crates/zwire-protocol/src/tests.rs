@@ -634,3 +634,60 @@ fn independently_created_bridges_have_distinct_transaction_ids() {
     };
     assert_ne!(first_id(), first_id());
 }
+
+#[test]
+fn wire_safe_int_quoting_integral_floats_and_strict_state_patch() {
+    use crate::{WireCodec, WireError};
+
+    assert_eq!(
+        WireValue::Int(i64::MAX).to_json(),
+        alloc::format!("\"{}\"", i64::MAX)
+    );
+    assert_eq!(i32::from_wire(&WireValue::Float(42.0)), Ok(42));
+    assert_eq!(
+        u64::from_wire(&WireValue::String(String::from("-1"))),
+        Err(WireError::OutOfRange)
+    );
+
+    let extra =
+        WireValue::from_json(r#"{"key":"a","value":1,"origin":"local","txId":"t1","extra":true}"#)
+            .unwrap();
+    assert!(matches!(
+        StatePatch::from_wire(&extra),
+        Err(WireError::TypeMismatch { .. })
+    ));
+
+    let empty_key =
+        WireValue::from_json(r#"{"key":"","value":1,"origin":"local","txId":"t1"}"#).unwrap();
+    assert!(matches!(
+        StatePatch::from_wire(&empty_key),
+        Err(WireError::TypeMismatch { .. })
+    ));
+
+    let missing = WireValue::from_json(r#"{"value":1,"origin":"local","txId":"t1"}"#).unwrap();
+    assert_eq!(
+        StatePatch::from_wire(&missing),
+        Err(WireError::MissingField("key"))
+    );
+
+    let bad_type =
+        WireValue::from_json(r#"{"key":123,"value":1,"origin":"local","txId":"t1"}"#).unwrap();
+    assert!(matches!(
+        StatePatch::from_wire(&bad_type),
+        Err(WireError::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn sync_bridge_detaches_on_scope_dispose() {
+    let scope = Scope::new();
+    let _atom = hydratable(&scope, "k", 0_i64);
+    let adapter = MockSyncAdapter::new();
+    let _bridge = create_sync_bridge(&scope, adapter.clone(), SyncBridgeOptions::new());
+    assert!(adapter.remote_cb.borrow().is_some());
+    scope.dispose_scope();
+    assert!(
+        adapter.remote_cb.borrow().is_none(),
+        "SyncBridge must detach remote listener when its scope is disposed"
+    );
+}

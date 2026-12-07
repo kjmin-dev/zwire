@@ -9,6 +9,8 @@ use zwire::prelude::*;
 
 type Listener = Rc<dyn Fn(&[StatePatch])>;
 
+const MAX_OUTGOING_BATCHES: usize = 1024;
+
 #[derive(Clone, Default)]
 struct Mailbox {
     outgoing: Rc<RefCell<VecDeque<String>>>,
@@ -17,9 +19,11 @@ struct Mailbox {
 
 impl SyncAdapter for Mailbox {
     fn push(&self, patches: &[StatePatch]) {
-        self.outgoing
-            .borrow_mut()
-            .push_back(StatePatch::slice_to_json(patches));
+        let mut queue = self.outgoing.borrow_mut();
+        if queue.len() >= MAX_OUTGOING_BATCHES {
+            queue.pop_front();
+        }
+        queue.push_back(StatePatch::slice_to_json(patches));
     }
 
     fn subscribe(&self, callback: Box<dyn Fn(&[StatePatch])>) -> Box<dyn FnOnce()> {
@@ -36,7 +40,7 @@ impl SyncAdapter for Mailbox {
 pub struct WireScope {
     scope: Scope,
     mailbox: Mailbox,
-    _bridge: SyncBridge,
+    bridge: Option<SyncBridge>,
 }
 
 impl WireScope {
@@ -54,7 +58,7 @@ impl WireScope {
         Self {
             scope: scope.clone(),
             mailbox,
-            _bridge: bridge,
+            bridge: Some(bridge),
         }
     }
 }
@@ -72,14 +76,50 @@ impl WireScope {
         let patches = StatePatch::vec_from_json(json).map_err(|error| error.to_string())?;
         let listener = self.mailbox.incoming.borrow().as_ref().cloned();
         if let Some(deliver) = listener {
+            let decode_err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+            let err_slot = Rc::clone(&decode_err);
+            let _guard = attach_inspector(
+                &self.scope,
+                InspectorHook {
+                    on_error: Some(Rc::new(move |msg, _| {
+                        let mut slot = err_slot.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(msg.to_owned());
+                        }
+                    })),
+                    ..InspectorHook::default()
+                },
+            );
             deliver(&patches);
+            if let Some(msg) = decode_err.borrow_mut().take() {
+                return Err(msg);
+            }
         }
         Ok(())
+    }
+
+    /// Peek at the oldest coalesced batch without removing it.
+    #[wasm_bindgen(js_name = peekPatchBatch)]
+    pub fn peek_patch_batch(&self) -> Option<String> {
+        self.mailbox.outgoing.borrow().front().cloned()
+    }
+
+    /// Drop the oldest coalesced batch after JS has processed it.
+    #[wasm_bindgen(js_name = dropPatchBatch)]
+    pub fn drop_patch_batch(&self) -> bool {
+        self.mailbox.outgoing.borrow_mut().pop_front().is_some()
     }
 
     /// Take the oldest coalesced batch, retaining boundaries between Rust transactions.
     #[wasm_bindgen(js_name = takePatchBatch)]
     pub fn take_patch_batch(&self) -> Option<String> {
         self.mailbox.outgoing.borrow_mut().pop_front()
+    }
+
+    /// Disconnects this peer from the Rust scope and clears queued batches immediately.
+    pub fn disconnect(&mut self) {
+        self.bridge.take();
+        self.mailbox.incoming.take();
+        self.mailbox.outgoing.borrow_mut().clear();
     }
 }

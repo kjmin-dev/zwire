@@ -37,10 +37,14 @@ function hydrateOnce(scope: ReactiveScope, state: HydratedState | undefined): vo
 export function useHydrate(state: HydratedState | undefined, options?: HookOptions): void {
   const provided = useScope();
   const scope = options?.scope ?? provided;
-  useState(() => {
+  const [hydratedScope, setHydratedScope] = useState<ReactiveScope>(() => {
     hydrateOnce(scope, state);
-    return undefined;
+    return scope;
   });
+  if (hydratedScope !== scope) {
+    hydrateOnce(scope, state);
+    setHydratedScope(scope);
+  }
   useEffect(() => {
     hydrateOnce(scope, state);
   }, [scope, state]);

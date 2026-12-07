@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { IDBFactory as MemoryDatabase } from 'fake-indexeddb';
-import { createScope } from '../packages/core/src/index.ts';
+import { createScope, disposeScope } from '../packages/core/src/index.ts';
 import {
   createSyncBridge,
   hydratable,
@@ -58,7 +58,7 @@ function testReplayWindow(): void {
   assert.equal(a.get(), 9);
   assert.equal(b.get(), 8);
   assert.equal(sends, 2);
-  for (let i = 0; i < 63; i++) receive([patch('b', i, String(i))]);
+  for (let i = 0; i < 255; i++) receive([patch('b', i, String(i))]);
   receive([patch('a', 10, 'r')]);
   assert.equal(a.get(), 10);
   bridge.dispose();
@@ -294,6 +294,94 @@ async function testNetworks(): Promise<void> {
   end();
 }
 
+async function testHardeningEdgeCases(): Promise<void> {
+  // 1. Persistence migrate & onVersionMismatch: 'reset'
+  const rows = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => rows.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      rows.set(key, value);
+    },
+  };
+  rows.set('mig', JSON.stringify({ version: 1, patches: [patch('old', 10, 'v1')] }));
+  let migrated: readonly StatePatch[] = [];
+  const migAdapter = createLocalStorageAdapter({
+    key: 'mig',
+    version: 2,
+    storage,
+    migrate: (_ver, ps) => ps.map((p) => ({ ...p, key: 'renamed' })),
+  });
+  migAdapter.subscribe((ps) => {
+    migrated = ps;
+  })();
+  assert.equal(migrated.length, 1);
+  assert.equal(migrated[0]!.key, 'renamed');
+
+  const resetAdapter = createLocalStorageAdapter({
+    key: 'mig',
+    version: 3,
+    storage,
+    onVersionMismatch: 'reset',
+  });
+  let resetLoaded = false;
+  resetAdapter.subscribe(() => {
+    resetLoaded = true;
+  })();
+  assert.equal(resetLoaded, false);
+
+  // 2. IndexedDB detached push rejects cleanly
+  const detachedIdb = createIndexedDbAdapter({ key: 'det', factory: new MemoryDatabase() });
+  await assert.rejects(Promise.resolve(detachedIdb.push([patch('x', 1, 'd1')])), /detached/);
+
+  // 3. Network 'remote' conflict prunes losing local key & SSE relative URL preserves lastEventId
+  const sockets: MockConnection[] = [];
+  const ws = createWebSocketAdapter({
+    url: 'ws://test.invalid',
+    initialDelayMs: 0,
+    open() {
+      const s = new MockConnection();
+      sockets.push(s);
+      return s as unknown as WebSocket;
+    },
+    resolveConflict: () => 'remote',
+  });
+  const got: (readonly StatePatch[])[] = [];
+  const stopWs = ws.subscribe((b) => got.push(b));
+  const pLocal = ws.push([patch('a', 1, 'loc1')]);
+  sockets[0]!.dispatchEvent(
+    new MessageEvent('message', { data: JSON.stringify([patch('a', 99, 'rem1')]) }),
+  );
+  await pLocal;
+  assert.deepEqual(got, [[patch('a', 99, 'rem1')]]);
+  sockets[0]!.dispatchEvent(new Event('open'));
+  assert.equal(sockets[0]!.sent.length, 0);
+  stopWs();
+
+  // 4. SyncBridge sync adapter.push error routes to onPushError + historySize
+  const sc = createScope();
+  const a = hydratable('a', 0, { scope: sc });
+  const pushErrors: unknown[] = [];
+  const bridge = createSyncBridge(
+    sc,
+    {
+      push() {
+        throw new Error('sync-push-boom');
+      },
+      subscribe: () => () => {},
+    },
+    {
+      historySize: 4,
+      onPushError(err) {
+        pushErrors.push(err);
+      },
+    },
+  );
+  a.set(1);
+  assert.equal(pushErrors.length, 1);
+  bridge.dispose();
+  disposeScope(sc);
+}
+
 export async function testBrowserSyncAdapters(): Promise<void> {
   testDefaultPeerIds();
   testReplayWindow();
@@ -301,4 +389,5 @@ export async function testBrowserSyncAdapters(): Promise<void> {
   await testPersistence();
   await testBroadcast();
   await testNetworks();
+  await testHardeningEdgeCases();
 }

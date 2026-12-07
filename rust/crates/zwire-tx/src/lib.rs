@@ -207,10 +207,14 @@ impl OptimisticLayer {
         let seq = self.seq;
         let sc = self.scope.clone();
         sc.batch(|| {
+            // Strip all touched atoms first so a panicking sibling intent cannot leave
+            // remaining intents permanently leaked.
             strip_layer_intents(&sc, first, seq);
+            for &id in &extra {
+                strip_layer_intents(&sc, id, seq);
+            }
             let _ = recompute_atom_effective_value(&sc, first);
             for id in extra {
-                strip_layer_intents(&sc, id, seq);
                 let _ = recompute_atom_effective_value(&sc, id);
             }
         });
@@ -432,6 +436,13 @@ impl OptimisticGuard {
         self.layer.settle_with(server_update);
     }
 
+    /// Returns a mutable reference to the underlying [`OptimisticLayer`], allowing interop with
+    /// APIs such as `TransactionalCollection::optimistic`.
+    #[inline]
+    pub const fn layer_mut(&mut self) -> &mut OptimisticLayer {
+        &mut self.layer
+    }
+
     /// Consumes this guard and atomically settles with a fallible `server_update`.
     #[inline]
     pub fn try_settle<R, E>(
@@ -445,6 +456,17 @@ impl OptimisticGuard {
 impl Drop for OptimisticGuard {
     fn drop(&mut self) {
         if self.layer.is_active() {
+            #[cfg(feature = "std")]
+            {
+                if std::thread::panicking() {
+                    drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(
+                        || {
+                            self.layer.revert();
+                        },
+                    )));
+                    return;
+                }
+            }
             self.layer.revert();
         }
     }
@@ -459,6 +481,9 @@ struct DraftState {
     closed: bool,
     writes: BTreeMap<NodeId, AnyVal>,
     read_versions: BTreeMap<NodeId, u64>,
+    read_snapshots: BTreeMap<NodeId, AnyVal>,
+    computed_memo: BTreeMap<NodeId, AnyVal>,
+    memo_depth: usize,
 }
 
 struct DraftOverlay {
@@ -474,6 +499,9 @@ impl DraftOverlay {
             }
             if let Some(staged) = st.writes.get(&id) {
                 return Ok(Rc::clone(staged));
+            }
+            if let Some(cached) = st.read_snapshots.get(&id) {
+                return Ok(Rc::clone(cached));
             }
         }
 
@@ -492,6 +520,9 @@ impl DraftOverlay {
             return Err(DraftError::Closed);
         }
         st.read_versions.entry(id).or_insert(ver);
+        st.read_snapshots
+            .entry(id)
+            .or_insert_with(|| Rc::clone(&val));
         Ok(val)
     }
 
@@ -501,6 +532,7 @@ impl DraftOverlay {
             return Err(DraftError::Closed);
         }
         st.writes.insert(id, next);
+        st.computed_memo.clear();
         Ok(())
     }
 }
@@ -562,11 +594,32 @@ impl DraftInterceptor for RcDraftInterceptor {
     }
 
     fn read_computed(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, CoreError> {
-        if self.0.state.borrow().closed {
-            return Err(CoreError::Disposed);
+        {
+            let mut st = self.0.state.borrow_mut();
+            if st.closed {
+                return Err(CoreError::Disposed);
+            }
+            if let Some(cached) = st.computed_memo.get(&id) {
+                return Ok(Rc::clone(cached));
+            }
+            st.memo_depth += 1;
         }
+        let overlay = Rc::clone(&self.0);
+        let _memo_guard = DropGuard::new(overlay, |ov| {
+            let mut st = ov.state.borrow_mut();
+            st.memo_depth = st.memo_depth.saturating_sub(1);
+            if st.memo_depth == 0 {
+                st.computed_memo.clear();
+            }
+        });
         let interceptor: Rc<dyn DraftInterceptor> = Rc::new(Self(Rc::clone(&self.0)));
-        eval_computed_for_draft(scope, id, interceptor)
+        let val = eval_computed_for_draft(scope, id, interceptor)?;
+        self.0
+            .state
+            .borrow_mut()
+            .computed_memo
+            .insert(id, Rc::clone(&val));
+        Ok(val)
     }
 }
 
@@ -610,6 +663,9 @@ impl Draft {
                     closed: false,
                     writes: BTreeMap::new(),
                     read_versions: BTreeMap::new(),
+                    read_snapshots: BTreeMap::new(),
+                    computed_memo: BTreeMap::new(),
+                    memo_depth: 0,
                 }),
             }),
         }
@@ -652,9 +708,10 @@ impl Draft {
         if get_committed_val(&self.scope, id).is_ok() {
             return self.overlay.read_atom_raw(&self.scope, id);
         }
-        let interceptor: Rc<dyn DraftInterceptor> =
-            Rc::new(RcDraftInterceptor(Rc::clone(&self.overlay)));
-        eval_computed_for_draft(&self.scope, id, interceptor).map_err(DraftError::from)
+        let interceptor = RcDraftInterceptor(Rc::clone(&self.overlay));
+        interceptor
+            .read_computed(&self.scope, id)
+            .map_err(DraftError::from)
     }
 
     /// Zero-copy borrow read inside this draft.
@@ -730,10 +787,12 @@ impl Draft {
                 )
             };
 
-            for (id, expected_ver) in reads {
+            for &(id, _) in &reads {
                 if is_external_node(&self.scope, id) {
                     poll_external_if_needed(&self.scope, id);
                 }
+            }
+            for (id, expected_ver) in reads {
                 let version = match base {
                     DraftBase::Effective => {
                         get_effective_val_and_ver(&self.scope, id).map(|(_, version)| version)
@@ -752,6 +811,8 @@ impl Draft {
             let mut st = self.overlay.state.borrow_mut();
             st.closed = true;
             st.read_versions.clear();
+            st.read_snapshots.clear();
+            st.computed_memo.clear();
             core::mem::take(&mut st.writes)
         };
 
@@ -787,6 +848,9 @@ impl Draft {
         st.closed = true;
         st.writes.clear();
         st.read_versions.clear();
+        st.read_snapshots.clear();
+        st.computed_memo.clear();
+        st.memo_depth = 0;
     }
 }
 

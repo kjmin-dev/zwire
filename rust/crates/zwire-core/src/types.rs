@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -82,6 +83,56 @@ pub enum ErrorSource {
     Effect,
     /// Error during flush hook execution.
     FlushHook,
+}
+
+/// Reactive node kind returned by [`crate::Scope::inspect_graph`] and `SyncScope::inspect_graph`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphNodeKind {
+    /// Writable reactive atom.
+    Atom,
+    /// Lazy derived computation.
+    Computed,
+    /// User-created reactive effect.
+    Effect,
+    /// Active signal subscription.
+    Subscription,
+}
+
+/// Current evaluation state of a node in a graph snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphNodeState {
+    /// Up-to-date and clean.
+    Clean,
+    /// Upstream dependency may have changed; verification pending.
+    Pending,
+    /// Known stale and needs recomputation on next read.
+    Dirty,
+    /// Last evaluation failed with an error.
+    Error,
+    /// Node has been disposed.
+    Disposed,
+}
+
+/// Snapshot metadata for a live node returned by [`crate::Scope::inspect_graph`] or
+/// `SyncScope::inspect_graph`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphNodeInfo {
+    /// Generational arena identifier for this node.
+    pub id: NodeId,
+    /// Reactive node kind.
+    pub kind: GraphNodeKind,
+    /// Optional developer-supplied label.
+    pub label: Option<String>,
+    /// Current reactive state.
+    pub state: GraphNodeState,
+    /// Current monotonic version counter.
+    pub version: u64,
+    /// Upstream dependency node identifiers.
+    pub dependencies: Vec<NodeId>,
+    /// Downstream subscriber node identifiers.
+    pub subscribers: Vec<NodeId>,
+    /// Ordered optimistic layer sequence numbers active on this atom.
+    pub optimistic_layers: Vec<u64>,
 }
 
 /// Errors returned by fallible signal reads.
@@ -290,6 +341,7 @@ pub(crate) type TypedEqFn<T> = Rc<dyn Fn(&T, &T) -> bool>;
 pub struct AtomOptions<T: 'static> {
     pub(crate) equals: Option<TypedEqFn<T>>,
     pub(crate) key: Option<String>,
+    pub(crate) label: Option<String>,
     pub(crate) on_watched: Option<WatchedCallback>,
     pub(crate) on_unwatched: Option<UnwatchedCallback>,
 }
@@ -299,6 +351,7 @@ impl<T: 'static> fmt::Debug for AtomOptions<T> {
         f.debug_struct("AtomOptions")
             .field("has_equals", &self.equals.is_some())
             .field("key", &self.key)
+            .field("label", &self.label)
             .field("has_on_watched", &self.on_watched.is_some())
             .field("has_on_unwatched", &self.on_unwatched.is_some())
             .finish()
@@ -317,6 +370,7 @@ impl<T: 'static> AtomOptions<T> {
         Self {
             equals: None,
             key: None,
+            label: None,
             on_watched: None,
             on_unwatched: None,
         }
@@ -334,6 +388,12 @@ impl<T: 'static> AtomOptions<T> {
     /// Registers this atom under a string key for hydration and sync protocols.
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
+        self
+    }
+
+    /// Sets an optional developer label reported by [`crate::Scope::inspect_graph`].
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -359,6 +419,7 @@ impl<T: 'static> AtomOptions<T> {
 /// Configuration options for creating a [`Computed<T>`].
 pub struct ComputedOptions<T: 'static> {
     pub(crate) equals: Option<TypedEqFn<T>>,
+    pub(crate) label: Option<String>,
     pub(crate) on_watched: Option<WatchedCallback>,
     pub(crate) on_unwatched: Option<UnwatchedCallback>,
 }
@@ -367,6 +428,7 @@ impl<T: 'static> fmt::Debug for ComputedOptions<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ComputedOptions")
             .field("has_equals", &self.equals.is_some())
+            .field("label", &self.label)
             .field("has_on_watched", &self.on_watched.is_some())
             .field("has_on_unwatched", &self.on_unwatched.is_some())
             .finish()
@@ -384,6 +446,7 @@ impl<T: 'static> ComputedOptions<T> {
     pub fn new() -> Self {
         Self {
             equals: None,
+            label: None,
             on_watched: None,
             on_unwatched: None,
         }
@@ -395,6 +458,12 @@ impl<T: 'static> ComputedOptions<T> {
         F: Fn(&T, &T) -> bool + 'static,
     {
         self.equals = Some(Rc::new(eq));
+        self
+    }
+
+    /// Sets an optional developer label reported by [`crate::Scope::inspect_graph`].
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
         self
     }
 

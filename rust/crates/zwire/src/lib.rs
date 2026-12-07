@@ -23,6 +23,8 @@ pub mod store;
 
 #[cfg(feature = "derive")]
 pub use zwire_derive::ReactiveStore;
+#[cfg(all(feature = "derive", feature = "sync"))]
+pub use zwire_derive::SyncReactiveStore;
 
 #[cfg(feature = "collections")]
 pub use zwire_collections as collections;
@@ -64,6 +66,8 @@ pub use transactional_collection::{RowEdit, TransactionalCollection};
 pub mod prelude {
     #[cfg(feature = "derive")]
     pub use crate::ReactiveStore;
+    #[cfg(all(feature = "derive", feature = "sync"))]
+    pub use crate::SyncReactiveStore;
     #[cfg(all(feature = "tx", feature = "collections"))]
     pub use crate::TransactionalCollection;
     #[cfg(feature = "collections")]
@@ -71,14 +75,14 @@ pub mod prelude {
     #[cfg(feature = "core")]
     pub use crate::core::{
         Atom, AtomOptions, BatchGuard, Computed, ComputedOptions, CoreError, EvalContext,
-        HookGuard, NodeId, Owner, OwnerId, Scope, ScopeMode, Signal, Subscription, WatchOptions,
-        WeakScope,
+        GraphNodeInfo, GraphNodeKind, GraphNodeState, HookGuard, NodeId, Owner, OwnerId, Scope,
+        ScopeMode, Scoped, Signal, Subscription, WatchOptions, WeakScope,
     };
     #[cfg(feature = "sync")]
     pub use crate::core::{
         SyncAtom, SyncAtomOptions, SyncBatchGuard, SyncCleanupFn, SyncComputed,
-        SyncComputedOptions, SyncEvalContext, SyncHookGuard, SyncOwner, SyncScope, SyncSignal,
-        SyncSubscription, WeakSyncScope,
+        SyncComputedOptions, SyncEvalContext, SyncHookGuard, SyncOwner, SyncScope, SyncScoped,
+        SyncSignal, SyncSubscription, WeakSyncScope,
     };
     #[cfg(feature = "core")]
     pub use crate::optics::Lens;
@@ -91,9 +95,10 @@ pub mod prelude {
     #[cfg(all(feature = "protocol", feature = "sync"))]
     pub use crate::protocol::{
         SyncExternalSource, SyncInspectorGuard, SyncInspectorHook, ThreadSyncAdapter,
-        ThreadSyncBridge, attach_sync_inspector, create_thread_sync_bridge,
-        from_sync_external_source, register_sync_hydratable, sync_dehydrate, sync_dehydrate_json,
-        sync_hydratable, sync_hydrate, sync_hydrate_json,
+        ThreadSyncBridge, ThreadSyncBridgeOptions, attach_sync_inspector,
+        create_thread_sync_bridge, create_thread_sync_bridge_with, from_sync_external_source,
+        from_sync_external_source_with_eq, register_sync_hydratable, sync_dehydrate,
+        sync_dehydrate_json, sync_hydratable, sync_hydrate, sync_hydrate_json,
     };
     #[cfg(feature = "core")]
     pub use crate::resource::{Resource, ResourceState};

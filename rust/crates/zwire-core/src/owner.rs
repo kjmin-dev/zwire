@@ -128,6 +128,27 @@ macro_rules! owner {
                 self.track_subscription(sub);
             }
 
+            /// Runs `f` and catches any unwinding panic, routing its message to `handler`.
+            #[cfg(feature = "std")]
+            pub fn catch_error<R>(
+                &mut self,
+                f: impl FnOnce(&mut Self) -> R,
+                handler: impl FnOnce(&str),
+            ) -> Option<R> {
+                match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| f(self))) {
+                    Ok(value) => Some(value),
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<alloc::string::String>().map(alloc::string::String::as_str))
+                            .unwrap_or("panic");
+                        handler(msg);
+                        None
+                    }
+                }
+            }
+
             /// Disposes this owner and cascades bottom-up LIFO to all child owners, subscriptions,
             /// cleanups, and owned nodes inside a single batch. Safe to call repeatedly.
             pub fn dispose(&mut self) {
@@ -166,3 +187,128 @@ owner!(
     Send,
     Sync
 );
+
+/// RAII wrapper pairing a [`Scope`] with a domain value created inside it.
+///
+/// Dropping `Scoped<T>` automatically calls [`Scope::dispose_scope`].
+#[derive(Debug)]
+#[must_use = "dropping Scoped<T> immediately disposes its scope"]
+pub struct Scoped<T> {
+    scope: Scope,
+    value: T,
+}
+
+impl<T> Scoped<T> {
+    /// Creates a new [`Scope`] and builds `T` inside it.
+    pub fn new(factory: impl FnOnce(&Scope) -> T) -> Self {
+        let scope = Scope::new();
+        let value = factory(&scope);
+        Self { scope, value }
+    }
+
+    /// Creates a child [`Scope`] bound to `parent` and builds `T` inside it.
+    pub fn in_parent(parent: &Scope, factory: impl FnOnce(&Scope) -> T) -> Self {
+        let scope = parent.child_scope();
+        let value = factory(&scope);
+        Self { scope, value }
+    }
+
+    /// Returns a reference to the owned [`Scope`].
+    #[inline]
+    pub const fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    /// Disposes the underlying scope immediately.
+    #[inline]
+    pub fn dispose(&mut self) {
+        self.scope.dispose_scope();
+    }
+}
+
+impl<T> core::ops::Deref for Scoped<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<T> core::ops::DerefMut for Scoped<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<T> Drop for Scoped<T> {
+    fn drop(&mut self) {
+        self.scope.dispose_scope();
+    }
+}
+
+/// Thread-safe RAII wrapper pairing a [`SyncScope`] with a domain value created inside it.
+///
+/// Dropping `SyncScoped<T>` automatically calls [`SyncScope::dispose_scope`].
+#[cfg(feature = "sync")]
+#[derive(Debug)]
+#[must_use = "dropping SyncScoped<T> immediately disposes its scope"]
+pub struct SyncScoped<T> {
+    scope: SyncScope,
+    value: T,
+}
+
+#[cfg(feature = "sync")]
+impl<T> SyncScoped<T> {
+    /// Creates a new [`SyncScope`] and builds `T` inside it.
+    pub fn new(factory: impl FnOnce(&SyncScope) -> T) -> Self {
+        let scope = SyncScope::new();
+        let value = factory(&scope);
+        Self { scope, value }
+    }
+
+    /// Creates a child [`SyncScope`] bound to `parent` and builds `T` inside it.
+    pub fn in_parent(parent: &SyncScope, factory: impl FnOnce(&SyncScope) -> T) -> Self {
+        let scope = parent.child_scope();
+        let value = factory(&scope);
+        Self { scope, value }
+    }
+
+    /// Returns a reference to the owned [`SyncScope`].
+    #[inline]
+    pub const fn scope(&self) -> &SyncScope {
+        &self.scope
+    }
+
+    /// Disposes the underlying scope immediately.
+    #[inline]
+    pub fn dispose(&mut self) {
+        self.scope.dispose_scope();
+    }
+}
+
+#[cfg(feature = "sync")]
+impl<T> core::ops::Deref for SyncScoped<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+#[cfg(feature = "sync")]
+impl<T> core::ops::DerefMut for SyncScoped<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+#[cfg(feature = "sync")]
+impl<T> Drop for SyncScoped<T> {
+    fn drop(&mut self) {
+        self.scope.dispose_scope();
+    }
+}

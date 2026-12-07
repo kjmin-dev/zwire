@@ -274,10 +274,13 @@ export async function loadFixtures(generate: 'client' | 'server', dev: boolean):
       fileURLToPath(import.meta.resolve('@zwire/svelte/ScopeProvider.svelte')),
       'utf8',
     );
-    await load(
-      'ScopeProvider',
-      compile(provider, { generate, dev, filename: 'ScopeProvider.svelte' }).js.code,
-    );
+    const compiledProvider = compile(provider, { generate, dev, filename: 'ScopeProvider.svelte' });
+    if (compiledProvider.warnings.length > 0) {
+      throw new Error(
+        `ScopeProvider.svelte emitted Svelte compiler warnings: ${compiledProvider.warnings.map((w) => w.code).join(', ')}`,
+      );
+    }
+    await load('ScopeProvider', compiledProvider.js.code);
 
     const components = {} as Record<FixtureName, Component<any>>;
     for (const name of Object.keys(COMPONENTS) as FixtureName[]) {

@@ -82,7 +82,9 @@ export function useAtom<T>(
 ): Ref<T> {
   assertEffectScope('useAtom');
   return bridge(signal, options?.scope, (value) => {
-    resolve(signal).set(() => value);
+    const sig = resolve(signal);
+    if (sig.setValue !== undefined) sig.setValue(value);
+    else sig.set(() => value);
   });
 }
 
@@ -103,10 +105,11 @@ export function useSelector<T, S>(
     watchEffect(
       (onCleanup) => {
         const sig = resolve(source);
+        const activeScope = toRaw(toValue(sc));
         onCleanup(
           isFieldSubscribable(sig)
-            ? sig.subscribeField(selector, trigger, { equals: eq })
-            : subscribe(sig, trigger, toValue(sc)),
+            ? sig.subscribeField(selector, trigger, { equals: () => false, scope: activeScope })
+            : subscribe(sig, trigger, activeScope),
         );
       },
       { flush: 'sync' },

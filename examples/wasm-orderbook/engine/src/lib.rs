@@ -25,7 +25,7 @@ impl OrderBook {
         let scope = Scope::new();
         let bids: Bids = ReactiveCollection::new(&scope, |bid| bid.0, |a, b| b.1.cmp(&a.1));
         bids.upsert_many([(1, 100), (2, 110)]);
-        let best = hydratable(&scope, "best", bids.get_top_k(1)[0].1);
+        let best = hydratable(&scope, "best", bids.get_top_k(1).first().map_or(0, |b| b.1));
         let balance = hydratable(&scope, "balance", 1_000);
         hydratable(&scope, "ticket", 0_u64);
         let note = hydratable(&scope, "note", String::new());
@@ -47,7 +47,8 @@ impl OrderBook {
         self.scope.batch(|| {
             let next_bid = self.scope.get(self.best).saturating_add(15);
             self.bids.upsert((3, next_bid));
-            self.scope.set(self.best, self.bids.get_top_k(1)[0].1);
+            self.scope
+                .set(self.best, self.bids.get_top_k(1).first().map_or(0, |b| b.1));
             self.scope.set(
                 self.balance,
                 self.scope.get(self.balance).saturating_add(500),

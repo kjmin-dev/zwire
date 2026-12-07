@@ -66,6 +66,7 @@ export interface SyncBridgeOptions {
   atoms?: Record<string, WritableSignal<any>>;
   filter?: (key: string) => boolean;
   createTxId?: () => string;
+  historySize?: number;
   onPushError?: (error: unknown, patches: readonly StatePatch[]) => void;
 }
 
@@ -325,26 +326,40 @@ export function createSyncBridge(
   }
 
   const pending = new Map<string, unknown>();
-  const history = new TransactionHistory();
+  const history = new TransactionHistory(opts?.historySize);
   let applyingRemote = false;
   let disposed = false;
+
+  const reportPushError = (err: unknown, patches: readonly StatePatch[]): void => {
+    try {
+      if (opts?.onPushError) opts.onPushError(err, patches);
+      else sc._inst?.onError?.(err, 'flushHook');
+    } catch {
+      // Keep push error reporting isolated if an error reporter throws.
+    }
+  };
 
   const flushPending = (): void => {
     if (disposed || pending.size === 0) return;
     const txId = mkTxId();
-    remember(history.sent, txId);
+    remember(history.sent, txId, history.limit);
     const patches: StatePatch[] = [];
     for (const [key, value] of pending) patches.push({ key, value, origin: 'local', txId });
     pending.clear();
-    const res = adapter.push(patches);
+    let res: void | Promise<void>;
+    if (opts?.onPushError) {
+      try {
+        res = adapter.push(patches);
+      } catch (err) {
+        reportPushError(err, patches);
+        return;
+      }
+    } else {
+      res = adapter.push(patches);
+    }
     if (typeof (res as PromiseLike<void> | undefined)?.then === 'function') {
       void Promise.resolve(res).catch((err: unknown) => {
-        try {
-          if (opts?.onPushError) opts.onPushError(err, patches);
-          else sc._inst?.onError?.(err, 'flushHook');
-        } catch {
-          // Keep async rejection isolated if an error reporter throws.
-        }
+        reportPushError(err, patches);
       });
     }
   };

@@ -84,10 +84,13 @@ function network(
   function reconnect(): void {
     disconnect();
     if (!listener || timer !== undefined) return;
+    const jittered =
+      delay === 0 ? 0 : Math.max(1, Math.round(delay * (0.75 + Math.random() * 0.5)));
     timer = setTimeout(() => {
       timer = undefined;
       connect();
-    }, delay);
+    }, jittered);
+    (timer as { unref?: () => void }).unref?.();
     delay = Math.min(maxDelay, Math.max(1, delay * 2));
   }
 
@@ -126,11 +129,41 @@ function network(
       const resolve = options.resolveConflict;
       if (resolve && queue.length) {
         const local = new Map<string, StatePatch>();
-        for (const batch of queue) for (const patch of batch.patches) local.set(patch.key, patch);
+        const queuedTxIds = new Set<string>();
+        for (const batch of queue) {
+          for (const patch of batch.patches) {
+            local.set(patch.key, patch);
+            queuedTxIds.add(patch.txId);
+          }
+        }
+        const remoteWins = new Set<string>();
         patches = patches.filter((patch) => {
+          if (queuedTxIds.has(patch.txId)) return false;
           const pending = local.get(patch.key);
-          return !pending || resolve(pending, patch) === 'remote';
+          if (!pending) return true;
+          const winner = resolve(pending, patch);
+          if (winner === 'remote') {
+            remoteWins.add(patch.key);
+            return true;
+          }
+          return false;
         });
+        if (remoteWins.size > 0) {
+          for (let i = queue.length - 1; i >= 0; i--) {
+            const entry = queue[i]!;
+            // Do not mutate an in-flight batch (index 0 when sending).
+            if (i === 0 && sending) continue;
+            const remaining = entry.patches.filter((p) => !remoteWins.has(p.key));
+            if (remaining.length === entry.patches.length) continue;
+            if (remaining.length === 0) {
+              queue.splice(i, 1);
+              entry.resolve();
+            } else {
+              entry.patches = remaining;
+              entry.text = encode(remaining);
+            }
+          }
+        }
       }
       if (patches.length) listener?.(patches);
     } catch (error) {
@@ -219,7 +252,18 @@ export function createWebSocketAdapter(options: WebSocketOptions): SyncAdapter {
 }
 
 function resumeUrl(url: string, id: string): string {
-  const target = new URL(url, globalThis.location?.href);
+  const base = globalThis.location?.href;
+  if (!base && !/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(url)) {
+    const hashIdx = url.indexOf('#');
+    const withoutHash = hashIdx === -1 ? url : url.slice(0, hashIdx);
+    const hash = hashIdx === -1 ? '' : url.slice(hashIdx);
+    const qIdx = withoutHash.indexOf('?');
+    const path = qIdx === -1 ? withoutHash : withoutHash.slice(0, qIdx);
+    const params = new URLSearchParams(qIdx === -1 ? '' : withoutHash.slice(qIdx + 1));
+    params.set('lastEventId', id);
+    return `${path}?${params.toString()}${hash}`;
+  }
+  const target = new URL(url, base);
   target.searchParams.set('lastEventId', id);
   return target.href;
 }
@@ -241,7 +285,7 @@ export function createEventSourceAdapter(options: EventSourceOptions): SyncAdapt
       'message',
       (e: MessageEvent<unknown>) => {
         events.receive(e.data);
-        lastEventId = e.lastEventId;
+        if (e.lastEventId) lastEventId = e.lastEventId;
       },
       { signal },
     );

@@ -161,10 +161,11 @@ impl<T: PartialEq + 'static, E: PartialEq + 'static, K: 'static> Resource<T, E, 
         }
     }
 
-    /// Returns the reactive [`Atom<ResourceState<T, E>>`] holding the current lifecycle state.
+    /// Returns the read-only reactive [`Signal<ResourceState<T, E>>`] holding the current
+    /// lifecycle state.
     #[inline]
-    pub const fn state(&self) -> Atom<ResourceState<T, E>> {
-        self.state
+    pub fn state(&self) -> Signal<ResourceState<T, E>> {
+        Signal::from(self.state)
     }
 
     /// Returns the monotonic request generation counter.
@@ -191,11 +192,14 @@ impl<T: PartialEq + 'static, E: PartialEq + 'static, K: 'static> Resource<T, E, 
             .unwrap_or(false)
     }
 
-    /// Requests a reload from any active [`Self::drive`] loop without changing `source`.
+    /// Requests a reload from any active [`Self::drive`] loop without changing `source`, and
+    /// advances the generation counter so any superseded standalone [`Self::load`] completion is
+    /// discarded.
     pub fn refetch(&self) {
         if self.disposed.get() {
             return;
         }
+        self.generation.set(self.generation.get() + 1);
         self.scope.update(self.trigger, |rev| rev + 1);
     }
 

@@ -13,7 +13,7 @@ pub fn connect(&self, peer: String) -> zwire_wasm::WireScope {
 Connect it to the frontend after initializing the generated WASM module:
 
 ```ts
-import { createScope } from '@zwire/core';
+import { createScope, disposeScope } from '@zwire/core';
 import { connectWasm } from '@zwire/core/protocol/wasm';
 
 const scope = createScope();
@@ -23,7 +23,7 @@ engine.updateMarket();
 connection.pull();
 connection.dispose();
 peer.free();
-scope.dispose();
+disposeScope(scope);
 ```
 
 Use one `WireScope` per frontend connection. Local committed writes reach Rust synchronously. Call `pull()` after Rust commands to deliver their commits to JS, including commits produced by Rust subscribers. Dispose the connection before freeing the peer. The [order book example](../../examples/wasm-orderbook) runs this lifecycle with a React UI.

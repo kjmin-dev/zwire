@@ -14,14 +14,17 @@ export function decodePatches(input: unknown): StatePatch[] {
     if (
       !value ||
       typeof value !== 'object' ||
-      !('key' in value) ||
-      typeof value.key !== 'string' ||
-      !value.key ||
-      !('txId' in value) ||
-      typeof value.txId !== 'string' ||
-      !value.txId ||
-      !('origin' in value) ||
-      (value.origin !== 'local' && value.origin !== 'remote') ||
+      Array.isArray(value) ||
+      Object.keys(value).length !== 4 ||
+      !Object.hasOwn(value, 'key') ||
+      typeof (value as Record<string, unknown>).key !== 'string' ||
+      !(value as Record<string, unknown>).key ||
+      !Object.hasOwn(value, 'txId') ||
+      typeof (value as Record<string, unknown>).txId !== 'string' ||
+      !(value as Record<string, unknown>).txId ||
+      !Object.hasOwn(value, 'origin') ||
+      ((value as Record<string, unknown>).origin !== 'local' &&
+        (value as Record<string, unknown>).origin !== 'remote') ||
       !Object.hasOwn(value, 'value')
     )
       throw new TypeError('Invalid StatePatch');

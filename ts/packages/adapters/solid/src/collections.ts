@@ -26,9 +26,19 @@ export interface ItemSource<T, K> {
   getSignal(id: K): ReadableSignal<T | undefined>;
 }
 
-/** Any collection with a reactive size (`QueryCollection`). */
+/** Any collection with per-key membership signals (`QueryCollection`, `TransactionalCollection`). */
+export interface HasSource<K> {
+  hasSignal(id: K): ReadableSignal<boolean>;
+}
+
+/** Any collection with a reactive size (`QueryCollection`, `TransactionalCollection`). */
 export interface SizeSource {
   readonly sizeSignal: ReadableSignal<number>;
+}
+
+/** Any collection with a reactive indexed size (`QueryCollection`, `TransactionalCollection`). */
+export interface IndexedSizeSource {
+  readonly indexedSizeSignal: ReadableSignal<number>;
 }
 
 function read<V>(value: MaybeAccessor<V>): V {
@@ -68,10 +78,30 @@ export function useCollectionItem<T, K>(
   );
 }
 
+/** Whether a row with `id` exists; updates only when membership changes. */
+export function useCollectionHas<K>(
+  collection: MaybeAccessor<HasSource<K>>,
+  id: K | Accessor<K>,
+  options?: HookOptions,
+): Accessor<boolean> {
+  return useSignal(
+    () => read(collection).hasSignal(typeof id === 'function' ? (id as Accessor<K>)() : id),
+    options,
+  );
+}
+
 /** The number of rows. */
 export function useCollectionSize(
   collection: MaybeAccessor<SizeSource>,
   options?: HookOptions,
 ): Accessor<number> {
   return useSignal(() => read(collection).sizeSignal, options);
+}
+
+/** The number of rows matching the collection's index filter. */
+export function useCollectionIndexedSize(
+  collection: MaybeAccessor<IndexedSizeSource>,
+  options?: HookOptions,
+): Accessor<number> {
+  return useSignal(() => read(collection).indexedSizeSignal, options);
 }

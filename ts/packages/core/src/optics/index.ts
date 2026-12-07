@@ -14,6 +14,7 @@ import {
 import type {
   Atom,
   AtomOptions,
+  ComputedOptions,
   EqualityFn,
   ReactiveScope,
   WritableSignal,
@@ -114,6 +115,7 @@ interface FocusTrieNode {
 interface FocusCacheRoot {
   root: FocusTrieNode;
   size: number;
+  nextPrune: number;
 }
 
 const UNSET = /* @__PURE__ */ Symbol();
@@ -181,10 +183,15 @@ function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
       enforceMaxEntries(m, UNSET);
     };
     if (ev !== 'none' && m._tl > 0) {
-      opts.onWatched = () => clearTimer(m, key);
+      opts.onWatched = () => {
+        if (m._m.get(key) !== atom) return;
+        clearTimer(m, key);
+      };
       opts.onUnwatched = () => {
+        if (m._m.get(key) !== atom) return;
         clearTimer(m, key);
         const id = setTimeout(() => {
+          if (m._m.get(key) !== atom) return;
           m._tm?.delete(key);
           onIdle();
         }, m._tl);
@@ -239,13 +246,19 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   }
 
   get(key: K): Atom<V> {
-    if (this._la !== undefined && Object.is(this._lk, key)) return this._la;
+    if (this._la !== undefined && Object.is(this._lk, key)) {
+      if (this._tl > 0) clearTimer(this, key);
+      return this._la;
+    }
     let atom = this._m.get(key);
     if (atom === undefined) {
       atom = createMapEntry(this, key);
-    } else if (this._mx > 0) {
-      this._m.delete(key);
-      this._m.set(key, atom);
+    } else {
+      if (this._tl > 0) clearTimer(this, key);
+      if (this._mx > 0) {
+        this._m.delete(key);
+        this._m.set(key, atom);
+      }
     }
     this._lk = key;
     this._la = atom;
@@ -399,9 +412,11 @@ class LensSignal<S, V> extends ComputedNode<V> implements Atom<V>, LiftedWritabl
   declare _rt: LiftedWritableSignal<S>;
   declare _lens: Lens<S, V>;
 
-  constructor(root: WritableSignal<S>, projection: Lens<S, V>) {
-    super(resolveDepNode(root)?._scope ?? (defaultScope as ScopeImpl), () =>
-      projection.get(root.get()),
+  constructor(root: WritableSignal<S>, projection: Lens<S, V>, options?: ComputedOptions<V>) {
+    super(
+      resolveDepNode(root)?._scope ?? (defaultScope as ScopeImpl),
+      () => projection.get(root.get()),
+      options,
     );
     this._rt = root;
     this._lens = projection;
@@ -444,8 +459,12 @@ class LensSignal<S, V> extends ComputedNode<V> implements Atom<V>, LiftedWritabl
   }
 }
 
-export function lens<S, V>(root: WritableSignal<S>, projection: Lens<S, V>): Atom<V> {
-  return new LensSignal(root, projection);
+export function lens<S, V>(
+  root: WritableSignal<S>,
+  projection: Lens<S, V>,
+  options?: ComputedOptions<V>,
+): Atom<V> {
+  return new LensSignal(root, projection, options);
 }
 
 export function focus<T extends object, const P extends DeepPath<T>>(
@@ -471,12 +490,13 @@ export function focus<T extends object, V = unknown>(
       return node.sig as LensSignal<T, V>;
     }
   } else {
-    cache = { root: { sig: undefined, ch: undefined }, size: 0 };
+    cache = { root: { sig: undefined, ch: undefined }, size: 0, nextPrune: MAX_FOCUS_CACHE };
     FOCUS_CACHE.set(root, cache);
   }
 
-  if (cache.size >= MAX_FOCUS_CACHE) {
+  if (cache.size >= cache.nextPrune) {
     pruneFocusTrie(cache.root, cache);
+    cache.nextPrune = Math.max(MAX_FOCUS_CACHE, cache.size * 2);
   }
 
   let node = cache.root;

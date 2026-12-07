@@ -19,7 +19,13 @@ import {
   subscribe,
   disposeScope,
 } from '../packages/core/src/index.ts';
-import { createInspectableScope } from '../packages/core/src/devtools/index.ts';
+import { attachDevtools, createInspectableScope } from '../packages/core/src/devtools/index.ts';
+import {
+  createAggregate,
+  createGroupBy,
+  createQueryCollection,
+  createTransactionalCollection,
+} from '../packages/core/src/collections/index.ts';
 import { focus, lens } from '../packages/core/src/optics/index.ts';
 import {
   attachInspector,
@@ -29,6 +35,7 @@ import {
   hydrate,
   type StatePatch,
 } from '../packages/core/src/protocol/index.ts';
+import { createLocalStorageAdapter } from '../packages/core/src/protocol/transports/persistence.ts';
 import {
   isPending,
   resolve as resolveAsync,
@@ -1174,11 +1181,272 @@ function testFreeFunctionScopeHandle(): void {
   assert.deepStrictEqual(seen, [2]);
 }
 
+function testDevtoolsV2(): void {
+  const scope = createScope();
+  const dt = attachDevtools(scope, { maxEvents: 4, includeValues: true });
+  const a = atom(1, { label: 'count "a"', scope });
+  const b = computed(() => a.get() * 2, { label: 'doubled', scope });
+  let seen = 0;
+  const stopEffect = effect(
+    () => {
+      seen = b.get();
+    },
+    { scope },
+  );
+  assert.equal(seen, 2);
+
+  const g1 = dt.inspectGraph();
+  const atomNode = g1.find((n) => n.label === 'count "a"')!;
+  const compNode = g1.find((n) => n.label === 'doubled')!;
+  const effNodes = g1.filter((n) => n.kind === 'effect');
+  const subNodes = g1.filter((n) => n.kind === 'subscription');
+  assert.equal(atomNode.state, 'clean');
+  assert.equal(atomNode.value, 1);
+  assert.equal(atomNode.committedValue, 1);
+  assert.equal(compNode.state, 'clean');
+  assert.equal(compNode.value, 2);
+  assert.equal(compNode.computeCount, 1);
+  assert.equal(effNodes.length, 1);
+  // Internal effect backing subscription must NOT be duplicated as a subscription node.
+  assert.equal(subNodes.length, 0);
+  assert.deepEqual(effNodes[0]!.subscribers, []);
+
+  // Optimistic layer value vs committedValue
+  const layer = createOptimisticLayer(scope);
+  layer.update(a, (v) => v + 10);
+  const gOpt = dt.inspectGraph();
+  const atomOpt = gOpt.find((n) => n.id === atomNode.id)!;
+  assert.equal(atomOpt.value, 11);
+  assert.equal(atomOpt.committedValue, 1);
+  assert.equal(atomOpt.optimisticLayers.length, 1);
+  layer.revert();
+
+  // Ring buffer capacity (maxEvents = 4)
+  for (let i = 2; i <= 7; i++) a.set(i);
+  const evs = dt.events();
+  assert.equal(evs.length, 4);
+  assert.ok(evs.some((e) => e.type === 'write' || e.type === 'compute' || e.type === 'flush'));
+  dt.clearEvents();
+  assert.deepEqual(dt.events(), []);
+
+  // Mermaid & DOT exports
+  const mermaid = dt.toMermaid();
+  assert.ok(mermaid.startsWith('graph LR\n'));
+  assert.ok(mermaid.includes('#quot;a#quot;'));
+  assert.ok(mermaid.includes(`n${atomNode.id} --> n${compNode.id}`));
+
+  const dot = dt.toDot();
+  assert.ok(dot.startsWith('digraph zwire {\n'));
+  assert.ok(dot.includes('count \\"a\\"\\n(atom)'));
+  assert.ok(dot.includes(`n${atomNode.id} -> n${compNode.id};`));
+
+  stopEffect();
+  dt.dispose();
+  assert.deepEqual(dt.inspectGraph(), []);
+  assert.deepEqual(dt.events(), []);
+  disposeScope(scope);
+}
+
+async function testM2Ergonomics(): Promise<void> {
+  const scope = createScope();
+
+  // 1. Collections createAggregate & createGroupBy on QueryCollection + TransactionalCollection
+  interface Order {
+    id: number;
+    side: 'bid' | 'ask';
+    qty: number;
+  }
+  const qc = createQueryCollection<Order, number>({
+    getId: (o) => o.id,
+    compare: (a, b) => a.id - b.id,
+    scope,
+  });
+  const totalQty = createAggregate(qc, (rows) => rows.reduce((s, r) => s + r.qty, 0));
+  const bySide = createGroupBy(qc, (r) => r.side);
+  let aggChanges = 0;
+  let groupChanges = 0;
+  const stopAgg = totalQty.subscribe(() => aggChanges++);
+  const stopGrp = bySide.subscribe(() => groupChanges++);
+  assert.equal(totalQty.get(), 0);
+  assert.equal(bySide.get().size, 0);
+
+  qc.upsertMany([
+    { id: 1, side: 'bid', qty: 10 },
+    { id: 2, side: 'ask', qty: 5 },
+    { id: 3, side: 'bid', qty: 7 },
+  ]);
+  assert.equal(totalQty.get(), 22);
+  assert.equal(bySide.get().get('bid')?.length, 2);
+  assert.equal(bySide.get().get('ask')?.length, 1);
+  assert.equal(aggChanges, 1);
+  assert.equal(groupChanges, 1);
+
+  // TransactionalCollection with optimistic layer
+  const tc = createTransactionalCollection<Order, number>({
+    getId: (o) => o.id,
+    compare: (a, b) => a.id - b.id,
+    scope,
+  });
+  tc.upsert({ id: 1, side: 'bid', qty: 4 });
+  const tcTotal = createAggregate(tc, (rows) => rows.reduce((s, r) => s + r.qty, 0));
+  const tcGroups = createGroupBy(tc, (r) => r.side);
+  assert.equal(tcTotal.get(), 4);
+  const layer = createOptimisticLayer(scope);
+  tc.upsert({ id: 2, side: 'ask', qty: 6 }, layer);
+  assert.equal(tcTotal.get(), 10);
+  assert.equal(tcGroups.get().get('ask')?.length, 1);
+  layer.revert();
+  assert.equal(tcTotal.get(), 4);
+  assert.equal(tcGroups.get().has('ask'), false);
+  stopAgg();
+  stopGrp();
+
+  // 2. Resource retry (eventual success + abort cancellation) & keepPreviousData: false
+  let tries = 0;
+  const retryRes = resource<string>(
+    async () => {
+      tries++;
+      if (tries < 3) throw new Error(`fail-${tries}`);
+      return 'recovered';
+    },
+    { scope, retry: { count: 3, delayMs: 5 } },
+  );
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(tries, 3);
+  assert.deepEqual(retryRes.state.get(), { status: 'ready', value: 'recovered' });
+  retryRes.dispose();
+
+  const keyAtom = atom(1, { scope });
+  let resolveSecond!: (v: string) => void;
+  const noKeep = resource<string>(
+    () => {
+      const k = keyAtom.get();
+      if (k === 1) return Promise.resolve('v1');
+      return new Promise<string>((r) => {
+        resolveSecond = r;
+      });
+    },
+    { scope, keepPreviousData: false },
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(noKeep.state.get(), { status: 'ready', value: 'v1' });
+  keyAtom.set(2);
+  assert.equal(noKeep.state.get().status, 'pending');
+  resolveSecond('v2');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(noKeep.state.get(), { status: 'ready', value: 'v2' });
+  noKeep.dispose();
+
+  // 3. LocalStorageAdapter syncTabs
+  const backing = new Map<string, string>();
+  const fakeStorage = {
+    getItem: (k: string) => backing.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      backing.set(k, v);
+    },
+  };
+  const adapter = createLocalStorageAdapter({
+    key: 'app-state',
+    storage: fakeStorage,
+    syncTabs: true,
+  });
+  const received: StatePatch[][] = [];
+  const listeners = new Set<(e: Event) => void>();
+  const origAdd = globalThis.addEventListener;
+  const origRemove = globalThis.removeEventListener;
+  (globalThis as { addEventListener: unknown }).addEventListener = (
+    type: string,
+    fn: (e: Event) => void,
+  ) => {
+    if (type === 'storage') listeners.add(fn);
+  };
+  (globalThis as { removeEventListener: unknown }).removeEventListener = (
+    type: string,
+    fn: (e: Event) => void,
+  ) => {
+    if (type === 'storage') listeners.delete(fn);
+  };
+  try {
+    const unsub = adapter.subscribe((patches) => received.push([...patches]));
+    assert.equal(listeners.size, 1);
+    const payload = JSON.stringify({
+      version: 1,
+      patches: [{ key: 'theme', value: 'dark', txId: 'tx-1', origin: 'local' }],
+    });
+    for (const fn of listeners) {
+      fn({ key: 'app-state', newValue: payload, storageArea: fakeStorage } as unknown as Event);
+    }
+    assert.equal(received.length, 1);
+    assert.equal(received[0]![0]!.key, 'theme');
+    assert.equal(received[0]![0]!.value, 'dark');
+    unsub();
+    assert.equal(listeners.size, 0);
+  } finally {
+    (globalThis as { addEventListener: unknown }).addEventListener = origAdd;
+    (globalThis as { removeEventListener: unknown }).removeEventListener = origRemove;
+  }
+
+  // 4. lens() with ComputedOptions (custom equals & label)
+  const root = atom({ a: 1, b: 1 }, { scope });
+  let lensNotifications = 0;
+  const sumLens = lens(
+    root,
+    {
+      get: (s) => ({ total: s.a + s.b }),
+      set: (s, next) => ({ ...s, a: next.total - s.b }),
+    },
+    { equals: (x, y) => x.total === y.total, label: 'sumLens' },
+  );
+  const stopLens = sumLens.subscribe(() => lensNotifications++);
+  root.set({ a: 2, b: 0 }); // total unchanged (2)
+  assert.equal(lensNotifications, 0);
+  root.set({ a: 3, b: 0 }); // total changed (3)
+  assert.equal(lensNotifications, 1);
+  stopLens();
+
+  // 5. createSelector with custom matcher
+  const activeSet = atom<ReadonlySet<string>>(new Set(['a', 'b']), { scope });
+  const isSelected = createSelector(
+    activeSet,
+    (key: string, set: ReadonlySet<string>) => set.has(key),
+    scope,
+  );
+  const aSel = isSelected('a');
+  const bSel = isSelected('b');
+  const cSel = isSelected('c');
+  let aHits = 0;
+  let bHits = 0;
+  let cHits = 0;
+  const sA = aSel.subscribe(() => aHits++);
+  const sB = bSel.subscribe(() => bHits++);
+  const sC = cSel.subscribe(() => cHits++);
+  assert.equal(aSel.get(), true);
+  assert.equal(bSel.get(), true);
+  assert.equal(cSel.get(), false);
+
+  activeSet.set(new Set(['b', 'c']));
+  assert.equal(aSel.get(), false);
+  assert.equal(bSel.get(), true);
+  assert.equal(cSel.get(), true);
+  assert.equal(aHits, 1);
+  assert.equal(bHits, 0); // stayed true
+  assert.equal(cHits, 1);
+  sA();
+  sB();
+  sC();
+
+  disposeScope(scope);
+}
+
 export async function testCorePrimitives(): Promise<void> {
   testFreeFunctionScopeHandle();
   testScopedDefinitions();
   testHierarchyAndPeek();
   testLensAndGraph();
+  testDevtoolsV2();
+  await testM2Ergonomics();
   testShallowEqual();
   testCreateSelector();
   testFocusTrieAndSetValue();

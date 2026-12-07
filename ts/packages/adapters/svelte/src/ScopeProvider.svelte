@@ -2,7 +2,8 @@
   import { provideScope } from '@zwire/svelte';
 
   let { scope, mode, children } = $props();
-  provideScope(() => scope, { mode });
+  const initialMode = (() => mode)();
+  provideScope(() => scope, { mode: initialMode });
 </script>
 
 {#key scope}

@@ -20,9 +20,10 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
     thread::{self, ThreadId},
 };
-use zwire_core::internal::{SyncCommitEvent, SyncVal};
+use zwire_core::internal::{SyncCommitEvent, SyncVal, sync_publish_external_versioned};
 use zwire_core::{
-    ErrorSource, NodeId, SyncAtom, SyncCleanupFn, SyncHookGuard, SyncScope, SyncSignal,
+    ErrorSource, NodeId, SyncAtom, SyncAtomOptions, SyncCleanupFn, SyncHookGuard, SyncScope,
+    SyncSignal,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -55,7 +56,7 @@ fn apply(scope: &SyncScope, values: &[(NodeId, SyncVal)]) {
                 changes.push(change);
             }
         }
-        if matches!(scope.publish_atoms(&changes, &[], true), Ok(None)) {
+        if !matches!(scope.publish_atoms(&changes, &[], true), Ok(Some(_))) {
             return;
         }
     }
@@ -74,7 +75,9 @@ pub fn register_sync_hydratable<T: WireCodec + Send + Sync + 'static>(
         if scope.register_atom_key(atom, key.clone()).is_err() {
             return;
         }
-        state.codecs.retain(|id, _| scope.contains_node(*id));
+        if state.codecs.len() >= 64 {
+            state.codecs.retain(|id, _| scope.contains_node(*id));
+        }
         state.codecs.insert(
             atom.id(),
             Codec {
@@ -162,6 +165,10 @@ pub fn sync_dehydrate_json(scope: &SyncScope) -> String {
 
 /// Applies registered keys in one atomic commit, buffering unknown keys until registration.
 pub fn sync_hydrate(scope: &SyncScope, state: HydratedState) {
+    sync_hydrate_ordered(scope, state.into_iter().collect());
+}
+
+fn sync_hydrate_ordered(scope: &SyncScope, state: Vec<(String, WireValue)>) {
     let reg = registry(scope);
     let entries: Vec<_> = {
         let mut registry = lock(&reg);
@@ -169,8 +176,9 @@ pub fn sync_hydrate(scope: &SyncScope, state: HydratedState) {
             .into_iter()
             .filter_map(|(key, wire)| {
                 if let Some(id) = scope.keyed_atom(&key)
-                    && let Some(codec) = registry.codecs.get(&id)
+                    && let Some(codec) = registry.codecs.get(&id).copied()
                 {
+                    registry.pending.remove(&key);
                     Some((key, id, wire, codec.decode))
                 } else {
                     registry.pending.insert(key, wire);
@@ -231,17 +239,40 @@ pub fn from_sync_external_source<T: PartialEq + Send + Sync + 'static, S: SyncEx
     scope: &SyncScope,
     source: S,
 ) -> SyncSignal<T> {
+    from_sync_external_source_with_eq(scope, source, PartialEq::eq)
+}
+
+/// Connects an external thread-safe source to a read-only signal with a custom equality predicate.
+pub fn from_sync_external_source_with_eq<
+    T: Send + Sync + 'static,
+    S: SyncExternalSource<T>,
+    Eq: Fn(&T, &T) -> bool + Send + Sync + 'static,
+>(
+    scope: &SyncScope,
+    source: S,
+    eq: Eq,
+) -> SyncSignal<T> {
     let source = Arc::new(source);
-    let atom = scope.atom(source.get_snapshot());
+    let atom = scope.atom_with(source.get_snapshot(), SyncAtomOptions::new().equals(eq));
     let weak = scope.downgrade();
     let pull_source = Arc::downgrade(&source);
-    let refresh: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+    let seq = Arc::new(AtomicU64::new(0));
+    let gate = Arc::new(AtomicU64::new(0));
+    let refresh: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |quiet| {
         if let (Some(scope), Some(source)) = (weak.upgrade(), pull_source.upgrade()) {
-            scope.update(atom, |_| source.get_snapshot());
+            let ver = seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let _ = sync_publish_external_versioned(
+                &scope,
+                atom,
+                &gate,
+                ver,
+                source.get_snapshot(),
+                quiet,
+            );
         }
     });
     let poll = Arc::clone(&refresh);
-    scope.set_external_poller(atom, move || poll());
+    scope.set_external_poller(atom, move || poll(true));
     scope
         .on_watched(atom, move || {
             let active = Arc::new(AtomicBool::new(true));
@@ -253,10 +284,10 @@ pub fn from_sync_external_source<T: PartialEq + Send + Sync + 'static, S: SyncEx
             };
             lease.cleanup = Some(source.subscribe(Arc::new(move || {
                 if gate.load(Ordering::Acquire) {
-                    notify();
+                    notify(false);
                 }
             })));
-            refresh();
+            refresh(true);
             Some(Box::new(move || drop(lease)))
         })
         .detach();
@@ -275,7 +306,7 @@ pub trait ThreadSyncAdapter: Send + Sync + 'static {
 struct History {
     sent: VecDeque<String>,
     received: VecDeque<String>,
-    inbound: VecDeque<(BTreeSet<String>, HydratedState)>,
+    inbound: VecDeque<(BTreeSet<String>, Vec<(String, WireValue)>)>,
     applying: bool,
 }
 
@@ -286,10 +317,55 @@ struct Outgoing {
     pushing: bool,
 }
 
+/// Configuration options for [`create_thread_sync_bridge_with`].
+#[derive(Default)]
+pub struct ThreadSyncBridgeOptions {
+    filter: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    create_tx_id: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    history_size: Option<usize>,
+}
+
+impl fmt::Debug for ThreadSyncBridgeOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadSyncBridgeOptions")
+            .field("has_filter", &self.filter.is_some())
+            .field("has_tx_id_fn", &self.create_tx_id.is_some())
+            .field("history_size", &self.history_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ThreadSyncBridgeOptions {
+    /// Creates default thread sync bridge options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Filters which keys are synchronized in both local and remote directions.
+    pub fn filter(mut self, f: impl Fn(&str) -> bool + Send + Sync + 'static) -> Self {
+        self.filter = Some(Arc::new(f));
+        self
+    }
+
+    /// Customizes transaction ID generation for outgoing local patch batches.
+    pub fn create_tx_id(mut self, f: impl Fn() -> String + Send + Sync + 'static) -> Self {
+        self.create_tx_id = Some(Arc::new(f));
+        self
+    }
+
+    /// Sets the bounded sent/received transaction ID ring-buffer size (defaults to 64).
+    pub fn history_size(mut self, size: usize) -> Self {
+        self.history_size = Some(size.max(1));
+        self
+    }
+}
+
 /// RAII transport connection to a sync scope. Drop unsubscribes both directions.
 #[must_use = "bind the bridge to keep its adapter connected"]
 pub struct ThreadSyncBridge {
     disposed: Arc<AtomicBool>,
+    outgoing: Arc<Mutex<Outgoing>>,
+    flush_fn: Arc<dyn Fn() + Send + Sync>,
     observer: SyncHookGuard,
     cleanup: Option<SyncCleanupFn>,
 }
@@ -298,11 +374,28 @@ impl fmt::Debug for ThreadSyncBridge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ThreadSyncBridge")
             .field("disposed", &self.disposed.load(Ordering::Acquire))
+            .field("pending_count", &self.pending_count())
             .finish_non_exhaustive()
     }
 }
 
 impl ThreadSyncBridge {
+    /// Returns the total number of coalesced pending key writes awaiting flush across all threads.
+    pub fn pending_count(&self) -> usize {
+        lock(&self.outgoing)
+            .pending
+            .values()
+            .map(BTreeMap::len)
+            .sum()
+    }
+
+    /// Flushes any pending local key writes queued by the current thread immediately.
+    pub fn flush(&self) {
+        if !self.disposed.load(Ordering::Acquire) {
+            (self.flush_fn)();
+        }
+    }
+
     /// Disconnects both directions and invalidates pending flush callbacks.
     pub fn dispose(&mut self) {
         self.disposed.store(true, Ordering::Release);
@@ -325,19 +418,34 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
     scope: &SyncScope,
     adapter: A,
 ) -> ThreadSyncBridge {
+    create_thread_sync_bridge_with(scope, adapter, ThreadSyncBridgeOptions::new())
+}
+
+/// Attaches a transport to a sync scope with custom [`ThreadSyncBridgeOptions`].
+pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
+    scope: &SyncScope,
+    adapter: A,
+    options: ThreadSyncBridgeOptions,
+) -> ThreadSyncBridge {
     let adapter = Arc::new(adapter);
     let history = Arc::new(Mutex::new(History::default()));
     let outgoing = Arc::new(Mutex::new(Outgoing::default()));
     let disposed = Arc::new(AtomicBool::new(false));
     let token = scope.extension_token();
+    let filter = options.filter;
+    let history_limit = options.history_size.unwrap_or(MAX_SENT_TX_IDS);
+    let mk_tx_id: Arc<dyn Fn() -> String + Send + Sync> =
+        options.create_tx_id.unwrap_or_else(|| {
+            let prefix = RandomState::new().hash_one(());
+            let seq = AtomicU64::new(1);
+            Arc::new(move || format!("rs_{prefix:016x}_{}", seq.fetch_add(1, Ordering::Relaxed)))
+        });
     let flush: Arc<dyn Fn() + Send + Sync> = {
         let history = Arc::clone(&history);
         let outgoing = Arc::clone(&outgoing);
         let weak = scope.downgrade();
         let disposed = Arc::clone(&disposed);
         let adapter = Arc::clone(&adapter);
-        let prefix = RandomState::new().hash_one(());
-        let seq = AtomicU64::new(1);
         Arc::new(move || {
             if disposed.load(Ordering::Acquire) {
                 return;
@@ -348,7 +456,7 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
                 let Some(entries) = out.pending.remove(&thread::current().id()) else {
                     return;
                 };
-                let tx_id = format!("rs_{prefix:016x}_{}", seq.fetch_add(1, Ordering::Relaxed));
+                let tx_id = mk_tx_id();
                 let patches: Vec<_> = entries
                     .into_iter()
                     .filter_map(|(key, (id, version, value))| {
@@ -388,7 +496,7 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
                 }
                 {
                     let mut records = lock(&history);
-                    if records.sent.len() == MAX_SENT_TX_IDS {
+                    if records.sent.len() >= history_limit {
                         records.sent.pop_front();
                     }
                     records.sent.push_back(batch[0].tx_id.clone());
@@ -409,6 +517,9 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
         let weak = scope.downgrade();
         let reg = registry(scope);
         let disposed = Arc::clone(&disposed);
+        let filter = filter.clone();
+        let outgoing = Arc::clone(&outgoing);
+        let flush = Arc::clone(&flush);
         scope.observe_commits(move |event| {
             if event.remote || disposed.load(Ordering::Acquire) {
                 return;
@@ -417,6 +528,11 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
             let Some(key) = sc.atom_key(event.target) else {
                 return;
             };
+            if let Some(f) = &filter
+                && !f(&key)
+            {
+                return;
+            }
             let Some(codec) = lock(&reg).codecs.get(&event.target).copied() else {
                 return;
             };
@@ -447,9 +563,11 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
                 let mut state = lock(&history);
                 let History { sent, received, .. } = &mut *state;
                 let accepted = accept_transactions(received, sent, patches);
-                let writes: HydratedState = patches
+                let writes: Vec<(String, WireValue)> = patches
                     .iter()
-                    .filter(|p| accepted.contains(&p.tx_id))
+                    .filter(|p| {
+                        accepted.contains(&p.tx_id) && filter.as_ref().is_none_or(|f| f(&p.key))
+                    })
                     .map(|p| (p.key.clone(), p.value.clone()))
                     .collect();
                 if writes.is_empty() {
@@ -477,7 +595,7 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
                 }
                 if let Err(payload) =
                     std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                        sync_hydrate(&sc, batch);
+                        sync_hydrate_ordered(&sc, batch);
                     }))
                 {
                     lock(&history).received.retain(|id| !accepted.contains(id));
@@ -493,6 +611,8 @@ pub fn create_thread_sync_bridge<A: ThreadSyncAdapter>(
     };
     ThreadSyncBridge {
         disposed,
+        outgoing,
+        flush_fn: flush,
         observer,
         cleanup: Some(cleanup),
     }

@@ -74,11 +74,11 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
         }
     }
 
-    /// Returns a lazy per-key [`Atom<Option<V>>`] that automatically prunes and disposes itself
-    /// when its subscriber count transitions `1 -> 0`.
-    pub fn field(&self, key: K) -> Atom<Option<V>> {
+    /// Returns a lazy read-only per-key [`Signal<Option<V>>`] that automatically prunes and
+    /// disposes itself when its subscriber count transitions `1 -> 0`.
+    pub fn field(&self, key: K) -> Signal<Option<V>> {
         if let Some((atom, _)) = self.inner.borrow().fields.get(&key) {
-            return *atom;
+            return Signal::from(*atom);
         }
         let initial = self.inner.borrow().values.get(&key).cloned();
         let atom = self.scope.atom(initial);
@@ -115,10 +115,10 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
             drop(inner);
             drop(guard);
             let _ = self.scope.dispose(atom);
-            return existing;
+            return Signal::from(existing);
         }
         inner.fields.insert(key, (atom, guard));
-        atom
+        Signal::from(atom)
     }
 
     /// Reads and clones the current value associated with `key`, if present.

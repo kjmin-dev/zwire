@@ -219,6 +219,36 @@ where
         self.query(move |col| col.window(offset, limit))
     }
 
+    /// Derives a reactive aggregate over all indexed rows in sort order.
+    pub fn aggregate_signal<R>(&self, reducer: impl Fn(&[T]) -> R + 'static) -> Computed<R>
+    where
+        R: PartialEq + 'static,
+    {
+        self.query(move |col| {
+            let rows = col.window(0, usize::MAX);
+            reducer(&rows)
+        })
+    }
+
+    /// Groups all indexed rows into a sorted [`BTreeMap<G, Vec<T>>`] preserving index order within
+    /// each group.
+    pub fn group_by_signal<G>(
+        &self,
+        key_of: impl Fn(&T) -> G + 'static,
+    ) -> Computed<BTreeMap<G, Vec<T>>>
+    where
+        G: Ord + 'static,
+    {
+        self.query(move |col| {
+            let mut groups: BTreeMap<G, Vec<T>> = BTreeMap::new();
+            for row in col.window(0, usize::MAX) {
+                let key = key_of(&row);
+                groups.entry(key).or_default().push(row);
+            }
+            groups
+        })
+    }
+
     /// Tracks the number of stored rows.
     pub fn len_signal(&self) -> Computed<usize> {
         self.query(|index| index.data.borrow().len())
@@ -236,7 +266,11 @@ where
             return atom;
         }
         let atom = self.scope.atom(0u64);
-        self.key_revisions.borrow_mut().insert(id.clone(), atom);
+        let mut key_revs = self.key_revisions.borrow_mut();
+        if key_revs.len() >= 64 {
+            key_revs.retain(|_, a| is_node_alive(&self.scope, a.id()));
+        }
+        key_revs.insert(id.clone(), atom);
         atom
     }
 
@@ -646,11 +680,15 @@ where
                 .old
                 .as_ref()
                 .is_some_and(|r| r.indexed && (view.predicate)(&r.item));
+            let displaced_match = delta
+                .displaced
+                .as_ref()
+                .is_some_and(|r| r.indexed && (view.predicate)(&r.item));
             let new_match = delta
                 .new
                 .as_ref()
                 .is_some_and(|r| r.indexed && (view.predicate)(&r.item));
-            if !old_match && !new_match {
+            if !old_match && !displaced_match && !new_match {
                 continue;
             }
             let (len, boundary) = view.boundary.borrow().clone();
@@ -666,11 +704,15 @@ where
                 && delta.old.as_ref().is_some_and(|r| {
                     r.rank.cmp(&b_rank).then_with(|| r.id.cmp(&b_id)) != Ordering::Greater
                 });
+            let affects_displaced = displaced_match
+                && delta.displaced.as_ref().is_some_and(|r| {
+                    r.rank.cmp(&b_rank).then_with(|| r.id.cmp(&b_id)) != Ordering::Greater
+                });
             let affects_new = new_match
                 && delta.new.as_ref().is_some_and(|r| {
                     r.rank.cmp(&b_rank).then_with(|| r.id.cmp(&b_id)) == Ordering::Less
                 });
-            if affects_old || affects_new {
+            if affects_old || affects_displaced || affects_new {
                 view.dirty.set(true);
             }
         }

@@ -190,8 +190,15 @@
     "signedJson": "{\"aboveSafe\":\"9007199254740992\",\"belowSafe\":\"-9007199254740992\",\"max\":\"9223372036854775807\",\"maxSafe\":9007199254740991,\"min\":\"-9223372036854775808\",\"minSafe\":-9007199254740991}",
     "hydratedJson": "{\"count\":42,\"enabled\":true,\"user\":\"Ada\"}",
     "statePatchesJson": "[{\"key\":\"count\",\"origin\":\"remote\",\"txId\":\"srv_1\",\"value\":99},{\"key\":\"user\",\"origin\":\"remote\",\"txId\":\"srv_1\",\"value\":\"Grace\"}]",
-    "nestedEscapedJson": "{\"arr\":[0,-7,true,false,null,\"line\\n\\\"q\\\"\"],\"meta\":{\"empty\":{},\"ok\":true},\"unicode\":\"한글/Ω\"}"
+    "nestedEscapedJson": "{\"arr\":[0,-7,true,false,null,\"line\\n\\\"q\\\"\"],\"meta\":{\"empty\":{},\"ok\":true},\"unicode\":\"한글/Ω\"}",
+    "protoKeyJson": "{\"__proto__\":{\"polluted\":true},\"safe\":1}"
   },
+  "invalidStatePatches": [
+    "[{\"key\":\"a\",\"origin\":\"local\",\"txId\":\"t1\",\"value\":1,\"extra\":true}]",
+    "[{\"key\":\"\",\"origin\":\"local\",\"txId\":\"t1\",\"value\":1}]",
+    "[{\"key\":\"a\",\"origin\":\"local\",\"txId\":\"\",\"value\":1}]",
+    "[{\"key\":\"a\",\"origin\":\"peer\",\"txId\":\"t1\",\"value\":1}]"
+  ],
   "errorRecoveryDiamond": {
     "depth": 28,
     "initial": 1,

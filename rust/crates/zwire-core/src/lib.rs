@@ -19,7 +19,7 @@ mod sync;
 mod types;
 
 pub use changes::Changes;
-pub use owner::Owner;
+pub use owner::{Owner, Scoped};
 pub use scope::{BatchGuard, EvalContext, Scope, WeakScope};
 #[cfg(feature = "sync")]
 pub use sync::{
@@ -27,11 +27,12 @@ pub use sync::{
     SyncEvalContext, SyncHookGuard, SyncScope, SyncSignal, SyncSubscription, WeakSyncScope,
 };
 pub use types::{
-    Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, HookGuard,
-    NodeId, OwnerId, ScopeMode, Signal, Subscription, WatchOptions,
+    Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, GraphNodeInfo,
+    GraphNodeKind, GraphNodeState, HookGuard, NodeId, OwnerId, ScopeMode, Signal, Subscription,
+    WatchOptions,
 };
 #[cfg(feature = "sync")]
-pub use {changes::SyncChanges, owner::SyncOwner};
+pub use {changes::SyncChanges, owner::SyncOwner, owner::SyncScoped};
 
 #[cfg(test)]
 mod tests;

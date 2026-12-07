@@ -1,4 +1,3 @@
-import { subscribe } from '../core/computed.ts';
 import { F_WATCHING } from '../core/flags.ts';
 import {
   AtomNode,
@@ -8,7 +7,9 @@ import {
   resolveDepNode,
   resolveScope,
   runBatch,
+  runDetached,
   runUntracked,
+  subscribe,
 } from '../core/internal.ts';
 import type {
   ReactiveScope,
@@ -54,9 +55,10 @@ class SelectorAtom<T> implements ReadonlyAtom<boolean> {
 }
 
 /**
- * Creates an O(1) keyed selection matcher over `source`.
- * Only the previously matched key and newly matched key atoms update when `source` changes,
- * and unwatched keys are automatically pruned via `onUnwatched`.
+ * Creates an O(1) keyed selection matcher over `source`, or a custom predicate matcher when `fn`
+ * is provided.
+ * With the default `Object.is` matcher, only the previously matched key and newly matched key
+ * atoms update when `source` changes; unwatched keys are automatically pruned via `onUnwatched`.
  */
 export function createSelector<T>(
   source: ReadableSignal<T>,
@@ -66,18 +68,39 @@ export function createSelector<T>(
   scope: ReactiveScope,
   source: ReadableSignal<T>,
 ): (key: T) => ReadonlyAtom<boolean>;
-export function createSelector<T>(
+export function createSelector<T, K = T>(
+  source: ReadableSignal<T>,
+  fn: (key: K, value: T) => boolean,
+  scope?: ReactiveScope,
+): (key: K) => ReadonlyAtom<boolean>;
+export function createSelector<T, K = T>(
+  scope: ReactiveScope,
+  source: ReadableSignal<T>,
+  fn: (key: K, value: T) => boolean,
+): (key: K) => ReadonlyAtom<boolean>;
+export function createSelector<T, K = T>(
   a: ReadableSignal<T> | ReactiveScope,
-  b?: ReactiveScope | ReadableSignal<T>,
-): (key: T) => ReadonlyAtom<boolean> {
+  b?: ReactiveScope | ReadableSignal<T> | ((key: K, value: T) => boolean),
+  c?: ReactiveScope | ((key: K, value: T) => boolean),
+): (key: K) => ReadonlyAtom<boolean> {
   const isSc = a instanceof ScopeImpl;
   const source = (isSc ? b : a) as ReadableSignal<T>;
-  const explicitScope = isSc ? a : (b as ReactiveScope | undefined);
+  const matcher = isSc
+    ? typeof c === 'function'
+      ? c
+      : undefined
+    : typeof b === 'function'
+      ? b
+      : undefined;
+  const explicitScope = (isSc ? a : typeof b === 'function' ? c : b) as ReactiveScope | undefined;
   const sc = resolveScope(explicitScope ?? resolveDepNode(source)?._scope);
 
-  const map = new Map<T, SelectorAtom<T>>();
+  const map = new Map<K, SelectorAtom<K>>();
   let unsub: Unsubscribe | undefined;
   let current: T = undefined as T;
+
+  const isMatch = (key: K, value: T): boolean =>
+    matcher !== undefined ? matcher(key, value) : Object.is(value, key);
 
   const stopSource = (): void => {
     const stop = unsub;
@@ -95,46 +118,66 @@ export function createSelector<T>(
   const ensureSub = (): void => {
     if (unsub !== undefined) return;
     current = readUntracked(source, sc);
-    unsub = subscribe(
-      source,
-      (next) => {
-        if (Object.is(current, next)) return;
-        const prev = current;
-        current = next;
-        const prevEntry = map.get(prev);
-        const nextEntry = map.get(next);
-        if (prevEntry !== undefined || nextEntry !== undefined) {
-          runBatch(sc, () => {
-            prevEntry?._atom.setValue(false);
-            nextEntry?._atom.setValue(true);
-          });
-        }
-      },
-      sc,
+    unsub = runDetached(sc, () =>
+      subscribe(
+        source,
+        (next) => {
+          if (Object.is(current, next)) return;
+          const prev = current;
+          current = next;
+          if (matcher === undefined) {
+            const prevEntry = map.get(prev as unknown as K);
+            const nextEntry = map.get(next as unknown as K);
+            if (prevEntry !== undefined || nextEntry !== undefined) {
+              runBatch(sc, () => {
+                prevEntry?._atom.setValue(false);
+                nextEntry?._atom.setValue(true);
+              });
+            }
+          } else {
+            const updates: [AtomNode<boolean>, boolean][] = [];
+            for (const [key, entry] of map) {
+              const matched = matcher(key, next);
+              if (entry._atom._val !== matched) {
+                updates.push([entry._atom, matched]);
+              }
+            }
+            if (updates.length > 0) {
+              runBatch(sc, () => {
+                for (let i = 0; i < updates.length; i++) {
+                  const [atom, matched] = updates[i]!;
+                  atom.setValue(matched);
+                }
+              });
+            }
+          }
+        },
+        sc,
+      ),
     );
   };
 
-  const syncIfUnwatched = (atom: AtomNode<boolean>, key: T): void => {
+  const syncIfUnwatched = (atom: AtomNode<boolean>, key: K): void => {
     if ((atom.flags & F_WATCHING) !== 0) return;
     const live = unsub !== undefined ? current : readUntracked(source, sc);
-    const matched = Object.is(live, key);
+    const matched = isMatch(key, live);
     if (atom._val !== matched) {
       atom._val = matched;
       atom._version++;
     }
   };
 
-  return (key: T): ReadonlyAtom<boolean> => {
+  return (key: K): ReadonlyAtom<boolean> => {
     const hit = map.get(key);
     if (hit !== undefined) return hit;
 
     const live = unsub !== undefined ? current : readUntracked(source, sc);
-    let entry!: SelectorAtom<T>;
-    const atom = createAtom(sc, Object.is(live, key), {
+    let entry!: SelectorAtom<K>;
+    const atom = createAtom(sc, isMatch(key, live), {
       onWatched: () => {
         ensureSub();
         map.set(key, entry);
-        const matched = Object.is(current, key);
+        const matched = isMatch(key, current);
         if (atom._val !== matched) {
           atom._val = matched;
           atom._version++;
@@ -147,7 +190,7 @@ export function createSelector<T>(
         }
       },
     });
-    entry = new SelectorAtom<T>(atom, key, syncIfUnwatched);
+    entry = new SelectorAtom<K>(atom, key, syncIfUnwatched);
     return entry;
   };
 }

@@ -25,9 +25,11 @@ export interface OptimisticLayerHandle {
 /** An async optimistic mutation. */
 export interface OptimisticAction<A extends unknown[], R> {
   readonly pending: Readonly<Ref<boolean>>;
+  readonly pendingCount: Readonly<Ref<number>>;
   readonly error: Readonly<Ref<unknown>>;
   run: (...args: A) => void;
   runAsync: (...args: A) => Promise<R>;
+  abort: () => void;
   reset: () => void;
 }
 
@@ -81,14 +83,24 @@ export function useOptimisticAction<A extends unknown[], R>(
     options,
   );
   const pending = shallowRef(false);
+  const pendingCount = shallowRef(0);
   const error = shallowRef<unknown>(undefined);
   ctl.subscribe(() => {
     const state = ctl.state();
     pending.value = state.pending;
+    pendingCount.value = state.pendingCount;
     error.value = state.error;
   });
   onScopeDispose(ctl.unmount);
-  return { pending, error, run: ctl.run, runAsync: ctl.runAsync, reset: ctl.reset };
+  return {
+    pending,
+    pendingCount,
+    error,
+    run: ctl.run,
+    runAsync: ctl.runAsync,
+    abort: ctl.abort,
+    reset: ctl.reset,
+  };
 }
 
 /**

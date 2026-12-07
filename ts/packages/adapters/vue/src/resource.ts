@@ -1,7 +1,7 @@
-import { computed, toValue, type ComputedRef, type MaybeRefOrGetter } from 'vue';
+import { computed, toRaw, toValue, type ComputedRef, type MaybeRefOrGetter } from 'vue';
 import type { Resource } from '@zwire/core/resource';
 import { useSignal } from './index.ts';
-import type { HookOptions } from './context.ts';
+import { assertEffectScope, type HookOptions } from './context.ts';
 import { snapshot, type ResourceSnapshot } from './resource-view.ts';
 
 export type { ResourceSnapshot } from './resource-view.ts';
@@ -23,14 +23,15 @@ export function useResource<T>(
   resource: MaybeRefOrGetter<Resource<T>>,
   options?: HookOptions,
 ): ResourceView<T> {
-  const state = useSignal(() => toValue(resource).state, options);
+  assertEffectScope('useResource');
+  const state = useSignal(() => toRaw(toValue(resource)).state, options);
   const view = computed(() => snapshot(state.value));
   return {
     status: computed(() => view.value.status),
     data: computed(() => view.value.data),
     error: computed(() => view.value.error),
     pending: computed(() => view.value.pending),
-    refetch: () => toValue(resource).refetch(),
-    mutate: (next) => toValue(resource).mutate(next),
+    refetch: () => toRaw(toValue(resource)).refetch(),
+    mutate: (next) => toRaw(toValue(resource)).mutate(next),
   };
 }

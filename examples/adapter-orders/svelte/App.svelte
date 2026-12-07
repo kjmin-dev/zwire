@@ -3,12 +3,11 @@
   import { useCollectionSize, useCollectionTopK } from '@zwire/svelte/collections';
   import { useResource } from '@zwire/svelte/resource';
   import { useOptimisticAction } from '@zwire/svelte/tx';
-  import { addOrder } from '../shared/model.ts';
 
   let { board } = $props();
 
   // The instance for the scope provided above this component.
-  const { server, balance, orders, profile } = useScoped(board);
+  const { server, balance, orders, profile, addOrder } = useScoped(board);
 
   const available = useSignal(balance);
   const top = useCollectionTopK(orders, 3);
@@ -43,5 +42,5 @@
       <li>{order.item} × {order.qty}</li>
     {/each}
   </ol>
-  <button id="add" onclick={() => addOrder(orders)}>Add order</button>
+  <button id="add" onclick={() => addOrder()}>Add order</button>
 </main>

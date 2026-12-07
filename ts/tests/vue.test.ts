@@ -63,6 +63,33 @@ async function testSsrRenderingAndScopeIsolation(): Promise<void> {
   });
   assert.strictEqual(await renderToString(createSSRApp(Probe)), '<p>Linus</p>');
   assert.strictEqual(subLinkCount(clientUser), 0);
+
+  // Auto-created SSR ScopeProvider must not leak closures into defaultScope._cleanups
+  const defaultCleanupsBefore =
+    (defaultScope as unknown as { _cleanups?: Set<unknown> })._cleanups?.size ?? 0;
+  for (let i = 0; i < 5; i++) {
+    const AutoSsr = defineComponent({
+      setup() {
+        return () =>
+          h(ScopeProvider, { mode: 'ssr' }, () =>
+            h(
+              defineComponent({
+                setup() {
+                  const sc = useScope();
+                  assert.strictEqual(sc.mode, 'ssr');
+                  assert.notStrictEqual(sc, defaultScope);
+                  return () => h('span', 'ssr-ok');
+                },
+              }),
+            ),
+          );
+      },
+    });
+    assert.ok((await renderToString(createSSRApp(AutoSsr))).includes('ssr-ok'));
+  }
+  const defaultCleanupsAfter =
+    (defaultScope as unknown as { _cleanups?: Set<unknown> })._cleanups?.size ?? 0;
+  assert.strictEqual(defaultCleanupsAfter, defaultCleanupsBefore);
 }
 
 export async function test22Vue3Adapter(): Promise<void> {

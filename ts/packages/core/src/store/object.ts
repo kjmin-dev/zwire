@@ -11,12 +11,14 @@ import {
   resolveScope,
   runBatch,
   runUntracked,
+  subscribe,
   type DraftStoreTarget,
 } from '../core/internal.ts';
 import type { Atom, EqualityFn, ReactiveScope, Subscriber, Unsubscribe } from '../core/types.ts';
 
 export interface SubscribeFieldOptions<R> {
   equals?: EqualityFn<R>;
+  scope?: ReactiveScope;
 }
 
 export interface ObjectStore<T extends Record<string, any>> extends Atom<T> {
@@ -38,6 +40,10 @@ const UNSET = /* @__PURE__ */ Symbol();
 const EMPTY_TARGET = /* @__PURE__ */ Object.create(null);
 const hasOwn = Object.hasOwn;
 
+function shallowCloneObj(obj: Record<PropertyKey, any>): Record<PropertyKey, unknown> {
+  return Object.assign(Object.getPrototypeOf(obj) === null ? Object.create(null) : {}, obj);
+}
+
 function patchKeyOnObj<T extends Record<string, any>>(
   prev: T,
   dk: string | symbol,
@@ -47,7 +53,7 @@ function patchKeyOnObj<T extends Record<string, any>>(
   if (isDel ? !hasOwn(prev, dk) : hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) {
     return prev;
   }
-  const copy = { ...prev } as Record<PropertyKey, unknown>;
+  const copy = shallowCloneObj(prev);
   if (isDel) delete copy[dk];
   else defineProp(copy, dk, value);
   return copy as T;
@@ -59,7 +65,7 @@ function normKey(key: PropertyKey): string | symbol {
 
 function cloneIfShared<T extends Record<string, any>>(s: ObjectStoreImpl<T>): void {
   if (s._sh) {
-    s._d = { ...s._d };
+    s._d = shallowCloneObj(s._d) as T;
     s._sh = false;
   }
 }
@@ -327,7 +333,7 @@ function readCommittedSnapshot<T extends Record<string, any>>(s: ObjectStoreImpl
     if (ext === undefined) continue;
     const isDel = del?.has(k);
     if (isDel ? hasOwn(s._d, k) : !Object.is((s._d as any)[k], ext.baseVal)) {
-      copy ??= { ...s._d };
+      copy ??= shallowCloneObj(s._d);
       if (isDel) delete copy[k];
       else defineProp(copy, k, ext.baseVal);
     }
@@ -510,7 +516,7 @@ class ObjectStoreImpl<T extends Record<string, any>>
         const onSW = this._sc._inst?.onStoreWrite;
         if (onSW === undefined) return;
         const nextSnap = readCommittedSnapshot(this);
-        const prevSnap = { ...nextSnap } as Record<PropertyKey, unknown>;
+        const prevSnap = shallowCloneObj(nextSnap);
         if (wasDel) delete prevSnap[k];
         else defineProp(prevSnap, k, prevBase);
         onSW(this, prevSnap, nextSnap);
@@ -524,9 +530,11 @@ class ObjectStoreImpl<T extends Record<string, any>>
     listener: Subscriber<R>,
     options?: SubscribeFieldOptions<R>,
   ): Unsubscribe {
+    const scope = options?.scope;
+    if (scope !== undefined && (scope.mode === 'ssr' || scope.disposed)) return () => {};
     const px = getSelectorProxy(this);
     const comp = new ComputedNode(this._sc, () => selector(px), { equals: options?.equals });
-    return comp.subscribe(listener);
+    return subscribe(comp, listener, scope);
   }
 
   subscribe(listener: Subscriber<T>): Unsubscribe {

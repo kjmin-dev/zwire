@@ -19,7 +19,8 @@ mod wire;
 #[cfg(feature = "sync")]
 pub use threaded::{
     SyncExternalSource, SyncInspectorGuard, SyncInspectorHook, ThreadSyncAdapter, ThreadSyncBridge,
-    attach_sync_inspector, create_thread_sync_bridge, from_sync_external_source,
+    ThreadSyncBridgeOptions, attach_sync_inspector, create_thread_sync_bridge,
+    create_thread_sync_bridge_with, from_sync_external_source, from_sync_external_source_with_eq,
     register_sync_hydratable, sync_dehydrate, sync_dehydrate_json, sync_hydratable, sync_hydrate,
     sync_hydrate_json,
 };

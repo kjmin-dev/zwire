@@ -75,7 +75,7 @@ export interface DraftStoreTarget<T = any> {
 
 export interface DraftInterceptor {
   readAtom<T>(atom: AtomNode<T>): T;
-  writeAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T)): void;
+  writeAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T), raw?: boolean): void;
   readComputed<T>(comp: ComputedNode<T>): T;
   readStore<T>(store: DraftStoreTarget<T>): T;
   writeStore<T>(store: DraftStoreTarget<T>, next: T | ((prev: T) => T), raw?: boolean): void;
@@ -109,8 +109,13 @@ export const noop: () => void = (): void => {};
 export const NO_ERR: Record<string, never> = {};
 
 let _syncEvalScope: ScopeImpl | undefined;
-let _lastHookErr: unknown = NO_ERR;
-let _lastComputeErr: unknown = NO_ERR;
+let _makeFallbackComputed: ((scope: ScopeImpl, fn: () => any) => DepNode) | undefined;
+
+export function registerComputedFallback(
+  factory: (scope: ScopeImpl, fn: () => any) => DepNode,
+): void {
+  _makeFallbackComputed = factory;
+}
 
 export function getSyncEvalScope(): ScopeImpl | undefined {
   return _syncEvalScope;
@@ -342,7 +347,7 @@ function drainHooks(scope: ScopeImpl, hooks: Set<() => void>): void {
     if (hooks.size === 0 && scope._flushHooks === hooks) scope._flushHooks = undefined;
   } catch (err) {
     if (hooks.size === 0 && scope._flushHooks === hooks) scope._flushHooks = undefined;
-    _lastHookErr = err;
+    scope._lastHookErr = err;
     throw err;
   }
 }
@@ -408,7 +413,7 @@ export function safeOnError(
 ): void {
   const onError = scope._inst?.onError;
   if (onError === undefined) return;
-  if (fromUpdate && scope._batchDepth > 0) _lastComputeErr = err;
+  if (fromUpdate && scope._batchDepth > 0) scope._lastComputeErr = err;
   try {
     onError(err, source);
   } catch {
@@ -417,10 +422,10 @@ export function safeOnError(
 }
 
 function reportDrainErr(scope: ScopeImpl, err: unknown): void {
-  const isHook = _lastHookErr === err;
-  if (isHook) _lastHookErr = NO_ERR;
-  const wasComp = _lastComputeErr === err;
-  if (wasComp) _lastComputeErr = NO_ERR;
+  const isHook = scope._lastHookErr === err;
+  if (isHook) scope._lastHookErr = NO_ERR;
+  const wasComp = scope._lastComputeErr === err;
+  if (wasComp) scope._lastComputeErr = NO_ERR;
   if (!wasComp && !isNotReady(err)) safeOnError(scope, err, isHook ? 'flushHook' : 'effect');
 }
 
@@ -446,9 +451,9 @@ function flushScopeNow(scope: ScopeImpl): void {
     count = _flushFast(scope);
   } catch (err) {
     count += _drainErr(scope, err);
-    if (scope._batchDepth === 1) _lastComputeErr = _lastHookErr = NO_ERR;
     throw err;
   } finally {
+    if (scope._batchDepth === 1) scope._lastComputeErr = scope._lastHookErr = NO_ERR;
     scope._sub = prevSub;
     scope._batchDepth--;
     const inst = scope._inst;
@@ -497,9 +502,8 @@ export function emitAtom<T>(node: AtomNode<T>, val: T): void {
 
 function setAtomSlow<T>(node: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {
   const sc = node._scope;
-  const v = raw ? () => next as T : next;
-  if (sc._draft) sc._draft.writeAtom(node, v);
-  else node._ext!.write(node, v);
+  if (sc._draft) sc._draft.writeAtom(node, next, raw);
+  else node._ext!.write(node, raw ? () => next as T : next);
 }
 
 function setAtom<T>(node: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {
@@ -824,6 +828,9 @@ export class ScopeImpl implements ReactiveScope {
   declare _sched: ((flush: () => void) => void) | undefined;
   declare _schedPending: boolean;
   declare _owner: OwnerNode | undefined;
+  declare _parent: ScopeImpl | undefined;
+  declare _lastHookErr: unknown;
+  declare _lastComputeErr: unknown;
 
   constructor(options?: ScopeOptions) {
     const isSsr = options?.mode === 'ssr';
@@ -856,6 +863,9 @@ export class ScopeImpl implements ReactiveScope {
           : undefined;
     this._schedPending = false;
     this._owner = undefined;
+    this._parent = undefined;
+    this._lastHookErr = NO_ERR;
+    this._lastComputeErr = NO_ERR;
   }
 
   get disposed(): boolean {
@@ -892,6 +902,7 @@ export function createChildScope(parent: ReactiveScope, options?: ScopeOptions):
     mode: options?.mode ?? parent.mode,
     scheduler: options?.scheduler,
   });
+  child._parent = parent as ScopeImpl;
   if (options?.scheduler === undefined) {
     child._sched = (parent as ScopeImpl)._sched;
   }
@@ -915,9 +926,10 @@ export function disposeScope(scope: ReactiveScope): void {
   const cleanups = sc._cleanups;
   sc._cleanups = undefined;
   if (cleanups) {
-    for (const fn of Array.from(cleanups)) {
+    const list = Array.from(cleanups);
+    for (let i = list.length - 1; i >= 0; i--) {
       try {
-        fn();
+        list[i]!();
       } catch (err) {
         if (firstErr === NO_ERR) firstErr = err;
       }
@@ -942,7 +954,17 @@ export function disposeScope(scope: ReactiveScope): void {
   sc._hydrated = undefined;
   sc._inst = undefined;
   sc._draft = undefined;
+  sc._parent = undefined;
   if (firstErr !== NO_ERR) throw firstErr;
+}
+
+export function onScopeDispose(fn: CleanupFn, scope?: ReactiveScope): Unsubscribe {
+  const sc = (scope as ScopeImpl | undefined) ?? _defaultScope;
+  if (sc._disposed) {
+    runUntracked(sc, fn);
+    return noop;
+  }
+  return registerScopeCleanup(sc, fn);
 }
 
 const _defaultScope = /* @__PURE__ */ new ScopeImpl();
@@ -981,4 +1003,75 @@ export function onWatched(sig: ReadableSignal<any>, listener: WatchedHook): Unsu
 export function onUnwatched(sig: ReadableSignal<any>, listener: UnwatchedHook): Unsubscribe {
   const dep = resolveDepNode(sig);
   return dep !== undefined ? addHook(dep, listener, 1) : noop;
+}
+
+export function subscribe<T>(
+  sig: ReadableSignal<T>,
+  listener: Subscriber<T>,
+  scope?: ReactiveScope,
+): Unsubscribe {
+  const ownerScope = scope as ScopeImpl | undefined;
+  if (ownerScope !== undefined && ownerScope._batchDepth < 0) return noop;
+  const fallback = ownerScope ?? _defaultScope;
+  let source: ScopeImpl;
+  let stop: Unsubscribe;
+  if (sig instanceof BaseNode) {
+    source = (sig as DepNode)._scope;
+    const registerSourceOwner = ownerScope === undefined || source === ownerScope;
+    stop = subscribeDep(source, sig as DepNode, listener, registerSourceOwner);
+  } else if (typeof (sig as { subscribe?: unknown }).subscribe === 'function') {
+    const dep = resolveDepNode(sig);
+    source = dep !== undefined ? dep._scope : fallback;
+    if (source._batchDepth < 0) return noop;
+    let ready = false;
+    const prevSrcOwner = source._owner;
+    if (ownerScope !== undefined && source !== ownerScope) source._owner = undefined;
+    try {
+      stop = (sig as unknown as { subscribe(l: Subscriber<T>): Unsubscribe }).subscribe((v) => {
+        if (ready) listener(v);
+      });
+      ready = true;
+    } finally {
+      source._owner = prevSrcOwner;
+    }
+  } else {
+    const dep = resolveDepNode(sig);
+    source = dep !== undefined ? dep._scope : fallback;
+    if (source._batchDepth < 0) return noop;
+    if (_makeFallbackComputed === undefined) {
+      throw new Error('subscribe() requires computed() for get-only signals');
+    }
+    const registerSourceOwner = ownerScope === undefined || source === ownerScope;
+    stop = subscribeDep(
+      source,
+      _makeFallbackComputed(source, () => sig.get()),
+      listener,
+      registerSourceOwner,
+    );
+  }
+  if (ownerScope === undefined || source === ownerScope || stop === noop) return stop;
+  // An explicitly owned cross-scope subscription ends with either graph or ownerScope's owner.
+  if (ownerScope._disposed) {
+    stop();
+    return noop;
+  }
+  const detach = (): void => {
+    if (!stop) return;
+    const s = stop;
+    stop = undefined as unknown as Unsubscribe;
+    unlinkOwner();
+    unlinkSource();
+    s();
+  };
+  const unlinkOwner = registerScopeCleanup(ownerScope, detach);
+  const unlinkSource = registerScopeCleanup(source, detach);
+  const owner = ownerScope._owner;
+  if (owner !== undefined) {
+    if (owner.disposed) {
+      runUntracked(ownerScope, detach);
+      return noop;
+    }
+    (owner._cl ??= []).push(detach);
+  }
+  return detach;
 }

@@ -67,7 +67,12 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> TopKView<T> {
                     None
                 })
                 .on_unwatched(move || {
-                    unwatch_view.watchers.fetch_sub(1, Ordering::SeqCst);
+                    let _ =
+                        unwatch_view
+                            .watchers
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |w| {
+                                Some(w.saturating_sub(1))
+                            });
                 }),
         );
         let _ = view.atom.set(atom);

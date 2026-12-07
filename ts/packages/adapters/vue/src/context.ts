@@ -5,6 +5,7 @@ import {
   inject,
   onScopeDispose,
   provide,
+  toRaw,
   toValue,
   type DefineSetupFnComponent,
   type InjectionKey,
@@ -12,6 +13,7 @@ import {
 } from 'vue';
 import {
   createChildScope,
+  createScope,
   defaultScope,
   disposeScope,
   type ReactiveScope,
@@ -43,8 +45,13 @@ export function assertEffectScope(name: string): void {
   }
 }
 
-function ownScope(mode: ScopeMode | undefined): ReactiveScope {
-  const child = createChildScope(useScope(), { mode });
+function ownScope(parent: ReactiveScope, mode: ScopeMode | undefined): ReactiveScope {
+  const effectiveMode = mode ?? parent.mode;
+  if (effectiveMode === 'ssr' && parent === defaultScope) {
+    // Vue SSR does not run onScopeDispose(); keep top-level SSR scopes detached from defaultScope.
+    return createScope({ mode: 'ssr' });
+  }
+  const child = createChildScope(parent, { mode: effectiveMode });
   onScopeDispose(() => disposeScope(child));
   return child;
 }
@@ -54,8 +61,10 @@ function ownScope(mode: ScopeMode | undefined): ReactiveScope {
  * a scope it creates one bound to the enclosing scope and disposes it with the component.
  */
 export function provideScope(scope?: ReactiveScope, options?: { mode?: ScopeMode }): ReactiveScope {
-  if (scope?.disposed) throw new Error('[@zwire/vue] provideScope() received a disposed scope');
-  const active = scope ?? ownScope(options?.mode);
+  assertEffectScope('provideScope');
+  const raw = scope !== undefined ? toRaw(scope) : undefined;
+  if (raw?.disposed) throw new Error('[@zwire/vue] provideScope() received a disposed scope');
+  const active = raw ?? ownScope(useScope(), options?.mode);
   provide(ScopeKey, active);
   provide(SCOPE_GET, undefined);
   return active;
@@ -70,8 +79,18 @@ export const ScopeProvider: DefineSetupFnComponent<ScopeProviderProps> =
         if (owned) disposeScope(owned);
       });
       const active = (): ReactiveScope => {
-        const given = props.scope;
-        if (given === undefined) return (owned ??= createChildScope(parent, { mode: props.mode }));
+        const given = props.scope !== undefined ? toRaw(props.scope) : undefined;
+        if (given === undefined) {
+          if (owned === undefined || owned.disposed) {
+            owned = ownScope(parent, props.mode);
+          }
+          return owned;
+        }
+        if (owned !== undefined) {
+          const old = owned;
+          owned = undefined;
+          disposeScope(old);
+        }
         if (given.disposed) throw new Error('[@zwire/vue] ScopeProvider received a disposed scope');
         return given;
       };
@@ -83,20 +102,19 @@ export const ScopeProvider: DefineSetupFnComponent<ScopeProviderProps> =
   );
 
 export function scopeSource(override?: ReactiveScope): MaybeRefOrGetter<ReactiveScope> {
-  return (
-    override ??
-    (hasInjectionContext()
-      ? (inject(SCOPE_GET, undefined) ?? inject(ScopeKey, defaultScope))
-      : defaultScope)
-  );
+  if (override !== undefined) return toRaw(override);
+  if (!hasInjectionContext()) return defaultScope;
+  const getter = inject(SCOPE_GET, undefined);
+  if (getter !== undefined) return () => toRaw(getter());
+  return toRaw(inject(ScopeKey, defaultScope));
 }
 
 /** The provided scope, or `defaultScope` outside an injection context. */
 export function useScope(): ReactiveScope {
-  return toValue(scopeSource());
+  return toRaw(toValue(scopeSource()));
 }
 
 /** The instance of a `scoped()` definition for the active scope. */
 export function useScoped<T>(definition: Scoped<T>, options?: HookOptions): T {
-  return definition(toValue(scopeSource(options?.scope)));
+  return definition(toRaw(toValue(scopeSource(options?.scope))));
 }

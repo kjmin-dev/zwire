@@ -28,11 +28,15 @@ export function useResource<T>(
 ): ResourceView<T> {
   const state = useSignal(() => read(resource).state, options);
   const view = createMemo(() => snapshot(state()));
+  const status = createMemo(() => view().status);
+  const data = createMemo(() => view().data);
+  const error = createMemo(() => view().error);
+  const pending = createMemo(() => view().pending);
   return {
-    status: () => view().status,
-    data: () => view().data,
-    error: () => view().error,
-    pending: () => view().pending,
+    status,
+    data,
+    error,
+    pending,
     refetch: () => read(resource).refetch(),
     mutate: (next) => read(resource).mutate(next),
   };

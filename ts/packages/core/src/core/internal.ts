@@ -1,6 +1,7 @@
 import { ComputedNode, linkDep } from './computed.ts';
 import { F_IS_EFFECT } from './flags.ts';
 import { NotReady, isNotReady } from './not_ready.ts';
+import { runDetached } from './owner.ts';
 import {
   AtomNode,
   ScopeImpl,
@@ -17,6 +18,7 @@ import {
   resolveDepNode,
   runBatch,
   runUntracked,
+  subscribe,
   unlinkSub,
   type AtomExtSlot,
   type DepNode,
@@ -48,7 +50,9 @@ export {
   registerScopeKey,
   resolveDepNode,
   runBatch,
+  runDetached,
   runUntracked,
+  subscribe,
   unlinkSub,
   type AtomExtSlot,
   type DepNode,
@@ -199,8 +203,11 @@ function publishEffective<T>(atom: AtomNode<T>, nextEff: T): void {
   atom._val = nextEff;
   atom._version++;
   if (atom._subs !== undefined) propagate(atom, atom._subs, sc);
-  ext.onValueChange(atom, nextEff);
-  if (sc._batchDepth === 0 && sc._qh !== undefined) flushScope(sc);
+  try {
+    ext.onValueChange(atom, nextEff);
+  } finally {
+    if (sc._batchDepth === 0 && sc._qh !== undefined) flushScope(sc);
+  }
 }
 
 export function foldAtomIntents<T>(ext: SharedAtomExt<T>): T {
@@ -248,12 +255,15 @@ export function restoreAtomBase<T>(atom: AtomNode<T>, prevBase: T, prevBaseVer: 
   const ext = atom._ext as SharedAtomExt<T> | undefined;
   if (ext !== undefined) {
     const eq = atom._eq;
-    const baseSame = valuesEqual(eq, ext.baseVal, prevBase);
+    const oldBase = ext.baseVal;
+    const baseSame = valuesEqual(eq, oldBase, prevBase);
     if (!baseSame) {
       ext.baseVal = prevBase;
       ext.baseVer++;
     }
     recomputeAtomEffectiveValue(atom, ext);
+    syncRollbackEffects(atom, prevBaseVer);
+    if (!baseSame) ext.onBaseChange?.(atom, oldBase, prevBase);
     return;
   }
   const prevEff = atom._val;
@@ -323,7 +333,13 @@ export function registerKeyedSignal<T>(
     const val = hyd.get(key) as T;
     hyd.delete(key);
     if (hyd.size === 0) scope._hydrated = undefined;
-    writeSignalBase(scope, sig, val);
+    const prevHyd = scope._hydrating;
+    scope._hydrating = true;
+    try {
+      writeSignalBase(scope, sig, val);
+    } finally {
+      scope._hydrating = prevHyd;
+    }
   }
   registerScopeKey(scope, key, sig);
 }

@@ -1,4 +1,3 @@
-import { subscribe } from './computed.ts';
 import {
   bindOwnedStop,
   cleanOwner,
@@ -9,7 +8,7 @@ import {
   registerOwnerCleanup,
   runWithOwner,
 } from './owner.ts';
-import { ScopeImpl, defaultScope, noop, runUntracked } from './scope.ts';
+import { ScopeImpl, defaultScope, noop, resolveDepNode, runUntracked, subscribe } from './scope.ts';
 import type {
   CleanupFn,
   EffectOptions,
@@ -25,7 +24,7 @@ function createWatch<T>(
   callback: WatchCallback<T>,
   options?: WatchOptions<T>,
 ): Unsubscribe {
-  if (scope._batchDepth < 0) return noop;
+  if (scope._batchDepth < 0 || scope._owner?.disposed) return noop;
   const owner = mkOwner(scope, scope._owner);
   const eq = options?.equals;
   const onClean = (cb: CleanupFn): void => registerOwnerCleanup(owner, cb);
@@ -50,12 +49,22 @@ function createWatch<T>(
         scope,
       ),
     );
-    prevVal = runUntracked(scope, () => source.get());
   } catch (err) {
     disposeSafe(() => disposeOwner(owner));
     throw err;
   }
   const dispose = bindOwnedStop(scope, owner, stop);
+  try {
+    const srcScope = resolveDepNode(source)?._scope;
+    prevVal = runUntracked(scope, () =>
+      srcScope !== undefined && srcScope !== scope
+        ? runUntracked(srcScope, () => source.get())
+        : source.get(),
+    );
+  } catch (err) {
+    disposeSafe(dispose);
+    throw err;
+  }
   if (options?.immediate) {
     try {
       invoke(prevVal, undefined);

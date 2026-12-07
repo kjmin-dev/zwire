@@ -1,5 +1,6 @@
 import {
   defineComponent,
+  toRaw,
   toValue,
   watch,
   type DefineSetupFnComponent,
@@ -35,7 +36,10 @@ export function useHydrate(
 ): void {
   assertEffectScope('useHydrate');
   const source = scopeSource(options?.scope);
-  const apply = (): void => hydrateOnce(toValue(source), toValue(state));
+  const apply = (): void => {
+    const rawState = toValue(state);
+    hydrateOnce(toRaw(toValue(source)), rawState !== undefined ? toRaw(rawState) : undefined);
+  };
   apply();
   watch([() => toValue(source), () => toValue(state)], apply, { flush: 'sync' });
 }

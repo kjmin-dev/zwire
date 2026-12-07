@@ -15,6 +15,7 @@ pub(super) struct Row<T, K> {
 #[derive(Clone)]
 pub(super) struct RowDelta<T, K> {
     pub(super) old: Option<Row<T, K>>,
+    pub(super) displaced: Option<Row<T, K>>,
     pub(super) new: Option<Row<T, K>>,
 }
 
@@ -290,7 +291,12 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
                     (old_t, old_m)
                 };
                 Some(RowDelta {
-                    old: old_migrated.or(old_target),
+                    old: old_migrated.or_else(|| old_target.clone()),
+                    displaced: if old_id.is_some_and(|o| o != &row.id) {
+                        old_target
+                    } else {
+                        None
+                    },
                     new: Some(row.clone()),
                 })
             } else {
@@ -331,6 +337,7 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
             drop(previous);
             let delta = need_delta.then(|| RowDelta {
                 old: old_row,
+                displaced: None,
                 new: new_meta,
             });
             Some((delta, true))
@@ -341,6 +348,7 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
         let removed = self.data.borrow_mut().delete(id)?;
         let delta = RowDelta {
             old: Some(removed.clone()),
+            displaced: None,
             new: None,
         };
         let value = Rc::unwrap_or_clone(removed.item);
@@ -446,6 +454,7 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
                         .iter()
                         .map(|r| RowDelta {
                             old: col.get(&r.id).cloned(),
+                            displaced: None,
                             new: Some(r.clone()),
                         })
                         .collect()

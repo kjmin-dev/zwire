@@ -1,4 +1,4 @@
-export { computed, subscribe } from './core/computed.ts';
+export { computed } from './core/computed.ts';
 export { effect } from './core/effect.ts';
 export { NotReady, isNotReady } from './core/not_ready.ts';
 export {
@@ -10,6 +10,7 @@ export {
   scoped,
   type Owner,
   type Scoped,
+  type ScopedOptions,
 } from './core/owner.ts';
 export {
   atom,
@@ -19,8 +20,10 @@ export {
   defaultScope,
   disposeScope,
   flush,
+  onScopeDispose,
   onUnwatched,
   onWatched,
+  subscribe,
   untracked,
 } from './core/scope.ts';
 export { shallowEqual } from './core/shallow.ts';

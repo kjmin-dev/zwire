@@ -532,3 +532,60 @@ fn reactive_collection_per_key_signals_and_filtered_top_k_prune_in_o1() {
     );
     assert!(col.dispose_top_k_signal(ftop));
 }
+
+#[test]
+fn reactive_collection_key_migration_displacing_target_updates_filtered_top_k() {
+    #[derive(Clone, Debug, PartialEq)]
+    struct Row {
+        id: u32,
+        score: i32,
+        active: bool,
+    }
+
+    let scope = Scope::new();
+    let col = ReactiveCollection::new(&scope, |r: &Row| r.id, |a, b| a.score.cmp(&b.score));
+    col.upsert_many([
+        Row {
+            id: 1,
+            score: 50,
+            active: false,
+        },
+        Row {
+            id: 2,
+            score: 10,
+            active: true,
+        },
+        Row {
+            id: 3,
+            score: 20,
+            active: true,
+        },
+    ]);
+
+    let ftop = col.top_k_filtered_signal(2, |r| r.active);
+    let _sub = scope.subscribe(ftop, |_| {});
+    assert_eq!(
+        scope
+            .get(ftop)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+
+    // Migrate inactive row id=1 onto active row id=2 (displacing id=2 while remaining inactive).
+    col.mutate(&1, |r| {
+        r.id = 2;
+        r.score = 100;
+        r.active = false;
+    });
+
+    assert_eq!(
+        scope
+            .get(ftop)
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+}

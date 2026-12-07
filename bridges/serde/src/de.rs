@@ -67,6 +67,35 @@ impl<'de> Deserializer<'de> for WireDeserializer<'de> {
         visitor.visit_i64(i64::from_wire(self.0)?)
     }
 
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        let val = match self.0 {
+            WireValue::Int(i) => i128::from(*i),
+            WireValue::String(s) => {
+                let digits = s.strip_prefix('-').unwrap_or(s);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(WireError::TypeMismatch { expected: "i128" }.into());
+                }
+                s.parse::<i128>().map_err(|_| WireError::OutOfRange)?
+            }
+            WireValue::Float(f) if f.is_finite() && f % 1.0 == 0.0 => {
+                if *f < (i128::MIN as f64)
+                    || *f >= 170_141_183_460_469_231_731_687_303_715_884_105_728.0
+                {
+                    return Err(WireError::OutOfRange.into());
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "finiteness, integrality, and range checked above"
+                )]
+                let n = *f as i128;
+                n
+            }
+            WireValue::Float(_) => return Err(WireError::OutOfRange.into()),
+            _ => return Err(WireError::TypeMismatch { expected: "i128" }.into()),
+        };
+        visitor.visit_i128(val)
+    }
+
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
         let wide = u64::from_wire(self.0)?;
         let narrow = u8::try_from(wide).map_err(|_| WireError::OutOfRange)?;
@@ -87,6 +116,36 @@ impl<'de> Deserializer<'de> for WireDeserializer<'de> {
 
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
         visitor.visit_u64(u64::from_wire(self.0)?)
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
+        let val = match self.0 {
+            WireValue::Int(i) => u128::try_from(*i).map_err(|_| WireError::OutOfRange)?,
+            WireValue::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<u128>().map_err(|_| WireError::OutOfRange)?
+            }
+            WireValue::String(s)
+                if s.strip_prefix('-')
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                return Err(WireError::OutOfRange.into());
+            }
+            WireValue::Float(f) if f.is_finite() && *f >= 0.0 && f % 1.0 == 0.0 => {
+                if *f >= 340_282_366_920_938_463_463_374_607_431_768_211_456.0 {
+                    return Err(WireError::OutOfRange.into());
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "finiteness, non-negativity, integrality, and range checked above"
+                )]
+                let n = *f as u128;
+                n
+            }
+            WireValue::Float(_) => return Err(WireError::OutOfRange.into()),
+            _ => return Err(WireError::TypeMismatch { expected: "u128" }.into()),
+        };
+        visitor.visit_u128(val)
     }
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, SerdeWireError> {
@@ -513,6 +572,9 @@ pub(crate) fn deserialize_wire_value<'de, D: Deserializer<'de>>(
         }
 
         fn visit_f64<E: de::Error>(self, v: f64) -> Result<WireValue, E> {
+            if !v.is_finite() {
+                return Err(de::Error::custom("non-finite float is not valid wire JSON"));
+            }
             Ok(WireValue::Float(v))
         }
 
@@ -537,7 +599,7 @@ pub(crate) fn deserialize_wire_value<'de, D: Deserializer<'de>>(
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WireValue, A::Error> {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
             while let Some(elem) = seq.next_element_seed(WireValueSeed)? {
                 out.push(elem);
             }

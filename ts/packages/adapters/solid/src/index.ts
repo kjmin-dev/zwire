@@ -3,6 +3,7 @@ import {
   createContext,
   createMemo,
   createSignal,
+  getOwner,
   onCleanup,
   untrack,
   useContext,
@@ -52,6 +53,12 @@ export type MaybeAccessor<T> = T | Accessor<T>;
 export const ScopeContext: Context<ReactiveScope> =
   /* @__PURE__ */ createContext<ReactiveScope>(defaultScope);
 
+function assertOwner(name: string): void {
+  if (!getOwner()) {
+    throw new Error(`[@zwire/solid] ${name}() must be called inside a reactive owner`);
+  }
+}
+
 export function ScopeProvider(props: ScopeProviderProps): SolidElement {
   const parent = useContext(ScopeContext);
   let owned: ReactiveScope | undefined;
@@ -62,7 +69,15 @@ export function ScopeProvider(props: ScopeProviderProps): SolidElement {
     get value(): ReactiveScope {
       const given = props.scope;
       if (given === undefined) {
-        return (owned ??= createChildScope(parent, { mode: untrack(() => props.mode) }));
+        if (owned === undefined || owned.disposed) {
+          owned = createChildScope(parent, { mode: untrack(() => props.mode) });
+        }
+        return owned;
+      }
+      if (owned !== undefined) {
+        const old = owned;
+        owned = undefined;
+        disposeScope(old);
       }
       if (given.disposed) throw new Error('[@zwire/solid] ScopeProvider received a disposed scope');
       return given;
@@ -92,6 +107,7 @@ export function useSignal<T>(
   signal: MaybeAccessor<ReadableSignal<T>>,
   options?: HookOptions,
 ): Accessor<T> {
+  assertOwner('useSignal');
   const activeScope = options?.scope ?? useContext(ScopeContext);
   // Notifications arrive from zwire's flush, which may run inside a Solid-owned scope.
   const [version, setVersion] = createSignal(0, { ownedWrite: true });
@@ -127,6 +143,7 @@ export function useSelector<T, S>(
   selector: (value: T) => S,
   equalsOrOptions?: EqualityFn<S> | SelectorOptions<S>,
 ): Accessor<S> {
+  assertOwner('useSelector');
   const opts = typeof equalsOrOptions === 'function' ? undefined : equalsOrOptions;
   const activeScope = opts?.scope ?? useContext(ScopeContext);
   const eq = (typeof equalsOrOptions === 'function' ? equalsOrOptions : opts?.equals) ?? Object.is;
@@ -137,10 +154,20 @@ export function useSelector<T, S>(
 
   const subscribeTo = (sig: ReadableSignal<T>): (() => void) =>
     isFieldSubscribable(sig)
-      ? sig.subscribeField(selector, notify, { equals: eq })
+      ? sig.subscribeField(selector, notify, { equals: () => false, scope: activeScope })
       : subscribe(sig, notify, activeScope);
 
   if (typeof source !== 'function') {
+    if (isFieldSubscribable(source)) {
+      return createMemo<S>(
+        () => {
+          version();
+          onCleanup(subscribeTo(source));
+          return selector(source.get());
+        },
+        { equals: eq },
+      );
+    }
     onCleanup(subscribeTo(source));
     return createMemo<S>(
       () => {
@@ -151,15 +178,12 @@ export function useSelector<T, S>(
     );
   }
 
-  const current = createMemo(() => {
-    const active = source();
-    onCleanup(subscribeTo(active));
-    return active;
-  });
   return createMemo<S>(
     () => {
       version();
-      return selector(current().get());
+      const active = source();
+      onCleanup(subscribeTo(active));
+      return selector(active.get());
     },
     { equals: eq },
   );

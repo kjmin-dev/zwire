@@ -11,6 +11,7 @@ import {
   createQueryCollection,
   createTransactionalCollection,
 } from '../packages/core/src/collections/index.ts';
+import { decodePatches } from '../packages/core/src/protocol/transports/wire.ts';
 import {
   createSyncBridge,
   dehydrate,
@@ -109,7 +110,9 @@ interface ConformanceSpec {
     hydratedJson: string;
     statePatchesJson: string;
     nestedEscapedJson: string;
+    protoKeyJson: string;
   };
+  invalidStatePatches: string[];
   errorRecoveryDiamond: {
     depth: number;
     initial: number;
@@ -404,6 +407,23 @@ export function test20CrossLanguageConformanceSpec(): void {
   const nestedNorm: Record<string, unknown> = {};
   for (const k of Object.keys(nestedOut).toSorted()) nestedNorm[k] = nestedOut[k];
   assert.strictEqual(JSON.stringify(nestedNorm), spec.wireFixtures.nestedEscapedJson);
+
+  // __proto__ key safety & negative StatePatch schema rejection
+  {
+    const protoScope = createScope();
+    hydrate(protoScope, JSON.parse(spec.wireFixtures.protoKeyJson) as Record<string, unknown>);
+    const safeAtom = hydratable('safe', 0, { scope: protoScope });
+    const protoAtom = hydratable<Record<string, unknown>>('__proto__', {}, { scope: protoScope });
+    assert.strictEqual(safeAtom.get(), 1);
+    assert.deepStrictEqual(protoAtom.get(), { polluted: true });
+    assert.strictEqual(({} as Record<string, unknown>).polluted, undefined);
+    const out = dehydrate(protoScope);
+    assert.strictEqual(Object.hasOwn(out, '__proto__'), true);
+    assert.strictEqual(Object.getPrototypeOf(out), Object.prototype);
+  }
+  for (const bad of spec.invalidStatePatches) {
+    assert.throws(() => decodePatches(JSON.parse(bad)));
+  }
 
   // 5. Error-Recovery Deep Diamond Conformance (v4)
   {

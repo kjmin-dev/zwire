@@ -801,8 +801,8 @@ where
             let entry = col.entries[slot as usize]
                 .as_mut()
                 .expect("live slot missing");
-            mutator(&mut entry.value);
             entry.rev = rev;
+            mutator(&mut entry.value);
             (col.get_id)(&entry.value)
         };
         let this = DropGuard::dismiss(guard);

@@ -22,6 +22,10 @@ function validateSpecFiles(): string {
   if (!fs.existsSync(PROTOCOL_DOC)) {
     throw new Error('Missing spec/protocol.md');
   }
+  const protocolDoc = fs.readFileSync(PROTOCOL_DOC, 'utf8');
+  if (!protocolDoc.includes('(v4)')) {
+    throw new Error('spec/protocol.md header does not match conformance version v4');
+  }
   const schemaRaw = fs.readFileSync(SCHEMA_PATH, 'utf8');
   const schema = JSON.parse(schemaRaw) as { $defs?: Record<string, unknown> };
   if (schema.$defs === undefined || schema.$defs.StatePatch === undefined) {
@@ -37,6 +41,7 @@ function validateSpecFiles(): string {
     stmDraftCases?: unknown[];
     collectionTopKCases?: unknown[];
     wireFixtures?: Record<string, string>;
+    invalidStatePatches?: string[];
     errorRecoveryDiamond?: { depth?: number; modulo?: number };
     differentialFuzz?: { seed?: number; steps?: number; expectedTraceHash?: string };
   };
@@ -50,16 +55,43 @@ function validateSpecFiles(): string {
     !Array.isArray(spec.collectionTransaction?.initial) ||
     !Array.isArray(spec.bridgeReplay?.steps) ||
     spec.wireFixtures === undefined ||
+    !Array.isArray(spec.invalidStatePatches) ||
     spec.errorRecoveryDiamond?.depth === undefined ||
     spec.differentialFuzz?.steps === undefined ||
     typeof spec.differentialFuzz.expectedTraceHash !== 'string'
   ) {
     throw new Error('spec/conformance.json is missing required conformance sections');
   }
+  const isValidPatch = (item: unknown): boolean => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const obj = item as Record<string, unknown>;
+    return (
+      Object.keys(obj).length === 4 &&
+      typeof obj.key === 'string' &&
+      obj.key.length >= 1 &&
+      typeof obj.txId === 'string' &&
+      obj.txId.length >= 1 &&
+      (obj.origin === 'local' || obj.origin === 'remote') &&
+      Object.hasOwn(obj, 'value')
+    );
+  };
   for (const [key, json] of Object.entries(spec.wireFixtures)) {
-    JSON.parse(json);
+    const parsed: unknown = JSON.parse(json);
     if (typeof json !== 'string' || json.length === 0) {
       throw new Error(`spec/conformance.json wireFixtures.${key} must be a non-empty JSON string`);
+    }
+    if (key === 'statePatchesJson') {
+      if (!Array.isArray(parsed) || !parsed.every(isValidPatch)) {
+        throw new Error('spec/conformance.json wireFixtures.statePatchesJson violates StatePatch schema');
+      }
+    }
+  }
+  for (const [idx, badJson] of spec.invalidStatePatches.entries()) {
+    const parsed: unknown = JSON.parse(badJson);
+    if (Array.isArray(parsed) && parsed.every(isValidPatch)) {
+      throw new Error(
+        `spec/conformance.json invalidStatePatches[${idx}] unexpectedly passed StatePatch schema`,
+      );
     }
   }
   return specRaw;

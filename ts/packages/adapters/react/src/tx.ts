@@ -15,6 +15,7 @@ import {
 export type { Concurrency, DraftOptions, OptimisticActionOptions } from './tx-controller.ts';
 
 const PKG = '@zwire/react';
+const ACTION_MOUNTS = /* @__PURE__ */ new WeakMap<object, { live: number }>();
 
 /** A component-held optimistic layer. A new object is returned whenever `active` changes. */
 export interface OptimisticLayerHandle {
@@ -27,9 +28,11 @@ export interface OptimisticLayerHandle {
 /** An async optimistic mutation. A new object is returned whenever `pending` or `error` change. */
 export interface OptimisticAction<A extends unknown[], R> {
   readonly pending: boolean;
+  readonly pendingCount: number;
   readonly error: unknown;
   run: (...args: A) => void;
   runAsync: (...args: A) => Promise<R>;
+  abort: () => void;
   reset: () => void;
 }
 
@@ -50,7 +53,16 @@ export interface DraftHandle {
 export function useOptimisticLayer(options?: HookOptions): OptimisticLayerHandle {
   const provided = useScope();
   const scope = options?.scope ?? provided;
-  const ctl = useMemo(() => layerController(() => scope, PKG), [scope]);
+  const [held, setHeld] = useState(() => ({
+    scope,
+    ctl: layerController(() => scope, PKG),
+  }));
+  let bound = held;
+  if (bound.scope !== scope) {
+    bound = { scope, ctl: layerController(() => scope, PKG) };
+    setHeld(bound);
+  }
+  const ctl = bound.ctl;
   useEffect(() => {
     ctl.mount();
     return ctl.unmount;
@@ -89,16 +101,27 @@ export function useOptimisticAction<A extends unknown[], R>(
     ctl.configure(fn, options);
   });
   useEffect(() => {
+    let slot = ACTION_MOUNTS.get(ctl);
+    if (slot === undefined) ACTION_MOUNTS.set(ctl, (slot = { live: 0 }));
+    const active = slot;
+    active.live++;
     ctl.mount();
-    return ctl.unmount;
+    return () => {
+      active.live--;
+      queueMicrotask(() => {
+        if (active.live === 0) ctl.unmount();
+      });
+    };
   }, [ctl]);
   const state = useSyncExternalStore(ctl.subscribe, ctl.state, ctl.state);
   return useMemo(
     () => ({
       pending: state.pending,
+      pendingCount: state.pendingCount,
       error: state.error,
       run: ctl.run,
       runAsync: ctl.runAsync,
+      abort: ctl.abort,
       reset: ctl.reset,
     }),
     [ctl, state],
@@ -113,7 +136,17 @@ export function useDraft(options?: DraftOptions): DraftHandle {
   const provided = useScope();
   const scope = options?.scope ?? provided;
   const base = options?.base;
-  const ctl = useMemo(() => draftController(() => scope, base, PKG), [scope, base]);
+  const [held, setHeld] = useState(() => ({
+    scope,
+    base,
+    ctl: draftController(() => scope, base, PKG),
+  }));
+  let bound = held;
+  if (bound.scope !== scope || bound.base !== base) {
+    bound = { scope, base, ctl: draftController(() => scope, base, PKG) };
+    setHeld(bound);
+  }
+  const ctl = bound.ctl;
   useEffect(() => {
     ctl.mount();
     return ctl.unmount;

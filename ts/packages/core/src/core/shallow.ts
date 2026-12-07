@@ -50,12 +50,16 @@ export function shallowEqual(a: unknown, b: unknown): boolean {
     return true;
   }
 
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+  }
+
   let countA = 0;
   for (const k in a) {
     if (!hasOwn(a, k)) continue;
     countA++;
     if (
-      !hasOwn(b, k) ||
+      !isEnumerable(b, k) ||
       !Object.is((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])
     ) {
       return false;

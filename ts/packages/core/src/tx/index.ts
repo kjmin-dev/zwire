@@ -17,6 +17,7 @@ import {
   propagate,
   pushWriteCapture,
   recomputeAtomEffectiveValue,
+  registerScopeCleanup,
   resolveScope,
   restoreAtomBase,
   runBatch,
@@ -133,7 +134,9 @@ function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
   }
   if (ext.intents?.length === 0) ext.intents = undefined;
   const eq = atom._eq;
-  if (!valuesEqual(eq, ext.baseVal, prevBase)) {
+  const oldBase = ext.baseVal;
+  const baseSame = valuesEqual(eq, oldBase, prevBase);
+  if (!baseSame) {
     ext.baseVal = prevBase;
     ext.baseVer++;
   }
@@ -146,9 +149,11 @@ function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
       ext.onValueChange?.(atom, nextEff);
     }
     syncRollbackEffects(atom, prevEffVer);
+    if (!baseSame) ext.onBaseChange?.(atom, oldBase, prevBase);
     return;
   }
-  restoreAtomBase(atom, prevBase, prevBaseVer);
+  restoreAtomBase(atom, prevBase, prevEffVer);
+  if (!baseSame) ext.onBaseChange?.(atom, oldBase, prevBase);
 }
 
 function abortReason(sig: AbortSignal): unknown {
@@ -188,7 +193,9 @@ function runAtomic(
   let bw: WriteRecord[] | undefined;
   let storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined;
   let mux!: WriteCaptureHandle;
+  let rollingBack = false;
   const capture: WriteCaptureFn = (target, prevBase, nextBase, prevBaseVer) => {
+    if (rollingBack) return;
     if (prevBaseVer < 0) {
       const su = (storeUndo ??= new Map());
       if (!su.has(target as DraftStoreTarget<any>))
@@ -209,10 +216,14 @@ function runAtomic(
   try {
     fn();
   } catch (err) {
-    popWriteCapture(sc, mux, capture);
-    if (storeUndo) for (const [s, p] of storeUndo) s._draftCommit(p);
-    if (t0 && u0) rollbackAtom(t0, u0);
-    if (undo) for (const [a, e] of undo) rollbackAtom(a, e);
+    rollingBack = true;
+    try {
+      if (storeUndo) for (const [s, p] of storeUndo) s._draftCommit(p);
+      if (t0 && u0) rollbackAtom(t0, u0);
+      if (undo) for (const [a, e] of undo) rollbackAtom(a, e);
+    } finally {
+      popWriteCapture(sc, mux, capture);
+    }
     throw err;
   }
   popWriteCapture(sc, mux, capture);
@@ -353,6 +364,7 @@ export function runOptimistic<R>(
   if (outer?.aborted) return Promise.reject(abortReason(outer));
 
   const sc = resolveScope(hasScope ? scopeOrFn : opts?.scope);
+  if (sc.disposed) return Promise.reject(new Error('Scope disposed'));
   const fn = (hasScope ? fnOrOpts : scopeOrFn) as (tx: OptimisticTx) => Promise<R> | R;
   const layer = new OptimisticLayerImpl(sc);
   let ac: AbortController | undefined;
@@ -383,8 +395,14 @@ export function runOptimistic<R>(
   };
 
   return new Promise<R>((resolve, reject) => {
+    let unregScope: (() => void) | undefined;
     const cleanup = (): void => {
       outer?.removeEventListener('abort', onAbort);
+      if (unregScope !== undefined) {
+        const u = unregScope;
+        unregScope = undefined;
+        u();
+      }
     };
     const fail = (err: unknown): void => {
       if (done) return;
@@ -405,6 +423,16 @@ export function runOptimistic<R>(
       fail(reason);
     };
     outer?.addEventListener('abort', onAbort, { once: true });
+    unregScope = registerScopeCleanup(sc, () => {
+      if (done) return;
+      aborted = true;
+      const reason =
+        typeof DOMException === 'function'
+          ? new DOMException('Scope disposed', 'AbortError')
+          : new Error('Scope disposed');
+      if (ac !== undefined && !ac.signal.aborted) ac.abort(reason);
+      fail(reason);
+    });
 
     let ret: Promise<R> | R;
     try {
@@ -486,7 +514,7 @@ class DraftImpl implements Draft, DraftInterceptor {
     return eff ? atom._val : getCommittedValue(atom);
   }
 
-  writeAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T)): void {
+  writeAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T), raw?: boolean): void {
     assertOpen(this, atom._scope);
     const ext = atom._ext as SharedAtomExt<T> | undefined;
     if (ext?.storeParent) {
@@ -496,14 +524,14 @@ class DraftImpl implements Draft, DraftInterceptor {
         p._draftSetKey!(
           prev,
           k,
-          typeof next === 'function' ? (next as (x: T) => T)(prev[k]) : next,
+          !raw && typeof next === 'function' ? (next as (x: T) => T)(prev[k]) : next,
         ),
       );
       return;
     }
     this._w.set(
       atom,
-      typeof next === 'function' ? (next as (p: T) => T)(this.readAtom(atom)) : next,
+      !raw && typeof next === 'function' ? (next as (p: T) => T)(this.readAtom(atom)) : next,
     );
   }
 

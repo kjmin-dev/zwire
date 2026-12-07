@@ -223,6 +223,31 @@ fn conformance_wire_json_fixtures() {
     assert!(nested_scope.get(meta).as_object().is_some());
     assert_eq!(nested_scope.get(unicode), "한글/Ω");
     assert_eq!(dehydrate_json(&nested_scope), nested_json);
+
+    // __proto__ key safety & negative StatePatch schema rejection
+    let proto_json = fixtures.get("protoKeyJson").unwrap().as_str().unwrap();
+    let proto_scope = Scope::new();
+    hydrate_json(&proto_scope, proto_json).unwrap();
+    let safe_atom = hydratable(&proto_scope, "safe", 0_i64);
+    let proto_atom = hydratable(&proto_scope, "__proto__", WireValue::Null);
+    assert_eq!(proto_scope.get(safe_atom), 1);
+    assert!(proto_scope.get(proto_atom).as_object().is_some());
+    assert_eq!(dehydrate_json(&proto_scope), proto_json);
+
+    let invalid = root
+        .as_object()
+        .unwrap()
+        .get("invalidStatePatches")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    for bad in invalid {
+        let bad_json = bad.as_str().unwrap();
+        assert!(
+            StatePatch::vec_from_json(bad_json).is_err(),
+            "expected invalid StatePatch to be rejected: {bad_json}"
+        );
+    }
 }
 
 #[test]

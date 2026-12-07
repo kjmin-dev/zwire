@@ -26,12 +26,17 @@ export interface OwnerNode extends Owner {
 const NO_ERR = {};
 let _activeOwnerScope: ScopeImpl | undefined;
 
-export function getActiveOwnerScope(): ScopeImpl | undefined {
-  return _activeOwnerScope;
-}
-
-export function setActiveOwnerScope(sc: ScopeImpl | undefined): void {
-  _activeOwnerScope = sc;
+export function runDetached<R>(scope: ScopeImpl, fn: () => R): R {
+  const prevOwner = scope._owner;
+  const prevActive = _activeOwnerScope;
+  scope._owner = undefined;
+  _activeOwnerScope = undefined;
+  try {
+    return runUntracked(scope, fn);
+  } finally {
+    scope._owner = prevOwner;
+    _activeOwnerScope = prevActive;
+  }
 }
 
 function resolveOwnerScope(scope?: ReactiveScope): ScopeImpl {
@@ -236,8 +241,12 @@ export function catchError<T>(
   scope?: ReactiveScope,
 ): T | undefined {
   const sc = resolveOwnerScope(scope);
-  const errOwner = mkOwner(sc, sc._owner);
+  const parent = sc._owner;
+  const errOwner = mkOwner(sc, parent);
   errOwner._eh = [handler];
+  if (parent === undefined) {
+    errOwner._od = registerScopeCleanup(sc, () => disposeOwner(errOwner));
+  }
   try {
     return runWithOwner(errOwner, fn);
   } catch (err) {
@@ -253,34 +262,46 @@ export interface Scoped<T> {
 
 const BUILDING: unique symbol = /* @__PURE__ */ Symbol();
 
+/** Options for {@link scoped}. */
+export interface ScopedOptions {
+  /** When `true`, child scopes inherit an ancestor scope's instance if one has already been created. */
+  inherit?: boolean;
+}
+
 /**
  * Defines state once at module level and instantiates it lazily per scope. The factory runs
  * untracked and detached from the calling owner, so what it creates lives as long as the scope.
  */
 /* @__NO_SIDE_EFFECTS__ */
-export function scoped<T>(factory: (scope: ReactiveScope) => T): Scoped<T> {
+export function scoped<T>(
+  factory: (scope: ReactiveScope) => T,
+  options?: ScopedOptions,
+): Scoped<T> {
   const instances = new WeakMap<ReactiveScope, { readonly v: T } | typeof BUILDING>();
+  const inherit = options?.inherit === true;
   return (scope?: ReactiveScope): T => {
     const sc = (scope as ScopeImpl | undefined) ?? (defaultScope as ScopeImpl);
     if (sc.disposed) throw new Error('[@zwire/core] scoped(): scope is disposed');
     const hit = instances.get(sc);
     if (hit === BUILDING) throw new Error('[@zwire/core] scoped(): factory re-entered itself');
     if (hit !== undefined) return hit.v;
+    if (inherit) {
+      for (let cur = sc._parent; cur !== undefined; cur = cur._parent) {
+        const ancestor = instances.get(cur);
+        if (ancestor === BUILDING) {
+          throw new Error('[@zwire/core] scoped(): factory re-entered itself');
+        }
+        if (ancestor !== undefined) return ancestor.v;
+      }
+    }
     instances.set(sc, BUILDING);
-    const prevOwner = sc._owner;
-    const prevActive = _activeOwnerScope;
-    sc._owner = undefined;
-    _activeOwnerScope = undefined;
     try {
-      const v = runUntracked(sc, () => factory(sc));
+      const v = runDetached(sc, () => factory(sc));
       instances.set(sc, { v });
       return v;
     } catch (err) {
       instances.delete(sc);
       throw err;
-    } finally {
-      sc._owner = prevOwner;
-      _activeOwnerScope = prevActive;
     }
   };
 }

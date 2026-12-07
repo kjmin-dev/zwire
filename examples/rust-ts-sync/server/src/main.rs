@@ -9,8 +9,10 @@ use std::rc::Rc;
 
 use zwire::prelude::*;
 
+type RemoteListener = Rc<dyn Fn(&[StatePatch])>;
+
 struct StdoutSyncAdapter {
-    remote_listener: Rc<RefCell<Option<Box<dyn Fn(&[StatePatch])>>>>,
+    remote_listener: Rc<RefCell<Option<RemoteListener>>>,
 }
 
 impl SyncAdapter for StdoutSyncAdapter {
@@ -21,7 +23,7 @@ impl SyncAdapter for StdoutSyncAdapter {
     }
 
     fn subscribe(&self, on_remote_patches: Box<dyn Fn(&[StatePatch])>) -> Box<dyn FnOnce()> {
-        *self.remote_listener.borrow_mut() = Some(on_remote_patches);
+        *self.remote_listener.borrow_mut() = Some(Rc::from(on_remote_patches));
         let slot = Rc::clone(&self.remote_listener);
         Box::new(move || {
             *slot.borrow_mut() = None;
@@ -56,8 +58,7 @@ fn main() {
     let _ = io::stdout().flush();
 
     // 3. Attach SyncBridge for incremental bidirectional StatePatch[] sync
-    let remote_listener: Rc<RefCell<Option<Box<dyn Fn(&[StatePatch])>>>> =
-        Rc::new(RefCell::new(None));
+    let remote_listener: Rc<RefCell<Option<RemoteListener>>> = Rc::new(RefCell::new(None));
     let mut bridge = create_sync_bridge(
         &scope,
         StdoutSyncAdapter {
@@ -81,7 +82,8 @@ fn main() {
             });
         } else if let Some(patch_json) = line.strip_prefix("CLIENT_PATCH:") {
             let patches = StatePatch::vec_from_json(patch_json).expect("valid client StatePatch[]");
-            if let Some(cb) = remote_listener.borrow().as_ref() {
+            let listener = remote_listener.borrow().as_ref().cloned();
+            if let Some(cb) = listener {
                 cb(&patches);
             }
             let current_balance = scope.get(balance);

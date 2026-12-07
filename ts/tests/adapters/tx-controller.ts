@@ -46,7 +46,11 @@ export async function testTxControllers(): Promise<void> {
   assert.strictEqual(gates[0]!.signal.aborted, true);
   assert.strictEqual(((await rejected(superseded)) as Error).name, 'AbortError');
   assert.strictEqual(count.get(), 10);
-  assert.deepStrictEqual(latest.ctl.state(), { pending: true, error: undefined });
+  assert.deepStrictEqual(latest.ctl.state(), {
+    pending: true,
+    pendingCount: 1,
+    error: undefined,
+  });
   gates[1]!.resolve(7);
   assert.strictEqual(await winner, 7);
   assert.strictEqual(count.get(), 7);
@@ -79,7 +83,26 @@ export async function testTxControllers(): Promise<void> {
   assert.strictEqual(((await rejected(doomed)) as Error).name, 'AbortError');
   assert.strictEqual(count.get(), 7);
   assert.strictEqual(aborting.states.length, seen);
-  assert.deepStrictEqual(aborting.ctl.state(), { pending: false, error: undefined });
+  assert.deepStrictEqual(aborting.ctl.state(), {
+    pending: false,
+    pendingCount: 0,
+    error: undefined,
+  });
+  gates.length = 0;
+
+  // abort() cancels all in-flight parallel calls and resets pendingCount to 0 without error
+  const parallel = make({ concurrency: 'parallel' });
+  const pA = parallel.ctl.runAsync(2);
+  const pB = parallel.ctl.runAsync(3);
+  assert.strictEqual(parallel.ctl.state().pendingCount, 2);
+  assert.strictEqual(count.get(), 12);
+  parallel.ctl.abort();
+  assert.strictEqual(((await rejected(pA)) as Error).name, 'AbortError');
+  assert.strictEqual(((await rejected(pB)) as Error).name, 'AbortError');
+  assert.strictEqual(parallel.ctl.state().pendingCount, 0);
+  assert.strictEqual(parallel.ctl.state().pending, false);
+  assert.strictEqual(parallel.ctl.state().error, undefined);
+  assert.strictEqual(count.get(), 7);
   gates.length = 0;
 
   // Without abortOnUnmount a remount sees the state the call reached meanwhile

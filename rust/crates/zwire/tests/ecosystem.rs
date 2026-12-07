@@ -195,3 +195,171 @@ fn sync_changes_and_optimistic_futures_cross_threads() {
     assert_eq!(done.as_mut().poll(&mut cx), Poll::Ready(Ok(12)));
     assert_eq!(scope.get(a), 12);
 }
+
+#[cfg(feature = "derive")]
+#[test]
+fn derive_v2_generics_enums_attrs_and_sync_reactive_store() {
+    use zwire::prelude::*;
+
+    #[derive(Debug, PartialEq, zwire::protocol::WireCodec)]
+    #[wire(crate = zwire::protocol)]
+    struct UnitMarker;
+
+    #[derive(Debug, PartialEq, zwire::protocol::WireCodec)]
+    #[wire(crate = zwire::protocol)]
+    struct TuplePair<T>(T, String);
+
+    #[derive(Debug, PartialEq, zwire::protocol::WireCodec)]
+    #[wire(crate = zwire::protocol)]
+    struct Config<T>
+    where
+        T: Default,
+    {
+        #[wire(rename = "cfgName")]
+        name: String,
+        #[wire(default)]
+        payload: T,
+        #[wire(skip_if_none)]
+        note: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, zwire::protocol::WireCodec)]
+    #[wire(crate = zwire::protocol)]
+    enum Event {
+        Idle,
+        #[wire(rename = "tick")]
+        Tick(u32),
+        Update {
+            id: u32,
+            #[wire(skip_if_none)]
+            label: Option<String>,
+        },
+    }
+
+    assert_eq!(UnitMarker.to_wire(), WireValue::Null);
+    assert_eq!(UnitMarker::from_wire(&WireValue::Null), Ok(UnitMarker));
+
+    let pair = TuplePair(7_i32, "hi".into());
+    assert_eq!(TuplePair::<i32>::from_wire(&pair.to_wire()), Ok(pair));
+
+    let cfg = Config {
+        name: "alpha".into(),
+        payload: 0_i32,
+        note: None,
+    };
+    let wire_cfg = cfg.to_wire();
+    assert!(!wire_cfg.as_object().unwrap().contains_key("note"));
+    assert_eq!(
+        Config::<i32>::from_wire(&WireValue::from_json(r#"{"cfgName":"alpha"}"#).unwrap()),
+        Ok(cfg)
+    );
+
+    for ev in [
+        Event::Idle,
+        Event::Tick(9),
+        Event::Update { id: 1, label: None },
+        Event::Update {
+            id: 2,
+            label: Some("ok".into()),
+        },
+    ] {
+        let w = ev.to_wire();
+        assert_eq!(Event::from_wire(&w), Ok(ev));
+    }
+
+    #[cfg(feature = "sync")]
+    {
+        #[derive(Debug, Clone, PartialEq, zwire::SyncReactiveStore)]
+        #[store(crate = zwire::core)]
+        struct Counter<T> {
+            value: T,
+            label: String,
+        }
+
+        let scope = SyncScope::new();
+        let store = CounterSyncStore::new(
+            &scope,
+            Counter {
+                value: 10_i32,
+                label: "init".into(),
+            },
+        );
+        assert_eq!(scope.get(store.value), 10);
+        store.patch(
+            &scope,
+            Counter {
+                value: 20_i32,
+                label: "done".into(),
+            },
+        );
+        assert_eq!(
+            store.snapshot(&scope),
+            Counter {
+                value: 20_i32,
+                label: "done".into(),
+            }
+        );
+    }
+}
+
+#[test]
+fn collections_aggregate_and_group_by_signals() {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Item {
+        id: u32,
+        cat: &'static str,
+        qty: u32,
+    }
+
+    let scope = Scope::new();
+    let col = ReactiveCollection::new(&scope, |i: &Item| i.id, |a, b| a.id.cmp(&b.id));
+    let total = col.aggregate_signal(|rows| rows.iter().map(|r| r.qty).sum::<u32>());
+    let grouped = col.group_by_signal(|r| r.cat);
+    assert_eq!(scope.get(total), 0);
+    assert!(scope.get(grouped).is_empty());
+
+    col.upsert_many([
+        Item {
+            id: 1,
+            cat: "a",
+            qty: 10,
+        },
+        Item {
+            id: 2,
+            cat: "b",
+            qty: 5,
+        },
+        Item {
+            id: 3,
+            cat: "a",
+            qty: 7,
+        },
+    ]);
+    assert_eq!(scope.get(total), 22);
+    let g = scope.get(grouped);
+    assert_eq!(g.get("a").map(Vec::len), Some(2));
+    assert_eq!(g.get("b").map(Vec::len), Some(1));
+
+    #[cfg(feature = "sync")]
+    {
+        let sync = SyncScope::new();
+        let scol = SyncReactiveCollection::new(&sync, |i: &Item| i.id, |a, b| a.id.cmp(&b.id));
+        let stotal = scol.aggregate_signal(|rows| rows.iter().map(|r| r.qty).sum::<u32>());
+        let sgrouped = scol.group_by_signal(|r| r.cat);
+        assert_eq!(sync.get(stotal), 0);
+        scol.upsert_many([
+            Item {
+                id: 1,
+                cat: "x",
+                qty: 3,
+            },
+            Item {
+                id: 2,
+                cat: "x",
+                qty: 4,
+            },
+        ]);
+        assert_eq!(sync.get(stotal), 7);
+        assert_eq!(sync.get(sgrouped).get("x").map(Vec::len), Some(2));
+    }
+}

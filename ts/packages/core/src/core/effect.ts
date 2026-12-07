@@ -3,6 +3,7 @@ import { F_USER_EFFECT } from './flags.ts';
 import {
   bindOwnedStop,
   cleanOwner,
+  dispatchOwnerError,
   disposeOwner,
   disposeSafe,
   execOwned,
@@ -19,7 +20,7 @@ import type {
 } from './types.ts';
 
 function createEffect(scope: ScopeImpl, fn: EffectFn): Unsubscribe {
-  if (scope._batchDepth < 0) return noop;
+  if (scope._batchDepth < 0 || scope._owner?.disposed) return noop;
   const owner = mkOwner(scope, scope._owner);
   let runVer = 0;
   const onClean = (cb: CleanupFn): void => registerOwnerCleanup(owner, cb);
@@ -45,17 +46,36 @@ function createSplitEffect<T>(
   apply: (value: T, prev: T | undefined) => CleanupFn | void,
   options?: SplitEffectOptions<T>,
 ): Unsubscribe {
-  if (scope._batchDepth < 0) return noop;
+  if (scope._batchDepth < 0 || scope._owner?.disposed) return noop;
   const owner = mkOwner(scope, scope._owner);
   let prevVal: T | undefined;
+  let caughtCompute = false;
   const runApply = (val: T): void => {
+    if (caughtCompute) {
+      caughtCompute = false;
+      return;
+    }
     cleanOwner(owner);
     if (owner.disposed) return;
     const prev = prevVal;
     prevVal = val;
     runUntracked(scope, () => execOwned(owner, () => apply(val, prev)));
   };
-  const comp = new ComputedNode<T>(scope, compute, options);
+  const comp = new ComputedNode<T>(
+    scope,
+    (prev) => {
+      try {
+        return compute(prev);
+      } catch (err) {
+        if (dispatchOwnerError(owner, err)) {
+          caughtCompute = true;
+          return prev as T;
+        }
+        throw err;
+      }
+    },
+    options,
+  );
   let stop!: Unsubscribe;
   try {
     stop = subscribeDep(scope, comp, runApply, false);

@@ -1,4 +1,11 @@
-import { defineProp, resolveDepNode, resolveScope, runBatch } from '../core/internal.ts';
+import {
+  defineProp,
+  readSignalCommitted,
+  resolveDepNode,
+  resolveScope,
+  runBatch,
+} from '../core/internal.ts';
+import type { DeepStore } from './deep.ts';
 import type { ObjectStore } from './object.ts';
 
 export interface ReconcileOptions {
@@ -13,33 +20,48 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function reconcileValue(prev: unknown, next: unknown, keyName: string | undefined): unknown {
+function reconcileValue(
+  prev: unknown,
+  next: unknown,
+  keyName: string | undefined,
+  seen: WeakSet<object>,
+): unknown {
   if (Object.is(prev, next)) return prev;
-  if (Array.isArray(prev) && Array.isArray(next)) {
-    return reconcileArray(prev, next, keyName);
+  if (typeof next === 'object' && next !== null) {
+    if (seen.has(next)) return next;
+    seen.add(next);
   }
-  if (isPlainObject(prev) && isPlainObject(next)) {
-    return reconcileObject(prev, next, keyName);
+  try {
+    if (Array.isArray(prev) && Array.isArray(next)) {
+      return reconcileArray(prev, next, keyName, seen);
+    }
+    if (isPlainObject(prev) && isPlainObject(next)) {
+      return reconcileObject(prev, next, keyName, seen);
+    }
+    return next;
+  } finally {
+    if (typeof next === 'object' && next !== null) seen.delete(next);
   }
-  return next;
 }
 
 function reconcileObject(
   prev: Record<string, unknown>,
   next: Record<string, unknown>,
   keyName: string | undefined,
+  seen: WeakSet<object>,
 ): Record<string, unknown> {
   const prevKeys = Object.keys(prev);
   const nextKeys = Object.keys(next);
   let changed = prevKeys.length !== nextKeys.length;
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> =
+    Object.getPrototypeOf(next) === null ? Object.create(null) : {};
 
   for (let i = 0; i < nextKeys.length; i++) {
     const k = nextKeys[i]!;
     const nv = next[k];
     if (hasOwn(prev, k)) {
       const pv = prev[k];
-      const rv = reconcileValue(pv, nv, keyName);
+      const rv = reconcileValue(pv, nv, keyName, seen);
       if (!Object.is(pv, rv)) changed = true;
       defineProp(out, k, rv);
     } else {
@@ -55,6 +77,7 @@ function reconcileArray(
   prev: readonly unknown[],
   next: readonly unknown[],
   keyName: string | undefined,
+  seen: WeakSet<object>,
 ): readonly unknown[] {
   let prevByKey: Map<unknown, unknown> | undefined;
   if (keyName !== undefined) {
@@ -85,7 +108,7 @@ function reconcileArray(
       hasPrev = true;
     }
 
-    const reconciled = hasPrev ? reconcileValue(prevItem, nextItem, keyName) : nextItem;
+    const reconciled = hasPrev ? reconcileValue(prevItem, nextItem, keyName, seen) : nextItem;
     out[i] = reconciled;
     if (!changed && !Object.is(reconciled, prev[i])) {
       changed = true;
@@ -96,15 +119,17 @@ function reconcileArray(
 }
 
 export function reconcile<T extends Record<string, any>>(
-  target: ObjectStore<T>,
+  target: ObjectStore<T> | DeepStore<T>,
   next: T,
   options?: ReconcileOptions,
 ): void {
-  const prev = target.peek();
+  const sc = resolveDepNode(target)?._scope ?? resolveScope();
+  const prev = readSignalCommitted(sc, target);
   if (Object.is(prev, next)) return;
 
   const keyName = options?.key;
-  const sc = resolveDepNode(target)?._scope ?? resolveScope();
+  const seen = new WeakSet<object>();
+  seen.add(next);
 
   runBatch(sc, () => {
     const prevKeys = Object.keys(prev);
@@ -122,7 +147,7 @@ export function reconcile<T extends Record<string, any>>(
       if (hasOwn(prev, k)) {
         const prevVal = prev[k];
         if (Object.is(prevVal, nextVal)) continue;
-        const reconciled = reconcileValue(prevVal, nextVal, keyName);
+        const reconciled = reconcileValue(prevVal, nextVal, keyName, seen);
         if (!Object.is(prevVal, reconciled)) {
           target.setKey(k, reconciled as T[keyof T]);
         }

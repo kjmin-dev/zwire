@@ -1,5 +1,5 @@
 import type { Resource } from '@zwire/core/resource';
-import { useSignal, type HookOptions, type MaybeGetter } from './index.ts';
+import { useSelector, type HookOptions, type MaybeGetter } from './index.ts';
 import { snapshot, type ResourceSnapshot } from './resource-view.ts';
 
 export type { ResourceSnapshot } from './resource-view.ts';
@@ -25,19 +25,23 @@ export function useResource<T>(
   resource: MaybeGetter<Resource<T>>,
   options?: HookOptions,
 ): ResourceView<T> {
-  const state = useSignal(() => read(resource).state, options);
+  const source = () => read(resource).state;
+  const status = useSelector(source, (s) => s.status, options);
+  const data = useSelector(source, (s) => snapshot(s).data, options);
+  const error = useSelector(source, (s) => snapshot(s).error, options);
+  const pending = useSelector(source, (s) => snapshot(s).pending, options);
   return {
     get status(): ResourceSnapshot<T>['status'] {
-      return state.current.status;
+      return status.current;
     },
     get data(): T | undefined {
-      return snapshot(state.current).data;
+      return data.current;
     },
     get error(): unknown {
-      return snapshot(state.current).error;
+      return error.current;
     },
     get pending(): boolean {
-      return snapshot(state.current).pending;
+      return pending.current;
     },
     refetch: () => read(resource).refetch(),
     mutate: (next) => read(resource).mutate(next),

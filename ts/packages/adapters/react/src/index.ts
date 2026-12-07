@@ -15,11 +15,10 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  createRoot,
+  createChildScope,
   createScope,
   defaultScope,
   disposeScope,
-  onCleanup,
   subscribe,
   type EqualityFn,
   type FieldSubscribable,
@@ -76,23 +75,46 @@ interface OwnedLink {
 const LINKS = /* @__PURE__ */ new WeakMap<ReactiveScope, OwnedLink>();
 
 function ownScope(parent: ReactiveScope, mode: ScopeMode): OwnedScope {
-  // Detached until commit, so a render React abandons leaves nothing reachable from the parent.
-  return { parent, mode, scope: createScope({ mode }) };
+  if (parent.disposed) {
+    throw new Error('[@zwire/react] ScopeProvider parent scope is disposed');
+  }
+  // Create detached child-like scope (inheriting parent scheduler) until commit so an abandoned
+  // render leaves nothing reachable from parent.
+  if (mode === 'ssr') return { parent, mode, scope: createScope({ mode: 'ssr' }) };
+  const probe = createChildScope(parent, { mode });
+  const scope = probe;
+  return { parent, mode, scope };
 }
 
-function OwnedScopeProvider(props: ScopeProviderProps): ReactElement {
+export function ScopeProvider(props: ScopeProviderProps): ReactElement {
   const parent = useContext(ScopeContext);
+  const explicit = props.scope;
+  if (explicit !== undefined && explicit.disposed) {
+    throw new Error('[@zwire/react] ScopeProvider received a disposed scope');
+  }
   const mode = props.mode ?? parent.mode;
-  const [held, setHeld] = useState(() => ownScope(parent, mode));
+  const [held, setHeld] = useState<OwnedScope | undefined>(() =>
+    explicit === undefined ? ownScope(parent, mode) : undefined,
+  );
   let owned = held;
-  if (owned.parent !== parent || owned.mode !== mode || owned.scope.disposed) {
-    owned = ownScope(parent, mode);
-    setHeld(owned);
+  if (explicit === undefined) {
+    if (
+      owned === undefined ||
+      owned.parent !== parent ||
+      owned.mode !== mode ||
+      owned.scope.disposed
+    ) {
+      owned = ownScope(parent, mode);
+      setHeld(owned);
+    }
+  } else if (owned !== undefined) {
+    owned = undefined;
+    setHeld(undefined);
   }
   useEffect(() => {
+    if (owned === undefined) return undefined;
     const scope = owned.scope;
     if (scope.disposed) {
-      // Effects were torn down and replayed without a render (a hidden subtree shown again).
       queueMicrotask(() => {
         setHeld((current) => (current === owned ? ownScope(owned.parent, owned.mode) : current));
       });
@@ -102,30 +124,15 @@ function OwnedScopeProvider(props: ScopeProviderProps): ReactElement {
     if (link === undefined) LINKS.set(scope, (link = { live: 0, unlink: undefined }));
     const active = link;
     active.live++;
-    active.unlink ??= createRoot((dispose) => {
-      onCleanup(() => disposeScope(scope));
-      return dispose;
-    }, owned.parent);
     return () => {
       active.live--;
       // StrictMode replays effects synchronously; dispose only when the unmount is final.
       queueMicrotask(() => {
-        const unlink = active.unlink;
-        if (active.live === 0 && unlink !== undefined) {
-          active.unlink = undefined;
-          unlink();
-        }
+        if (active.live === 0) disposeScope(scope);
       });
     };
   }, [owned]);
-  return createElement(ScopeContext.Provider, { value: owned.scope }, props.children);
-}
-
-export function ScopeProvider(props: ScopeProviderProps): ReactElement {
-  const scope = props.scope;
-  if (scope === undefined) return createElement(OwnedScopeProvider, props);
-  if (scope.disposed) throw new Error('[@zwire/react] ScopeProvider received a disposed scope');
-  return createElement(ScopeContext.Provider, { value: scope }, props.children);
+  return createElement(ScopeContext.Provider, { value: explicit ?? owned!.scope }, props.children);
 }
 
 /** The scope provided by the nearest `ScopeProvider`, or `defaultScope`. */
@@ -173,9 +180,9 @@ export function useSelector<T, S>(
   const eq = (typeof equalsOrOptions === 'function' ? equalsOrOptions : opts?.equals) ?? Object.is;
   const isField = isFieldSubscribable(source);
   const fieldSelector = isField ? selector : undefined;
-  const fieldEq = isField ? eq : undefined;
   const [stabilizer] = useState(() => new SelectorStabilizer<T, S>(eq));
   const notifyRef = useRef<(() => void) | undefined>(undefined);
+  const eqRef = useRef<EqualityFn<S>>(eq);
 
   const sub = useCallback(
     (onStoreChange: () => void) => {
@@ -188,7 +195,7 @@ export function useSelector<T, S>(
                 const snap = source.peek !== undefined ? source.peek() : source.get();
                 if (stabilizer.shouldNotifySelected(snap, nextSel)) onStoreChange();
               },
-              { equals: fieldEq },
+              { equals: (a, b) => eqRef.current(a, b), scope: activeScope },
             )
           : subscribe(
               source,
@@ -202,7 +209,7 @@ export function useSelector<T, S>(
         unsub();
       };
     },
-    [activeScope, source, stabilizer, isField, fieldSelector, fieldEq],
+    [activeScope, source, stabilizer, isField, fieldSelector],
   );
 
   const get = useCallback(
@@ -213,6 +220,7 @@ export function useSelector<T, S>(
   const selected = useSyncExternalStore(sub, get, get);
 
   useInsertionEffect(() => {
+    eqRef.current = eq;
     stabilizer.syncCommitted(selector, selected, eq);
     const live = source.get();
     if (!Object.is(stabilizer._si, live) && stabilizer.shouldNotify(live)) {

@@ -26,9 +26,11 @@ export interface OptimisticLayerHandle {
 /** An async optimistic mutation; `pending` and `error` are reactive getters. */
 export interface OptimisticAction<A extends unknown[], R> {
   readonly pending: boolean;
+  readonly pendingCount: number;
   readonly error: unknown;
   run: (...args: A) => void;
   runAsync: (...args: A) => Promise<R>;
+  abort: () => void;
   reset: () => void;
 }
 
@@ -47,6 +49,30 @@ function tracker(subscribe: (listener: () => void) => () => void): () => void {
   return createSubscriber((update) => subscribe(update));
 }
 
+function fieldTracker(
+  subscribe: (listener: () => void) => () => void,
+  read: () => unknown,
+): () => void {
+  return createSubscriber((update) => {
+    let prev = read();
+    return subscribe(() => {
+      const next = read();
+      if (!Object.is(prev, next)) {
+        prev = next;
+        update();
+      }
+    });
+  });
+}
+
+function onComponentDestroy(fn: () => void, name: string): void {
+  try {
+    onDestroy(fn);
+  } catch {
+    throw new Error(`[${PKG}] ${name}() must be called during component initialization`);
+  }
+}
+
 /**
  * Holds one optimistic layer for this component. The first `update` opens it, `settle` or
  * `revert` closes it, and destroying the component reverts a layer that is still open.
@@ -55,7 +81,7 @@ export function useOptimisticLayer(options?: HookOptions): OptimisticLayerHandle
   const scope = options?.scope ?? useScope();
   const ctl = layerController(() => scope, PKG);
   const track = tracker(ctl.subscribe);
-  onDestroy(ctl.unmount);
+  onComponentDestroy(ctl.unmount, 'useOptimisticLayer');
   return {
     get active(): boolean {
       track();
@@ -78,19 +104,26 @@ export function useOptimisticAction<A extends unknown[], R>(
 ): OptimisticAction<A, R> {
   const scope = options?.scope ?? useScope();
   const ctl = actionController<A, R>(() => scope, fn, options);
-  const track = tracker(ctl.subscribe);
-  onDestroy(ctl.unmount);
+  const trackPending = fieldTracker(ctl.subscribe, () => ctl.state().pending);
+  const trackCount = fieldTracker(ctl.subscribe, () => ctl.state().pendingCount);
+  const trackError = fieldTracker(ctl.subscribe, () => ctl.state().error);
+  onComponentDestroy(ctl.unmount, 'useOptimisticAction');
   return {
     get pending(): boolean {
-      track();
+      trackPending();
       return ctl.state().pending;
     },
+    get pendingCount(): number {
+      trackCount();
+      return ctl.state().pendingCount;
+    },
     get error(): unknown {
-      track();
+      trackError();
       return ctl.state().error;
     },
     run: ctl.run,
     runAsync: ctl.runAsync,
+    abort: ctl.abort,
     reset: ctl.reset,
   };
 }
@@ -103,7 +136,7 @@ export function useDraft(options?: DraftOptions): DraftHandle {
   const scope = options?.scope ?? useScope();
   const ctl = draftController(() => scope, options?.base, PKG);
   const track = tracker(ctl.subscribe);
-  onDestroy(ctl.unmount);
+  onComponentDestroy(ctl.unmount, 'useDraft');
   return {
     get open(): boolean {
       track();

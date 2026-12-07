@@ -144,6 +144,15 @@ macro_rules! small_integer_codecs {
             fn from_wire(value: &WireValue) -> Result<Self, WireError> {
                 match value {
                     WireValue::Int(i) => Self::try_from(*i).map_err(|_| WireError::OutOfRange),
+                    WireValue::Float(f) if f.is_finite() && f % 1.0 == 0.0 => {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "finiteness and exact bounds checked via i128"
+                        )]
+                        let integer = *f as i128;
+                        Self::try_from(integer).map_err(|_| WireError::OutOfRange)
+                    }
+                    WireValue::Float(_) => Err(WireError::OutOfRange),
                     _ => Err(WireError::TypeMismatch { expected: stringify!($ty) }),
                 }
             }
@@ -186,6 +195,7 @@ impl WireCodec for u64 {
             WireValue::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
                 s.parse().map_err(|_| WireError::OutOfRange)
             }
+            WireValue::String(s) if is_signed_decimal(s) => Err(WireError::OutOfRange),
             // Older senders encoded the upper half of the range as a float.
             // Widen before range checking to reject a rounded u64::MAX (2^64).
             WireValue::Float(f) if f.is_finite() && *f >= 0.0 && f % 1.0 == 0.0 => {
@@ -350,6 +360,26 @@ impl WireValue {
         Self::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
     }
 
+    #[doc(hidden)]
+    pub const fn __derive_object_new() -> BTreeMap<String, Self> {
+        BTreeMap::new()
+    }
+
+    #[doc(hidden)]
+    pub fn __derive_insert(map: &mut BTreeMap<String, Self>, key: &str, value: Self) {
+        map.insert(key.to_owned(), value);
+    }
+
+    #[doc(hidden)]
+    pub const fn __derive_vec_new() -> Vec<Self> {
+        Vec::new()
+    }
+
+    #[doc(hidden)]
+    pub fn __derive_string(s: &str) -> Self {
+        Self::String(s.to_owned())
+    }
+
     /// Returns true for a JSON null.
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
@@ -439,7 +469,12 @@ impl WireValue {
                     Self::Bool(false) => out.push_str("false"),
                     Self::Int(i) => {
                         let mut buf = fmt::NumBuffer::new();
-                        out.push_str(i.format_into(&mut buf));
+                        let text = i.format_into(&mut buf);
+                        if i.unsigned_abs() < MAX_SAFE_JSON_ABS {
+                            out.push_str(text);
+                        } else {
+                            write_json_string(text, out);
+                        }
                     }
                     Self::Float(f) => {
                         if !f.is_finite() {

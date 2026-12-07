@@ -27,6 +27,12 @@ pub(super) struct SyncOverlay {
     intents: Vec<(u64, Transform)>,
 }
 
+impl SyncOverlay {
+    pub(super) fn layer_ids(&self) -> Vec<u64> {
+        self.intents.iter().map(|(id, _)| *id).collect()
+    }
+}
+
 /// Immutable, generation-checked atom snapshot used by sync companions.
 #[derive(Clone)]
 pub struct SyncAtomSnapshot {
@@ -497,7 +503,12 @@ impl SyncScope {
             let mut restore = DropGuard::new(callback, |f| reader.set(Some(f)));
             restore(id)
         };
-        self.evaluate_overlay_node(id, &atom_value, &RefCell::new(super::BTreeSet::new()))
+        self.evaluate_overlay_node(
+            id,
+            &atom_value,
+            &RefCell::new(super::BTreeSet::new()),
+            &RefCell::new(BTreeMap::new()),
+        )
     }
 
     fn evaluate_overlay_node(
@@ -505,7 +516,11 @@ impl SyncScope {
         id: NodeId,
         read: &dyn Fn(NodeId) -> Result<SyncVal, CoreError>,
         active: &RefCell<super::BTreeSet<NodeId>>,
+        memo: &RefCell<BTreeMap<NodeId, SyncVal>>,
     ) -> Result<SyncVal, CoreError> {
+        if let Some(cached) = memo.borrow().get(&id) {
+            return Ok(Arc::clone(cached));
+        }
         let (compute, previous) = {
             let inner = self.read_lock();
             match &inner.node(id).ok_or(CoreError::Disposed)?.kind {
@@ -523,7 +538,7 @@ impl SyncScope {
         let _restore = DropGuard::new(id, |id| {
             active.borrow_mut().remove(&id);
         });
-        let next = |dep| self.evaluate_overlay_node(dep, read, active);
+        let next = |dep| self.evaluate_overlay_node(dep, read, active, memo);
         let cx = super::SyncEvalContext {
             scope: self,
             frame: None,
@@ -531,7 +546,9 @@ impl SyncScope {
             overlay: Some(&next),
         };
         let prev_any = previous.as_ref().map(SyncValSlot::as_any);
-        Ok(compute(&cx, prev_any).to_sync_val())
+        let val = compute(&cx, prev_any).to_sync_val();
+        memo.borrow_mut().insert(id, Arc::clone(&val));
+        Ok(val)
     }
 
     /// Takes a zero-copy immutable snapshot of a live atom.

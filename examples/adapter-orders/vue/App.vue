@@ -3,12 +3,11 @@ import { useScoped, useSignal } from '@zwire/vue';
 import { useCollectionSize, useCollectionTopK } from '@zwire/vue/collections';
 import { useResource } from '@zwire/vue/resource';
 import { useOptimisticAction } from '@zwire/vue/tx';
-import { addOrder } from '../shared/model.ts';
 
 const props = defineProps({ board: { type: Function, required: true } });
 
 // The instance for the scope provided above this component.
-const { server, balance, orders, profile } = useScoped(props.board);
+const { server, balance, orders, profile, addOrder } = useScoped(props.board);
 
 const available = useSignal(balance);
 const top = useCollectionTopK(orders, 3);
@@ -47,6 +46,6 @@ const reserve = useOptimisticAction(
     <ol id="top">
       <li v-for="order in top" :key="order.id">{{ order.item }} × {{ order.qty }}</li>
     </ol>
-    <button id="add" @click="addOrder(orders)">Add order</button>
+    <button id="add" @click="addOrder()">Add order</button>
   </main>
 </template>

@@ -1,7 +1,13 @@
 // Framework-neutral state machines behind the `/tx` hooks. Each adapter ships its own copy:
 // adapters never import one another.
-import { batch, createRoot, onCleanup, type ReactiveScope, type ReadableSignal } from '@zwire/core';
-import type { WritableSignal } from '@zwire/core';
+import {
+  batch,
+  createRoot,
+  onCleanup,
+  type ReactiveScope,
+  type ReadableSignal,
+  type WritableSignal,
+} from '@zwire/core';
 import {
   createDraft,
   createOptimisticLayer,
@@ -119,6 +125,7 @@ export function layerController(getScope: () => ReactiveScope, pkg: string): Lay
 
 export interface ActionState {
   readonly pending: boolean;
+  readonly pendingCount: number;
   readonly error: unknown;
 }
 
@@ -126,6 +133,7 @@ export interface ActionController<A extends unknown[], R> extends Lifecycle {
   state: () => ActionState;
   run: (...args: A) => void;
   runAsync: (...args: A) => Promise<R>;
+  abort: () => void;
   reset: () => void;
   /** Replaces the function and options used by calls that start from now on. */
   configure: (
@@ -134,7 +142,11 @@ export interface ActionController<A extends unknown[], R> extends Lifecycle {
   ) => void;
 }
 
-const IDLE: ActionState = /* @__PURE__ */ Object.freeze({ pending: false, error: undefined });
+const IDLE: ActionState = /* @__PURE__ */ Object.freeze({
+  pending: false,
+  pendingCount: 0,
+  error: undefined,
+});
 
 export function actionController<A extends unknown[], R>(
   getScope: () => ReactiveScope,
@@ -145,13 +157,14 @@ export function actionController<A extends unknown[], R>(
   let options = initialOptions;
   const { emit, subscribe } = emitter();
   const inFlight = new Set<AbortController>();
-  let last: Promise<R> | undefined;
+  let active: Promise<R> | undefined;
   let current: ActionState = IDLE;
   let mounted = true;
   const publish = (error: unknown): void => {
-    const pending = inFlight.size > 0;
-    if (current.pending === pending && Object.is(current.error, error)) return;
-    current = pending || error !== undefined ? { pending, error } : IDLE;
+    const pendingCount = inFlight.size;
+    const pending = pendingCount > 0;
+    if (current.pendingCount === pendingCount && Object.is(current.error, error)) return;
+    current = pending || error !== undefined ? { pending, pendingCount, error } : IDLE;
     if (mounted) emit();
   };
   const abortAll = (): void => {
@@ -159,13 +172,15 @@ export function actionController<A extends unknown[], R>(
   };
   const runAsync = (...args: A): Promise<R> => {
     const mode = options?.concurrency ?? 'parallel';
-    if (mode === 'drop' && last !== undefined) return last;
+    if (mode === 'drop' && active !== undefined) return active;
     if (mode === 'latest') abortAll();
     const scope = getScope();
+    if (scope.disposed) return runOptimistic(scope, () => undefined as unknown as R);
     const call = fn;
     const settle = options?.settle;
     const controller = new AbortController();
     let done = false;
+    let userReverted = false;
     // Disposing the scope aborts the call; the root is released as soon as the call finishes.
     const release = createRoot((dispose) => {
       onCleanup(() => {
@@ -176,16 +191,28 @@ export function actionController<A extends unknown[], R>(
     const finish = (failure: unknown, failed: boolean): void => {
       done = true;
       inFlight.delete(controller);
-      if (inFlight.size === 0) last = undefined;
+      if (inFlight.size === 0) active = undefined;
       release();
-      publish(failed && !controller.signal.aborted ? failure : current.error);
+      publish(failed && !controller.signal.aborted && !userReverted ? failure : current.error);
     };
     inFlight.add(controller);
-    const result = runOptimistic(scope, (tx) => call(tx, ...args), {
-      signal: controller.signal,
-      settle,
-    });
-    last = result;
+    const result = runOptimistic(
+      scope,
+      (tx) =>
+        call(
+          Object.create(tx, {
+            revert: {
+              value(): void {
+                userReverted = true;
+                tx.revert();
+              },
+            },
+          }) as OptimisticTx,
+          ...args,
+        ),
+      { signal: controller.signal, settle },
+    );
+    active = result;
     publish(undefined);
     result.then(
       () => finish(undefined, false),
@@ -198,11 +225,12 @@ export function actionController<A extends unknown[], R>(
     subscribe,
     runAsync,
     run(...args): void {
-      if (options?.concurrency === 'drop' && last !== undefined) return;
+      if (options?.concurrency === 'drop' && inFlight.size > 0) return;
       runAsync(...args).catch(() => {
         // Reported through `error`.
       });
     },
+    abort: abortAll,
     reset(): void {
       publish(undefined);
     },
@@ -262,7 +290,17 @@ export function draftController(
     subscribe,
     get: (signal) => (open() ? draft!.get(signal) : signal.get()),
     set(signal, next): void {
-      ensure().set(signal, next);
+      const wasOpen = open();
+      const target = ensure();
+      try {
+        target.set(signal, next);
+      } catch (err) {
+        if (!wasOpen) {
+          draft = undefined;
+          if (!target.closed) target.discard();
+        }
+        throw err;
+      }
       changed();
     },
     run<R>(fn: () => R): R {
@@ -277,6 +315,7 @@ export function draftController(
       try {
         draft!.commit(options);
       } finally {
+        if (draft?.closed) draft = undefined;
         changed();
       }
     },

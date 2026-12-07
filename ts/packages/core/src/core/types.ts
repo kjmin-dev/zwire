@@ -18,7 +18,7 @@ export interface FieldSubscribable<T> extends ReadableSignal<T> {
   subscribeField<R>(
     selector: (state: T) => R,
     listener: Subscriber<R>,
-    options?: { readonly equals?: EqualityFn<R> },
+    options?: { readonly equals?: EqualityFn<R>; readonly scope?: ReactiveScope },
   ): Unsubscribe;
 }
 
