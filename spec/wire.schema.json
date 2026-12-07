@@ -46,6 +46,162 @@
         "$ref": "#/$defs/StatePatch"
       }
     },
+    "WireSeq": {
+      "description": "Unsigned 64-bit integer encoded as JSON integer within 0..=9007199254740991 or decimal string above.",
+      "oneOf": [
+        { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        { "type": "string", "pattern": "^[0-9]+$" }
+      ]
+    },
+    "WireCapability": {
+      "type": "string",
+      "minLength": 1
+    },
+    "WireErrorCode": {
+      "type": "string",
+      "minLength": 1
+    },
+    "HelloFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "peerId", "capabilities"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "hello" },
+        "peerId": { "type": "string", "minLength": 1 },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/WireCapability" } },
+        "afterSeq": { "$ref": "#/$defs/WireSeq" },
+        "sessionId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "WelcomeFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "peerId", "capabilities", "seq"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "welcome" },
+        "peerId": { "type": "string", "minLength": 1 },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/WireCapability" } },
+        "seq": { "$ref": "#/$defs/WireSeq" },
+        "sessionId": { "type": "string", "minLength": 1 },
+        "heartbeatMs": { "$ref": "#/$defs/WireSeq" },
+        "resumed": { "type": "boolean" }
+      }
+    },
+    "PatchFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "txId", "patches"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "patch" },
+        "txId": { "type": "string", "minLength": 1 },
+        "seq": { "$ref": "#/$defs/WireSeq" },
+        "patches": { "$ref": "#/$defs/StatePatchBatch" },
+        "requiresAck": { "type": "boolean" }
+      }
+    },
+    "SnapshotFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "seq", "state"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "snapshot" },
+        "seq": { "$ref": "#/$defs/WireSeq" },
+        "state": { "$ref": "#/$defs/HydratedState" }
+      }
+    },
+    "ResumeFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "afterSeq"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "resume" },
+        "afterSeq": { "$ref": "#/$defs/WireSeq" },
+        "sessionId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "AckFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "txId"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "ack" },
+        "txId": { "type": "string", "minLength": 1 },
+        "seq": { "$ref": "#/$defs/WireSeq" },
+        "patches": { "$ref": "#/$defs/StatePatchBatch" }
+      }
+    },
+    "NackFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "txId", "code"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "nack" },
+        "txId": { "type": "string", "minLength": 1 },
+        "code": { "$ref": "#/$defs/WireErrorCode" },
+        "reason": { "type": "string" },
+        "seq": { "$ref": "#/$defs/WireSeq" },
+        "retryable": { "type": "boolean" },
+        "patches": { "$ref": "#/$defs/StatePatchBatch" }
+      }
+    },
+    "PingFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "ping" },
+        "ts": { "$ref": "#/$defs/WireSeq" },
+        "seq": { "$ref": "#/$defs/WireSeq" }
+      }
+    },
+    "PongFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "pong" },
+        "ts": { "$ref": "#/$defs/WireSeq" },
+        "seq": { "$ref": "#/$defs/WireSeq" }
+      }
+    },
+    "ErrorFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "type", "code", "message", "recoverable"],
+      "properties": {
+        "v": { "type": "integer", "const": 5 },
+        "type": { "type": "string", "const": "error" },
+        "code": { "$ref": "#/$defs/WireErrorCode" },
+        "message": { "type": "string" },
+        "recoverable": { "type": "boolean" },
+        "txId": { "type": "string", "minLength": 1 },
+        "seq": { "$ref": "#/$defs/WireSeq" },
+        "details": { "$ref": "#/$defs/WireValue" }
+      }
+    },
+    "WireFrame": {
+      "oneOf": [
+        { "$ref": "#/$defs/HelloFrame" },
+        { "$ref": "#/$defs/WelcomeFrame" },
+        { "$ref": "#/$defs/PatchFrame" },
+        { "$ref": "#/$defs/SnapshotFrame" },
+        { "$ref": "#/$defs/ResumeFrame" },
+        { "$ref": "#/$defs/AckFrame" },
+        { "$ref": "#/$defs/NackFrame" },
+        { "$ref": "#/$defs/PingFrame" },
+        { "$ref": "#/$defs/PongFrame" },
+        { "$ref": "#/$defs/ErrorFrame" }
+      ]
+    },
     "OptimisticOp": {
       "type": "object",
       "additionalProperties": false,
@@ -106,11 +262,14 @@
         "collectionTransaction",
         "bridgeReplay",
         "wireFixtures",
+        "v5WireFixtures",
+        "invalidStatePatches",
+        "invalidWireFrames",
         "errorRecoveryDiamond",
         "differentialFuzz"
       ],
       "properties": {
-        "version": { "type": "integer", "const": 4 },
+        "version": { "type": "integer", "const": 5 },
         "optimisticRebaseCases": {
           "type": "array",
           "items": {
@@ -266,8 +425,21 @@
             "signedJson": { "type": "string" },
             "hydratedJson": { "type": "string" },
             "statePatchesJson": { "type": "string" },
-            "nestedEscapedJson": { "type": "string" }
+            "nestedEscapedJson": { "type": "string" },
+            "protoKeyJson": { "type": "string" }
           }
+        },
+        "v5WireFixtures": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "invalidStatePatches": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "invalidWireFrames": {
+          "type": "array",
+          "items": { "type": "string" }
         },
         "errorRecoveryDiamond": {
           "type": "object",

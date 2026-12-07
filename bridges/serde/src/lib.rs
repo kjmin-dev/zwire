@@ -522,6 +522,26 @@ pub mod hydrated_state {
     }
 }
 
+/// `#[serde(with = "zwire_serde::wire_frame")]` helper module for [`WireFrame`](zwire_protocol::WireFrame).
+pub mod wire_frame {
+    use serde::de::Error as _;
+    use serde::{Deserializer, Serializer};
+    use zwire_protocol::WireFrame;
+
+    use super::wire_value;
+
+    /// Serializes a v5 [`WireFrame`] in canonical key order with lossless safe-integer rules.
+    pub fn serialize<S: Serializer>(frame: &WireFrame, serializer: S) -> Result<S::Ok, S::Error> {
+        wire_value::serialize(&frame.to_wire(), serializer)
+    }
+
+    /// Deserializes and strictly validates a v5 [`WireFrame`].
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WireFrame, D::Error> {
+        let wire = wire_value::deserialize(deserializer)?;
+        WireFrame::from_wire(&wire).map_err(D::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::collections::BTreeMap;

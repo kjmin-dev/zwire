@@ -37,6 +37,46 @@ export {
   type HydratedState,
 } from './ssr.ts';
 
+export {
+  WIRE_PROTOCOL_VERSION,
+  WireNackError,
+  decodeFrame,
+  decodeWireMessage,
+  encodeFrame,
+  negotiateCapabilities,
+  type AckFrame,
+  type ErrorFrame,
+  type HelloFrame,
+  type NackFrame,
+  type PatchFrame,
+  type PingFrame,
+  type PongFrame,
+  type ResumeFrame,
+  type SnapshotFrame,
+  type WelcomeFrame,
+  type WireCapability,
+  type WireErrorCode,
+  type WireFrame,
+  type WireMessage,
+  type WireSeq,
+} from './frame.ts';
+
+export {
+  ReplayLog,
+  createWireSession,
+  type AckOptions,
+  type BindOptimisticOptions,
+  type NackOptions,
+  type OptimisticLayerLike,
+  type ReplaySinceResult,
+  type SendErrorOptions,
+  type SendOptimisticResult,
+  type WireFrameAdapter,
+  type WireSessionHandle,
+  type WireSessionOptions,
+  type WireSessionState,
+} from './session.ts';
+
 export interface ExternalSource<TView> {
   getSnapshot(): TView;
   subscribe(onUpdate: (nextView: TView) => void): Unsubscribe;

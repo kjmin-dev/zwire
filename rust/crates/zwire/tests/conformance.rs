@@ -248,6 +248,41 @@ fn conformance_wire_json_fixtures() {
             "expected invalid StatePatch to be rejected: {bad_json}"
         );
     }
+
+    // v5 WireFrame canonical round-trip & negative validation
+    let v5_fixtures = root
+        .as_object()
+        .unwrap()
+        .get("v5WireFixtures")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    for (name, val) in v5_fixtures {
+        let json = val.as_str().unwrap();
+        let frame = WireFrame::from_json(json)
+            .unwrap_or_else(|e| panic!("failed to decode v5 fixture '{name}': {e}"));
+        assert_eq!(
+            frame.to_json(),
+            json,
+            "v5 fixture canonical round-trip mismatch for '{name}'"
+        );
+        let msg = WireMessage::from_json(json).unwrap();
+        assert!(matches!(msg, WireMessage::V5(_)));
+    }
+    let invalid_frames = root
+        .as_object()
+        .unwrap()
+        .get("invalidWireFrames")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    for bad in invalid_frames {
+        let bad_json = bad.as_str().unwrap();
+        assert!(
+            WireFrame::from_json(bad_json).is_err(),
+            "expected invalid v5 WireFrame to be rejected: {bad_json}"
+        );
+    }
 }
 
 #[test]

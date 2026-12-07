@@ -23,13 +23,19 @@ function validateSpecFiles(): string {
     throw new Error('Missing spec/protocol.md');
   }
   const protocolDoc = fs.readFileSync(PROTOCOL_DOC, 'utf8');
-  if (!protocolDoc.includes('(v4)')) {
-    throw new Error('spec/protocol.md header does not match conformance version v4');
+  if (!protocolDoc.includes('(v5)')) {
+    throw new Error('spec/protocol.md header does not match conformance version v5');
   }
   const schemaRaw = fs.readFileSync(SCHEMA_PATH, 'utf8');
   const schema = JSON.parse(schemaRaw) as { $defs?: Record<string, unknown> };
-  if (schema.$defs === undefined || schema.$defs.StatePatch === undefined) {
-    throw new Error('spec/wire.schema.json is missing expected $defs.StatePatch definition');
+  if (
+    schema.$defs === undefined ||
+    schema.$defs.StatePatch === undefined ||
+    schema.$defs.WireFrame === undefined
+  ) {
+    throw new Error(
+      'spec/wire.schema.json is missing expected $defs.StatePatch or $defs.WireFrame definition',
+    );
   }
 
   const specRaw = fs.readFileSync(SOURCE_SPEC, 'utf8');
@@ -41,11 +47,13 @@ function validateSpecFiles(): string {
     stmDraftCases?: unknown[];
     collectionTopKCases?: unknown[];
     wireFixtures?: Record<string, string>;
+    v5WireFixtures?: Record<string, string>;
     invalidStatePatches?: string[];
+    invalidWireFrames?: string[];
     errorRecoveryDiamond?: { depth?: number; modulo?: number };
     differentialFuzz?: { seed?: number; steps?: number; expectedTraceHash?: string };
   };
-  if (spec.version !== 4) {
+  if (spec.version !== 5) {
     throw new Error(`Unexpected spec/conformance.json version: ${String(spec.version)}`);
   }
   if (
@@ -55,7 +63,9 @@ function validateSpecFiles(): string {
     !Array.isArray(spec.collectionTransaction?.initial) ||
     !Array.isArray(spec.bridgeReplay?.steps) ||
     spec.wireFixtures === undefined ||
+    spec.v5WireFixtures === undefined ||
     !Array.isArray(spec.invalidStatePatches) ||
+    !Array.isArray(spec.invalidWireFrames) ||
     spec.errorRecoveryDiamond?.depth === undefined ||
     spec.differentialFuzz?.steps === undefined ||
     typeof spec.differentialFuzz.expectedTraceHash !== 'string'
@@ -92,6 +102,22 @@ function validateSpecFiles(): string {
       throw new Error(
         `spec/conformance.json invalidStatePatches[${idx}] unexpectedly passed StatePatch schema`,
       );
+    }
+  }
+  for (const [key, json] of Object.entries(spec.v5WireFixtures)) {
+    const parsed: unknown = JSON.parse(json);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`spec/conformance.json v5WireFixtures.${key} must be a JSON object`);
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (obj.v !== 5 || typeof obj.type !== 'string') {
+      throw new Error(`spec/conformance.json v5WireFixtures.${key} must have v=5 and string type`);
+    }
+  }
+  for (const [idx, badJson] of spec.invalidWireFrames.entries()) {
+    JSON.parse(badJson);
+    if (typeof badJson !== 'string' || badJson.length === 0) {
+      throw new Error(`spec/conformance.json invalidWireFrames[${idx}] must be non-empty JSON`);
     }
   }
   return specRaw;

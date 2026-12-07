@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "optimisticRebaseCases": [
     {
       "name": "rejected_authoritative_rebase_preserves_committed_and_effective_snapshots",
@@ -198,6 +198,30 @@
     "[{\"key\":\"\",\"origin\":\"local\",\"txId\":\"t1\",\"value\":1}]",
     "[{\"key\":\"a\",\"origin\":\"local\",\"txId\":\"\",\"value\":1}]",
     "[{\"key\":\"a\",\"origin\":\"peer\",\"txId\":\"t1\",\"value\":1}]"
+  ],
+  "v5WireFixtures": {
+    "hello": "{\"afterSeq\":0,\"capabilities\":[\"ack\",\"heartbeat\",\"resume\"],\"peerId\":\"cli_1\",\"type\":\"hello\",\"v\":5}",
+    "welcome": "{\"capabilities\":[\"ack\",\"heartbeat\",\"resume\"],\"heartbeatMs\":15000,\"peerId\":\"srv_1\",\"resumed\":true,\"seq\":42,\"type\":\"welcome\",\"v\":5}",
+    "patch": "{\"patches\":[{\"key\":\"count\",\"origin\":\"remote\",\"txId\":\"srv_1:7\",\"value\":99}],\"seq\":43,\"txId\":\"srv_1:7\",\"type\":\"patch\",\"v\":5}",
+    "patchBigSeq": "{\"patches\":[{\"key\":\"count\",\"origin\":\"remote\",\"txId\":\"srv_1:8\",\"value\":100}],\"seq\":\"9007199254740992\",\"txId\":\"srv_1:8\",\"type\":\"patch\",\"v\":5}",
+    "snapshot": "{\"seq\":100,\"state\":{\"count\":42,\"user\":\"Ada\"},\"type\":\"snapshot\",\"v\":5}",
+    "resume": "{\"afterSeq\":42,\"type\":\"resume\",\"v\":5}",
+    "ack": "{\"patches\":[{\"key\":\"balance\",\"origin\":\"remote\",\"txId\":\"srv_1:9\",\"value\":850}],\"seq\":44,\"txId\":\"cli_1:3\",\"type\":\"ack\",\"v\":5}",
+    "nack": "{\"code\":\"CONFLICT\",\"reason\":\"insufficient balance\",\"retryable\":false,\"txId\":\"cli_1:4\",\"type\":\"nack\",\"v\":5}",
+    "ping": "{\"seq\":44,\"ts\":1733550000000,\"type\":\"ping\",\"v\":5}",
+    "pong": "{\"seq\":44,\"ts\":1733550000000,\"type\":\"pong\",\"v\":5}",
+    "error": "{\"code\":\"RESUME_EXPIRED\",\"message\":\"afterSeq 1 is outside retention window\",\"recoverable\":true,\"seq\":100,\"type\":\"error\",\"v\":5}"
+  },
+  "invalidWireFrames": [
+    "{\"v\":4,\"type\":\"ping\"}",
+    "{\"v\":6,\"type\":\"ping\"}",
+    "{\"v\":5,\"type\":\"unknown\"}",
+    "{\"v\":5,\"type\":\"hello\",\"peerId\":\"\",\"capabilities\":[]}",
+    "{\"v\":5,\"type\":\"resume\",\"afterSeq\":-1}",
+    "{\"v\":5,\"type\":\"ack\",\"txId\":\"\"}",
+    "{\"v\":5,\"type\":\"nack\",\"txId\":\"t1\"}",
+    "{\"v\":5,\"type\":\"ping\",\"extra\":true}",
+    "{\"v\":5,\"type\":\"error\",\"code\":\"INTERNAL\",\"message\":\"boom\"}"
   ],
   "errorRecoveryDiamond": {
     "depth": 28,

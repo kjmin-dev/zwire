@@ -62,6 +62,11 @@ mod transactional_collection;
 #[cfg(all(feature = "tx", feature = "collections"))]
 pub use transactional_collection::{RowEdit, TransactionalCollection};
 
+#[cfg(all(feature = "tx", feature = "protocol"))]
+mod protocol_bridge;
+#[cfg(all(feature = "tx", feature = "protocol"))]
+pub use protocol_bridge::bind_optimistic_layer;
+
 /// Convenient re-exports of the most commonly used `zwire` primitives.
 pub mod prelude {
     #[cfg(feature = "derive")]
@@ -70,6 +75,8 @@ pub mod prelude {
     pub use crate::SyncReactiveStore;
     #[cfg(all(feature = "tx", feature = "collections"))]
     pub use crate::TransactionalCollection;
+    #[cfg(all(feature = "tx", feature = "protocol"))]
+    pub use crate::bind_optimistic_layer;
     #[cfg(feature = "collections")]
     pub use crate::collections::{AcceptAll, Collection, KeyedCollection, TopKViewId};
     #[cfg(feature = "core")]
@@ -88,9 +95,13 @@ pub mod prelude {
     pub use crate::optics::Lens;
     #[cfg(feature = "protocol")]
     pub use crate::protocol::{
-        ExternalSource, HydratedState, InspectorHook, PatchOrigin, StatePatch, SyncAdapter,
-        SyncBridge, SyncBridgeOptions, WireCodec, WireValue, attach_inspector, create_sync_bridge,
-        dehydrate, dehydrate_json, from_external_source, hydratable, hydrate, hydrate_json,
+        ExternalSource, HeartbeatStatus, HydratedState, InspectorHook, OptimisticSettlement,
+        PatchOrigin, ReplayLog, ReplayResult, SettlementCallbacks, StatePatch, SyncAdapter,
+        SyncBridge, SyncBridgeOptions, WIRE_PROTOCOL_VERSION, WireCapability, WireCodec,
+        WireErrorCode, WireFrame, WireFrameAdapter, WireMessage, WireSession, WireSessionOptions,
+        WireSessionRole, WireSessionState, WireValue, attach_inspector, create_sync_bridge,
+        create_wire_session, dehydrate, dehydrate_json, from_external_source, hydratable, hydrate,
+        hydrate_json, negotiate_capabilities,
     };
     #[cfg(all(feature = "protocol", feature = "sync"))]
     pub use crate::protocol::{

@@ -691,3 +691,186 @@ fn sync_bridge_detaches_on_scope_dispose() {
         "SyncBridge must detach remote listener when its scope is disposed"
     );
 }
+
+#[test]
+fn wire_v5_session_handshake_gap_resume_ack_nack_and_heartbeat() {
+    use crate::{
+        HeartbeatStatus, ReplayLog, SettlementCallbacks, WireCapability, WireErrorCode, WireFrame,
+        WireFrameAdapter, WireSessionOptions, WireSessionRole, WireSessionState,
+        create_wire_session,
+    };
+
+    type FrameCb = Rc<dyn Fn(&WireFrame)>;
+    #[derive(Clone, Default)]
+    struct PairEndpoint {
+        sent: Rc<RefCell<Vec<WireFrame>>>,
+        local_cb: Rc<RefCell<Option<FrameCb>>>,
+        peer_cb: Rc<RefCell<Option<FrameCb>>>,
+    }
+    impl WireFrameAdapter for PairEndpoint {
+        fn send(&self, frame: &WireFrame) {
+            let round = WireFrame::from_json(&frame.to_json()).unwrap();
+            self.sent.borrow_mut().push(round.clone());
+            let cb = self.peer_cb.borrow().clone();
+            if let Some(f) = cb {
+                f(&round);
+            }
+        }
+        fn subscribe(&self, on_frame: Box<dyn Fn(&WireFrame)>) -> CleanupFn {
+            *self.local_cb.borrow_mut() = Some(Rc::from(on_frame));
+            let slot = Rc::clone(&self.local_cb);
+            Box::new(move || {
+                *slot.borrow_mut() = None;
+            })
+        }
+    }
+
+    let c_cb: Rc<RefCell<Option<FrameCb>>> = Rc::new(RefCell::new(None));
+    let s_cb: Rc<RefCell<Option<FrameCb>>> = Rc::new(RefCell::new(None));
+    let client_ep = PairEndpoint {
+        sent: Rc::new(RefCell::new(Vec::new())),
+        local_cb: Rc::clone(&c_cb),
+        peer_cb: Rc::clone(&s_cb),
+    };
+    let server_ep = PairEndpoint {
+        sent: Rc::new(RefCell::new(Vec::new())),
+        local_cb: Rc::clone(&s_cb),
+        peer_cb: Rc::clone(&c_cb),
+    };
+
+    let srv_scope = Scope::new();
+    let cli_scope = Scope::new();
+    let srv_count = hydratable(&srv_scope, "count", 1_i64);
+    let cli_count = hydratable(&cli_scope, "count", 0_i64);
+
+    let gaps: Rc<RefCell<Vec<(u64, u64)>>> = Rc::new(RefCell::new(Vec::new()));
+    let gaps_ref = Rc::clone(&gaps);
+    let proto_errs: Rc<RefCell<Vec<WireFrame>>> = Rc::new(RefCell::new(Vec::new()));
+    let errs_ref = Rc::clone(&proto_errs);
+
+    let mut server = create_wire_session(
+        &srv_scope,
+        server_ep,
+        WireSessionOptions::new()
+            .role(WireSessionRole::Server)
+            .peer_id("srv_1")
+            .replay_log(ReplayLog::new(4))
+            .capabilities(vec![
+                WireCapability::Ack,
+                WireCapability::Heartbeat,
+                WireCapability::Resume,
+            ]),
+    );
+    let mut client = create_wire_session(
+        &cli_scope,
+        client_ep,
+        WireSessionOptions::new()
+            .role(WireSessionRole::Client)
+            .peer_id("cli_1")
+            .capabilities(vec![
+                WireCapability::Resume,
+                WireCapability::Ack,
+                WireCapability::Fields,
+            ])
+            .on_gap(move |exp, got| gaps_ref.borrow_mut().push((exp, got)))
+            .on_protocol_error(move |frame| errs_ref.borrow_mut().push(frame.clone())),
+    );
+
+    assert_eq!(client.state(), WireSessionState::Ready);
+    assert_eq!(server.state(), WireSessionState::Ready);
+    assert_eq!(
+        client.negotiated_capabilities(),
+        vec![WireCapability::Ack, WireCapability::Resume]
+    );
+
+    // Sequenced push from server -> client
+    srv_scope.set(srv_count, 10);
+    assert_eq!(cli_scope.get(cli_count), 10);
+    assert_eq!(client.last_applied_seq(), 1);
+
+    // Heartbeat sans-I/O check + ping/pong
+    assert_eq!(
+        client.check_heartbeat(1000, 500, 1500),
+        HeartbeatStatus::SendPing
+    );
+    client.ping(1000);
+    assert_eq!(client.last_rtt_ms(), Some(0));
+    assert_eq!(client.check_heartbeat(1200, 500, 1500), HeartbeatStatus::Ok);
+
+    // Error frame routing
+    server.send_error(
+        WireErrorCode::RateLimited,
+        "slow down",
+        true,
+        None,
+        Some(1),
+        None,
+    );
+    assert_eq!(proto_errs.borrow().len(), 1);
+
+    // ACK / NACK optimistic settlement callbacks
+    let settled = Rc::new(Cell::new(false));
+    let reverted = Rc::new(Cell::new(false));
+    let s_flag = Rc::clone(&settled);
+    let r_flag = Rc::clone(&reverted);
+    let tx_ok = client.send_optimistic(
+        vec![(String::from("count"), WireValue::Int(20))],
+        SettlementCallbacks::new(
+            move |apply_server| {
+                apply_server();
+                s_flag.set(true);
+            },
+            move || r_flag.set(true),
+        ),
+    );
+    server.ack(
+        tx_ok,
+        Some(2),
+        Some(vec![StatePatch {
+            key: String::from("count"),
+            value: WireValue::Int(22),
+            origin: PatchOrigin::Remote,
+            tx_id: String::from("srv_ack_2"),
+        }]),
+    );
+    assert!(settled.get());
+    assert!(!reverted.get());
+    assert_eq!(cli_scope.get(cli_count), 22);
+
+    let s2 = Rc::new(Cell::new(false));
+    let r2 = Rc::new(Cell::new(false));
+    let s2_flag = Rc::clone(&s2);
+    let r2_flag = Rc::clone(&r2);
+    let tx_bad = client.send_optimistic(
+        vec![(String::from("count"), WireValue::Int(999))],
+        SettlementCallbacks::new(move |_| s2_flag.set(true), move || r2_flag.set(true)),
+    );
+    server.nack(
+        tx_bad,
+        WireErrorCode::Conflict,
+        Some(String::from("rejected")),
+        None,
+        Some(false),
+        None,
+    );
+    assert!(!s2.get());
+    assert!(r2.get());
+
+    // Gap detection -> resume -> snapshot fallback
+    let cb = c_cb.borrow().clone().unwrap();
+    cb(&WireFrame::Patch {
+        tx_id: String::from("future_5"),
+        seq: Some(5),
+        patches: vec![StatePatch {
+            key: String::from("count"),
+            value: WireValue::Int(55),
+            origin: PatchOrigin::Remote,
+            tx_id: String::from("future_5"),
+        }],
+        requires_ack: None,
+    });
+    assert_eq!(*gaps.borrow(), vec![(3, 5)]);
+
+    client.dispose();
+    server.dispose();
+}

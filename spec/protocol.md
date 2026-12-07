@@ -1,6 +1,8 @@
-# zwire Open Wire Protocol Specification (v4)
+# zwire Open Wire Protocol Specification (v5)
 
 This document is the language-neutral specification shared by the official **TypeScript (`@zwire/core/protocol`)** and **Rust (`zwire-protocol`)** implementations of **zwire**. Both runtimes validate exact wire and behavioral parity against [`conformance.json`](./conformance.json) and [`wire.schema.json`](./wire.schema.json).
+
+Wire Protocol v5 is **opt-in** and coexists with backwards-compatible **v4 bare `StatePatch[]` arrays**: a JSON array (`[...]`) is always decoded as a v4 patch batch, whereas a JSON object with `"v": 5` (`{ "v": 5, "type": ... }`) is decoded as a v5 envelope frame.
 
 ---
 
@@ -88,13 +90,66 @@ A `HydratedState` payload is a JSON object mapping string keys to committed wire
 
 ---
 
-## 5. Conformance Verification
+## 5. Wire Protocol v5 Opt-In Envelope (`WireFrame`)
+
+Peers that opt in to Wire Protocol v5 exchange structured JSON objects carrying `"v": 5` and a `"type"` discriminator. All `u64` sequence and timestamp fields (`seq`, `afterSeq`, `ts`, `heartbeatMs`) follow the Section 2.1 safe-integer boundary rules (`0 ..= 9007199254740991` as JSON integer; `> 9007199254740991` as base-10 decimal string).
+
+### 5.1 Standard Capabilities (`WireCapability`)
+
+| Capability | Description |
+| :--- | :--- |
+| `"ack"` | Authoritative `ack`/`nack` transaction settlement linked to `OptimisticLayer` settle/revert |
+| `"collections"` | Incremental `CollectionPatch` streaming (`upsert`/`delete`/`clear`) |
+| `"fields"` | Field-level deltas (`op: "fields"`) for `ObjectStore` / keyed object states |
+| `"heartbeat"` | `ping`/`pong` keepalive and liveness timeout detection |
+| `"resume"` | Monotonic `seq` (LSN), gap detection, `resume(afterSeq)` replay, and `snapshot` recovery |
+| `"tombstone"` | Explicit key deletion (`op: "delete"`) distinct from `value: null` |
+
+Capability negotiation computes the deterministic lexicographically sorted set intersection of the client's `hello.capabilities` and the server's supported capabilities, returned in `welcome.capabilities`.
+
+### 5.2 Frame Types
+
+| `type` | Required Fields | Optional Fields | Semantics |
+| :--- | :--- | :--- | :--- |
+| `"hello"` | `v`, `type`, `peerId`, `capabilities` | `afterSeq`, `sessionId` | Initiates handshake and optional immediate resume from `afterSeq` |
+| `"welcome"` | `v`, `type`, `peerId`, `capabilities`, `seq` | `sessionId`, `heartbeatMs`, `resumed` | Confirms negotiated capabilities and authoritative head LSN `seq` |
+| `"patch"` | `v`, `type`, `txId`, `patches` | `seq`, `requiresAck` | Incremental `StatePatch[]` batch with optional monotonic LSN `seq` |
+| `"snapshot"` | `v`, `type`, `seq`, `state` | — | Full committed `HydratedState` resync at LSN `seq` |
+| `"resume"` | `v`, `type`, `afterSeq` | `sessionId` | Requests replay of all sequenced frames with `seq > afterSeq` |
+| `"ack"` | `v`, `type`, `txId` | `seq`, `patches` | Confirms `txId`, atomically settling bound `OptimisticLayer` (with optional authoritative `patches`) |
+| `"nack"` | `v`, `type`, `txId`, `code` | `reason`, `seq`, `retryable`, `patches` | Rejects `txId`, reverting bound `OptimisticLayer` and applying optional corrective `patches` |
+| `"ping"` | `v`, `type` | `ts`, `seq` | Heartbeat probe; receiver MUST reply with `pong` echoing `ts` |
+| `"pong"` | `v`, `type` | `ts`, `seq` | Heartbeat response echoing `ping.ts` for RTT measurement |
+| `"error"` | `v`, `type`, `code`, `message`, `recoverable` | `txId`, `seq`, `details` | Structured protocol or application error |
+
+### 5.3 Standard Error Codes (`WireErrorCode`)
+
+`"UNSUPPORTED_VERSION"`, `"INVALID_FRAME"`, `"RESUME_EXPIRED"`, `"SEQ_GAP"`, `"UNAUTHORIZED"`, `"CONFLICT"`, `"RATE_LIMITED"`, `"INTERNAL"` (custom string codes are also permitted).
+
+### 5.4 Sequencing, Gap Detection & Resume Semantics
+
+1. **Monotonic LSN (`seq`):** Authoritative emitters assign strictly increasing `seq` (`1, 2, 3, ...`) to each sequenced `patch` frame and retain recent frames in a bounded `ReplayLog`.
+2. **Duplicate suppression:** Receivers track `lastAppliedSeq`. Any inbound sequenced `patch` with `seq <= lastAppliedSeq` MUST be ignored idempotently.
+3. **Contiguous apply:** When `seq === lastAppliedSeq + 1`, the receiver applies the batch atomically, advances `lastAppliedSeq = seq`, and immediately drains any buffered contiguous frames (`seq + 1`, `seq + 2`, ...).
+4. **Gap detection & `resume(afterSeq)`:** When `seq > lastAppliedSeq + 1`, the receiver buffers the out-of-order frame (bounded by `maxGapBuffer`) and emits a deduplicated `{ "v": 5, "type": "resume", "afterSeq": lastAppliedSeq }`.
+5. **Replay or `snapshot` fallback:** On receiving `resume(afterSeq)`, the sender replays all frames with `seq > afterSeq` from its `ReplayLog`. If `afterSeq` has been evicted from the retention window, the sender emits a `snapshot` frame at its current head `seq` (or an `error` frame with `code: "RESUME_EXPIRED"`, `recoverable: true`). Applying `snapshot` resets `lastAppliedSeq = snapshot.seq`, discards buffered frames `<= snapshot.seq`, and drains any contiguous buffered frames `> snapshot.seq`.
+
+### 5.5 ACK/NACK Optimistic Settlement
+
+1. Clients may bind an in-flight `txId` to an active `OptimisticLayer`.
+2. On receiving `ack { txId, seq?, patches? }`, the session atomically settles the bound layer (`layer.settle(...)`), applying any authoritative `ack.patches` inside the same zero-flicker batch while suppressing outbound echo.
+3. On receiving `nack { txId, code, reason?, patches? }`, the session reverts the bound layer (`layer.revert()`), then applies any corrective `nack.patches`.
+
+---
+
+## 6. Conformance Verification
 
 Any change to:
 - Optimistic layer rebasing, surgical rollback, or atomic `settle` rollback,
 - STM `Draft` (`committed` vs `effective` reads and read-set conflict detection),
 - Deterministic collection ordering, tie-breaking, filtered range windows, and Top-K boundary pruning,
-- Inbound replay, outbound echo suppression, and stable transaction IDs across retries, or
-- Wire JSON formatting (`HydratedState`, `StatePatch`, `i64`/`u64` boundaries, escaping)
+- Inbound replay, outbound echo suppression, and stable transaction IDs across retries,
+- Wire Protocol v5 envelope framing, capability negotiation, LSN gap/resume, ACK/NACK settlement, or
+- Wire JSON formatting (`HydratedState`, `StatePatch`, `WireFrame`, `i64`/`u64` boundaries, escaping)
 
 MUST update [`conformance.json`](./conformance.json), synchronize the packaged Rust test copy via `mise run sync:spec`, and pass both the TypeScript (`ts/tests/conformance.test.ts`) and Rust (`rust/crates/zwire/tests/conformance.rs`) conformance suites.

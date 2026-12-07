@@ -14,7 +14,10 @@ import {
 import { decodePatches } from '../packages/core/src/protocol/transports/wire.ts';
 import {
   createSyncBridge,
+  decodeFrame,
+  decodeWireMessage,
   dehydrate,
+  encodeFrame,
   hydratable,
   hydrate,
   type StatePatch,
@@ -112,7 +115,9 @@ interface ConformanceSpec {
     nestedEscapedJson: string;
     protoKeyJson: string;
   };
+  v5WireFixtures: Record<string, string>;
   invalidStatePatches: string[];
+  invalidWireFrames: string[];
   errorRecoveryDiamond: {
     depth: number;
     initial: number;
@@ -423,6 +428,17 @@ export function test20CrossLanguageConformanceSpec(): void {
   }
   for (const bad of spec.invalidStatePatches) {
     assert.throws(() => decodePatches(JSON.parse(bad)));
+  }
+
+  // v5 WireFrame canonical round-trip & negative validation
+  for (const [name, json] of Object.entries(spec.v5WireFixtures)) {
+    const decoded = decodeFrame(json);
+    assert.strictEqual(encodeFrame(decoded), json, `v5 fixture round-trip mismatch for '${name}'`);
+    const auto = decodeWireMessage(json);
+    assert.strictEqual(auto.version, 5);
+  }
+  for (const bad of spec.invalidWireFrames) {
+    assert.throws(() => decodeFrame(bad), `expected invalid v5 WireFrame to be rejected: ${bad}`);
   }
 
   // 5. Error-Recovery Deep Diamond Conformance (v4)

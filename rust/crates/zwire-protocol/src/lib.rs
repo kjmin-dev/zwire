@@ -10,7 +10,9 @@ extern crate alloc;
 #[cfg(feature = "derive")]
 mod derive;
 mod external;
+mod frame;
 mod inspector;
+mod session;
 mod ssr;
 mod sync_bridge;
 #[cfg(feature = "sync")]
@@ -26,8 +28,17 @@ pub use threaded::{
 };
 
 pub use external::{ExternalSource, from_external_source, from_external_source_with_eq};
+pub use frame::{
+    WIRE_PROTOCOL_VERSION, WireCapability, WireErrorCode, WireFrame, WireMessage,
+    negotiate_capabilities,
+};
 pub use inspector::{
     ComputeTraceEvent, FlushTraceEvent, InspectorHook, WriteTraceEvent, attach_inspector,
+};
+pub use session::{
+    HeartbeatStatus, OptimisticSettlement, ReplayLog, ReplayResult, SettlementCallbacks,
+    WireFrameAdapter, WireSession, WireSessionOptions, WireSessionRole, WireSessionState,
+    create_wire_session,
 };
 pub use ssr::{
     HydratedState, dehydrate, dehydrate_json, hydratable, hydrate, hydrate_json,

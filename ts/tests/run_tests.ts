@@ -43,6 +43,7 @@ import { test22Vue3Adapter } from './vue.test.ts';
 import { test23Solid2Adapter } from './solid.test.ts';
 import { testCorePrimitives } from './core_primitives.test.ts';
 import { test24Svelte5Adapter } from './svelte.test.ts';
+import { test28WireProtocolV5 } from './protocol_v5.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 const noop = (): void => {};
@@ -1842,6 +1843,11 @@ const SUITES: readonly Suite[] = [
     id: 27,
     name: 'Fuzz: 400-step composite ObjectStore + field + deleteKey + OptimisticLayer + STM Draft oracle',
     fn: test27CompositeStoreTxFuzz,
+  },
+  {
+    id: 28,
+    name: 'Wire Protocol v5: opt-in envelope, capability negotiation, seq/resume, ACK/NACK settle, heartbeat & WS frame adapter',
+    fn: test28WireProtocolV5,
   },
 ];
 
