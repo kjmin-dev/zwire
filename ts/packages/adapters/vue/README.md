@@ -15,8 +15,8 @@ npm install @zwire/core @zwire/vue
 | `@zwire/vue` | `@zwire/core` | `ScopeProvider`, `provideScope`, `ScopeKey`, `useScope`, `useScoped`, `useSignal`, `useAtom`, `useSelector` |
 | `@zwire/vue/tx` | `@zwire/core/tx` | `useOptimisticLayer`, `useOptimisticAction`, `useDraft` |
 | `@zwire/vue/collections` | `@zwire/core/collections` | `useCollectionTopK`, `useCollectionRange`, `useCollectionItem`, `useCollectionSize` |
-| `@zwire/vue/resource` | `@zwire/core/resource` | `useResource` |
-| `@zwire/vue/protocol` | `@zwire/core/protocol` | `useHydrate`, `HydrationBoundary` |
+| `@zwire/vue/resource` | `@zwire/core/resource` | `useResource`, `useSuspenseResource` |
+| `@zwire/vue/protocol` | `@zwire/core/protocol` | `useHydrate`, `HydrationBoundary`, `useSyncBridge` |
 
 Every composable takes an optional options object as its last argument; `{ scope }` overrides the provided scope. Composables must run inside `setup()` or an effect scope and throw otherwise, because a ref created elsewhere could never update.
 

@@ -15,8 +15,8 @@ npm install @zwire/core @zwire/svelte
 | `@zwire/svelte` | `@zwire/core` | `ScopeProvider`, `provideScope`, `useScope`, `useScoped`, `useSignal`, `useAtom`, `useSelector`, `toReadable`, `toWritable` |
 | `@zwire/svelte/tx` | `@zwire/core/tx` | `useOptimisticLayer`, `useOptimisticAction`, `useDraft` |
 | `@zwire/svelte/collections` | `@zwire/core/collections` | `useCollectionTopK`, `useCollectionRange`, `useCollectionItem`, `useCollectionSize` |
-| `@zwire/svelte/resource` | `@zwire/core/resource` | `useResource` |
-| `@zwire/svelte/protocol` | `@zwire/core/protocol` | `useHydrate` |
+| `@zwire/svelte/resource` | `@zwire/core/resource` | `useResource`, `useSuspenseResource` |
+| `@zwire/svelte/protocol` | `@zwire/core/protocol` | `useHydrate`, `useSyncBridge` |
 
 Import `ScopeProvider` from `@zwire/svelte/ScopeProvider.svelte`; Svelte-aware bundlers also support the named export from `@zwire/svelte`. Every hook takes an optional options object as its last argument; `{ scope }` overrides the provided scope. Reactive fields are getters: read them in markup, `$derived` or `$effect`, and do not destructure them.
 

@@ -1,13 +1,35 @@
 import {
   createComponent,
   createEffect,
+  getOwner,
   untrack,
   type Accessor,
   type Element as SolidElement,
 } from 'solid-js';
 import type { ReactiveScope } from '@zwire/core';
-import { hydrate, type HydratedState } from '@zwire/core/protocol';
+import {
+  createSyncBridge,
+  hydrate,
+  type HydratedState,
+  type SyncAdapter,
+  type SyncBridgeHandle,
+  type SyncBridgeOptions,
+} from '@zwire/core/protocol';
 import { useScope, type HookOptions } from './index.ts';
+
+export type SyncBridgeAdapterInput = SyncAdapter | undefined | Accessor<SyncAdapter | undefined>;
+
+export interface UseSyncBridgeOptions extends Omit<SyncBridgeOptions, 'scope'> {
+  scope?: ReactiveScope;
+  /** When `false`, the bridge stays detached until enabled. Defaults to `true`. */
+  enabled?: boolean | Accessor<boolean>;
+}
+
+export interface SyncBridgeControl {
+  readonly pendingCount: number;
+  deleteKey(key: string): void;
+  flush(): void;
+}
 
 export interface HydrationBoundaryProps {
   state: HydratedState | undefined;
@@ -57,4 +79,51 @@ export function HydrationBoundary(props: HydrationBoundaryProps): SolidElement {
       return props.children;
     },
   });
+}
+
+/**
+ * Attaches a lifecycle-bound `SyncBridge` to the active scope inside a Solid reactive owner,
+ * disposing it automatically when the owner cleans up or inputs change.
+ */
+export function useSyncBridge(
+  adapter: SyncBridgeAdapterInput,
+  options?: UseSyncBridgeOptions,
+): SyncBridgeControl {
+  if (!getOwner()) {
+    throw new Error('[@zwire/solid] useSyncBridge() must be called inside a reactive owner');
+  }
+  const scope = options?.scope ?? useScope();
+  let active: SyncBridgeHandle | undefined;
+  createEffect(
+    () => {
+      const enabled =
+        options?.enabled === undefined
+          ? true
+          : typeof options.enabled === 'function'
+            ? options.enabled()
+            : options.enabled;
+      const resolved = typeof adapter === 'function' ? adapter() : adapter;
+      return enabled ? resolved : undefined;
+    },
+    (resolved) => {
+      if (resolved === undefined) return undefined;
+      const bridge = createSyncBridge(scope, resolved, options);
+      active = bridge;
+      return () => {
+        active = undefined;
+        bridge.dispose();
+      };
+    },
+  );
+  return {
+    get pendingCount(): number {
+      return active?.pendingCount ?? 0;
+    },
+    deleteKey(key: string): void {
+      active?.deleteKey(key);
+    },
+    flush(): void {
+      active?.flush();
+    },
+  };
 }

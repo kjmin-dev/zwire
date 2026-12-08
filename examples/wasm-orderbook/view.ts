@@ -52,8 +52,8 @@ export function mountBook(container: Element, engine: OrderBook): () => void {
           {
             id: 'market',
             onClick() {
+              // Push notification registered by connectWasm delivers commits automatically.
               engine.updateMarket();
-              connection!.pull();
             },
           },
           'Apply market update',

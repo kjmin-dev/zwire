@@ -5,9 +5,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
+use zwire::core::internal::find_keyed_atom;
 use zwire::prelude::*;
 
 type Listener = Rc<dyn Fn(&[StatePatch])>;
+type CollectionListener = Rc<dyn Fn(&[CollectionPatch])>;
 
 const MAX_OUTGOING_BATCHES: usize = 1024;
 
@@ -15,15 +17,60 @@ const MAX_OUTGOING_BATCHES: usize = 1024;
 struct Mailbox {
     outgoing: Rc<RefCell<VecDeque<String>>>,
     incoming: Rc<RefCell<Option<Listener>>>,
+    collection_outgoing: Rc<RefCell<VecDeque<String>>>,
+    collection_incoming: Rc<RefCell<Vec<(u64, CollectionListener)>>>,
+    next_listener_id: Rc<Cell<u64>>,
+    on_notify: Rc<RefCell<Option<js_sys::Function>>>,
+}
+
+impl Mailbox {
+    fn notify(&self) {
+        let cb = self.on_notify.borrow().clone();
+        if let Some(func) = cb {
+            let _ = func.call0(&JsValue::NULL);
+        }
+    }
+
+    fn set_notify(&self, callback: Option<js_sys::Function>) {
+        self.on_notify.replace(callback);
+    }
+
+    fn deliver_state_patches(&self, scope: &Scope, patches: &[StatePatch]) -> Result<(), String> {
+        let listener = self.incoming.borrow().as_ref().cloned();
+        if let Some(deliver) = listener {
+            let decode_err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+            let err_slot = Rc::clone(&decode_err);
+            let _guard = attach_inspector(
+                scope,
+                InspectorHook {
+                    on_error: Some(Rc::new(move |msg, _| {
+                        let mut slot = err_slot.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(msg.to_owned());
+                        }
+                    })),
+                    ..InspectorHook::default()
+                },
+            );
+            deliver(patches);
+            if let Some(msg) = decode_err.borrow_mut().take() {
+                return Err(msg);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SyncAdapter for Mailbox {
     fn push(&self, patches: &[StatePatch]) {
-        let mut queue = self.outgoing.borrow_mut();
-        if queue.len() >= MAX_OUTGOING_BATCHES {
-            queue.pop_front();
+        {
+            let mut queue = self.outgoing.borrow_mut();
+            if queue.len() >= MAX_OUTGOING_BATCHES {
+                queue.pop_front();
+            }
+            queue.push_back(StatePatch::slice_to_json(patches));
         }
-        queue.push_back(StatePatch::slice_to_json(patches));
+        self.notify();
     }
 
     fn subscribe(&self, callback: Box<dyn Fn(&[StatePatch])>) -> Box<dyn FnOnce()> {
@@ -35,31 +82,122 @@ impl SyncAdapter for Mailbox {
     }
 }
 
+#[derive(Clone)]
+struct CollectionMailbox {
+    mailbox: Mailbox,
+}
+
+impl CollectionSyncAdapter for CollectionMailbox {
+    fn push(&self, patches: &[CollectionPatch]) {
+        {
+            let mut queue = self.mailbox.collection_outgoing.borrow_mut();
+            if queue.len() >= MAX_OUTGOING_BATCHES {
+                queue.pop_front();
+            }
+            queue.push_back(CollectionPatch::slice_to_json(patches));
+        }
+        self.mailbox.notify();
+    }
+
+    fn subscribe(&self, callback: Box<dyn Fn(&[CollectionPatch])>) -> Box<dyn FnOnce()> {
+        let id = self.mailbox.next_listener_id.get() + 1;
+        self.mailbox.next_listener_id.set(id);
+        self.mailbox
+            .collection_incoming
+            .borrow_mut()
+            .push((id, Rc::from(callback)));
+        let slot = Rc::clone(&self.mailbox.collection_incoming);
+        Box::new(move || {
+            slot.borrow_mut().retain(|(entry_id, _)| *entry_id != id);
+        })
+    }
+}
+
+fn drain_json_batches(queue: &RefCell<VecDeque<String>>) -> Option<String> {
+    let mut guard = queue.borrow_mut();
+    if guard.is_empty() {
+        return None;
+    }
+    let count = guard.len();
+    let total_bytes: usize = guard.iter().map(String::len).sum();
+    let mut out = String::with_capacity(2 + total_bytes + count.saturating_sub(1));
+    out.push('[');
+    let mut first = true;
+    while let Some(batch) = guard.pop_front() {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&batch);
+    }
+    out.push(']');
+    Some(out)
+}
+
 /// A JS-owned connection. Generated bindings expose `free()` to disconnect immediately.
 #[wasm_bindgen]
 pub struct WireScope {
     scope: Scope,
+    peer: String,
+    col_sequence: Cell<u64>,
     mailbox: Mailbox,
     bridge: Option<SyncBridge>,
+    collection_bridges: RefCell<Vec<CollectionSyncBridge>>,
 }
 
 impl WireScope {
     /// Connect an existing Rust scope, including its keyed domain state and active layers.
     /// Supply a unique namespace for the lifetime of this connection.
     pub fn connect(scope: &Scope, peer: String) -> Self {
+        Self::connect_inner(scope, peer, None)
+    }
+
+    /// Connect an existing Rust scope with an optional JS push callback invoked whenever
+    /// outbound state or collection patch batches are queued.
+    pub fn connect_with_notify(scope: &Scope, peer: String, on_notify: js_sys::Function) -> Self {
+        Self::connect_inner(scope, peer, Some(on_notify))
+    }
+
+    fn connect_inner(scope: &Scope, peer: String, on_notify: Option<js_sys::Function>) -> Self {
         let mailbox = Mailbox::default();
+        mailbox.set_notify(on_notify);
         let sequence = Cell::new(0_u64);
+        let tx_peer = peer.clone();
         let options = SyncBridgeOptions::new().create_tx_id(move || {
             let next = sequence.get() + 1;
             sequence.set(next);
-            format!("{peer}:{next}")
+            format!("{tx_peer}:{next}")
         });
         let bridge = create_sync_bridge(scope, mailbox.clone(), options);
         Self {
             scope: scope.clone(),
+            peer,
+            col_sequence: Cell::new(0),
             mailbox,
             bridge: Some(bridge),
+            collection_bridges: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Attach a reactive collection under `name` to exchange incremental `CollectionPatch`
+    /// batches over this connection.
+    pub fn attach_collection<C: CollectionBridgeTarget>(&self, name: impl Into<String>, target: C) {
+        let col_idx = self.col_sequence.get() + 1;
+        self.col_sequence.set(col_idx);
+        let seq = Cell::new(0_u64);
+        let prefix = format!("{}:col{col_idx}", self.peer);
+        let options = CollectionSyncBridgeOptions::new()
+            .bind_collection(name, target)
+            .create_tx_id(move || {
+                let next = seq.get() + 1;
+                seq.set(next);
+                format!("{prefix}:{next}")
+            });
+        let adapter = CollectionMailbox {
+            mailbox: self.mailbox.clone(),
+        };
+        let bridge = create_collection_sync_bridge(&self.scope, adapter, options);
+        self.collection_bridges.borrow_mut().push(bridge);
     }
 }
 
@@ -70,32 +208,18 @@ impl WireScope {
         dehydrate_json(&self.scope)
     }
 
+    /// Register or clear a JS callback invoked whenever outbound state or collection batches
+    /// are queued.
+    #[wasm_bindgen(js_name = setNotify)]
+    pub fn set_notify(&self, callback: Option<js_sys::Function>) {
+        self.mailbox.set_notify(callback);
+    }
+
     /// Apply a complete batch from JS. Malformed JSON leaves the scope untouched.
     #[wasm_bindgen(js_name = applyPatches)]
     pub fn apply_patches(&self, json: &str) -> Result<(), String> {
         let patches = StatePatch::vec_from_json(json).map_err(|error| error.to_string())?;
-        let listener = self.mailbox.incoming.borrow().as_ref().cloned();
-        if let Some(deliver) = listener {
-            let decode_err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-            let err_slot = Rc::clone(&decode_err);
-            let _guard = attach_inspector(
-                &self.scope,
-                InspectorHook {
-                    on_error: Some(Rc::new(move |msg, _| {
-                        let mut slot = err_slot.borrow_mut();
-                        if slot.is_none() {
-                            *slot = Some(msg.to_owned());
-                        }
-                    })),
-                    ..InspectorHook::default()
-                },
-            );
-            deliver(&patches);
-            if let Some(msg) = decode_err.borrow_mut().take() {
-                return Err(msg);
-            }
-        }
-        Ok(())
+        self.mailbox.deliver_state_patches(&self.scope, &patches)
     }
 
     /// Peek at the oldest coalesced batch without removing it.
@@ -116,10 +240,214 @@ impl WireScope {
         self.mailbox.outgoing.borrow_mut().pop_front()
     }
 
-    /// Disconnects this peer from the Rust scope and clears queued batches immediately.
+    /// Drain all queued state patch batches in a single WASM-to-JS boundary crossing as a JSON
+    /// array of batch arrays (`StatePatch[][]`), returning `undefined` when empty.
+    #[wasm_bindgen(js_name = takeAllPatchBatches)]
+    pub fn take_all_patch_batches(&self) -> Option<String> {
+        drain_json_batches(&self.mailbox.outgoing)
+    }
+
+    /// Apply a batch of incremental `CollectionPatch`es from JS.
+    #[wasm_bindgen(js_name = applyCollectionPatches)]
+    pub fn apply_collection_patches(&self, json: &str) -> Result<(), String> {
+        let patches = CollectionPatch::vec_from_json(json).map_err(|error| error.to_string())?;
+        let listeners: Vec<CollectionListener> = self
+            .mailbox
+            .collection_incoming
+            .borrow()
+            .iter()
+            .map(|(_, cb)| Rc::clone(cb))
+            .collect();
+        if listeners.is_empty() {
+            return Ok(());
+        }
+        let decode_err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let err_slot = Rc::clone(&decode_err);
+        let _guard = attach_inspector(
+            &self.scope,
+            InspectorHook {
+                on_error: Some(Rc::new(move |msg, _| {
+                    let mut slot = err_slot.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(msg.to_owned());
+                    }
+                })),
+                ..InspectorHook::default()
+            },
+        );
+        for deliver in listeners {
+            deliver(&patches);
+        }
+        if let Some(msg) = decode_err.borrow_mut().take() {
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    /// Take the oldest coalesced `CollectionPatch[]` batch.
+    #[wasm_bindgen(js_name = takeCollectionPatchBatch)]
+    pub fn take_collection_patch_batch(&self) -> Option<String> {
+        self.mailbox.collection_outgoing.borrow_mut().pop_front()
+    }
+
+    /// Drain all queued `CollectionPatch[]` batches in a single boundary crossing as a JSON
+    /// array of batch arrays (`CollectionPatch[][]`), returning `undefined` when empty.
+    #[wasm_bindgen(js_name = takeAllCollectionPatchBatches)]
+    pub fn take_all_collection_patch_batches(&self) -> Option<String> {
+        drain_json_batches(&self.mailbox.collection_outgoing)
+    }
+
+    /// Open a rebaseable optimistic layer on the connected Rust scope.
+    #[wasm_bindgen(js_name = beginOptimistic)]
+    pub fn begin_optimistic(&self) -> WasmOptimisticLayer {
+        WasmOptimisticLayer {
+            scope: self.scope.clone(),
+            layer: OptimisticLayer::new(&self.scope),
+            mailbox: self.mailbox.clone(),
+        }
+    }
+
+    /// Open a speculative STM draft on the connected Rust scope (`effective = false` reads
+    /// committed base values; `effective = true` reads effective UI values).
+    #[wasm_bindgen(js_name = beginDraft)]
+    pub fn begin_draft(&self, effective: bool) -> WasmDraft {
+        let base = if effective {
+            DraftBase::Effective
+        } else {
+            DraftBase::Committed
+        };
+        WasmDraft {
+            scope: self.scope.clone(),
+            draft: Draft::with_base(&self.scope, base),
+        }
+    }
+
+    /// Disconnects this peer from the Rust scope and clears queued batches and callbacks.
     pub fn disconnect(&mut self) {
         self.bridge.take();
+        self.collection_bridges.borrow_mut().clear();
         self.mailbox.incoming.take();
+        self.mailbox.collection_incoming.borrow_mut().clear();
         self.mailbox.outgoing.borrow_mut().clear();
+        self.mailbox.collection_outgoing.borrow_mut().clear();
+        self.mailbox.set_notify(None);
+    }
+}
+
+/// JS-owned handle to a rebaseable Rust [`OptimisticLayer`] operating on keyed wire atoms.
+///
+/// Automatically reverts if freed while still active.
+#[wasm_bindgen]
+pub struct WasmOptimisticLayer {
+    scope: Scope,
+    layer: OptimisticLayer,
+    mailbox: Mailbox,
+}
+
+#[wasm_bindgen]
+impl WasmOptimisticLayer {
+    /// Returns `true` while this optimistic layer is still active.
+    pub fn active(&self) -> bool {
+        self.layer.is_active()
+    }
+
+    /// Stage an optimistic replacement value (as JSON) for a registered keyed atom.
+    #[wasm_bindgen(js_name = setKey)]
+    pub fn set_key(&mut self, key: &str, json_value: &str) -> Result<(), String> {
+        let wire = WireValue::from_json(json_value).map_err(|error| error.to_string())?;
+        let Some((id, typed)) =
+            decode_keyed_wire(&self.scope, key, &wire).map_err(|error| error.to_string())?
+        else {
+            return Err(format!("zwire-wasm: unknown keyed atom '{key}'"));
+        };
+        self.layer
+            .set_raw(id, typed)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Close the layer without applying a server update.
+    pub fn settle(&mut self) {
+        self.layer.settle();
+    }
+
+    /// Atomically close the layer and apply authoritative `StatePatch[]` JSON in one zero-flicker
+    /// batch. Malformed or decode-failing patches roll back atomically.
+    #[wasm_bindgen(js_name = settleWithPatches)]
+    pub fn settle_with_patches(&mut self, json: &str) -> Result<(), String> {
+        let patches = StatePatch::vec_from_json(json).map_err(|error| error.to_string())?;
+        let scope = self.scope.clone();
+        let mailbox = self.mailbox.clone();
+        self.layer
+            .try_settle(|| mailbox.deliver_state_patches(&scope, &patches))
+    }
+
+    /// Surgically revert only this layer's intents.
+    pub fn revert(&mut self) {
+        self.layer.revert();
+    }
+}
+
+impl Drop for WasmOptimisticLayer {
+    fn drop(&mut self) {
+        if self.layer.is_active() {
+            self.layer.revert();
+        }
+    }
+}
+
+/// JS-owned handle to a speculative Rust [`Draft`] with STM read-set verification over keyed
+/// wire atoms.
+#[wasm_bindgen]
+pub struct WasmDraft {
+    scope: Scope,
+    draft: Draft,
+}
+
+#[wasm_bindgen]
+impl WasmDraft {
+    /// Returns `true` while this draft is open (neither committed nor discarded).
+    pub fn open(&self) -> bool {
+        self.draft.is_open()
+    }
+
+    /// Read the draft-visible JSON value of a registered keyed atom, recording it in the STM
+    /// read-set. Returns `undefined` if `key` is not registered.
+    #[wasm_bindgen(js_name = getKey)]
+    pub fn get_key(&self, key: &str) -> Result<Option<String>, String> {
+        let Some(id) = find_keyed_atom(&self.scope, key) else {
+            return Ok(None);
+        };
+        let val = self.draft.get_raw(id).map_err(|error| error.to_string())?;
+        Ok(encode_keyed_wire(&self.scope, id, &val).map(|wire| wire.to_json()))
+    }
+
+    /// Stage a JSON value write to a registered keyed atom inside this draft.
+    #[wasm_bindgen(js_name = setKey)]
+    pub fn set_key(&mut self, key: &str, json_value: &str) -> Result<(), String> {
+        let wire = WireValue::from_json(json_value).map_err(|error| error.to_string())?;
+        let Some((id, typed)) =
+            decode_keyed_wire(&self.scope, key, &wire).map_err(|error| error.to_string())?
+        else {
+            return Err(format!("zwire-wasm: unknown keyed atom '{key}'"));
+        };
+        self.draft
+            .set_raw(id, typed)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Commit staged writes atomically. When `verify_reads` is `true`, verifies that no read atom
+    /// changed concurrently, returning an error on STM conflict.
+    pub fn commit(&mut self, verify_reads: bool) -> Result<(), String> {
+        let res = if verify_reads {
+            self.draft.commit_verified()
+        } else {
+            self.draft.commit()
+        };
+        res.map_err(|error| error.to_string())
+    }
+
+    /// Discard staged writes and close this draft.
+    pub fn discard(&mut self) {
+        self.draft.discard();
     }
 }

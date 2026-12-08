@@ -243,11 +243,11 @@ async function verifyRuntimeExportsAndSmoke() {
           'useCollectionItem',
           'useCollectionSize',
         ],
-        resource:
-          name === 'react' || name === 'solid'
-            ? ['useResource', 'useSuspenseResource']
-            : ['useResource'],
-        protocol: name === 'svelte' ? ['useHydrate'] : ['useHydrate', 'HydrationBoundary'],
+        resource: ['useResource', 'useSuspenseResource'],
+        protocol:
+          name === 'svelte'
+            ? ['useHydrate', 'useSyncBridge']
+            : ['useHydrate', 'HydrationBoundary', 'useSyncBridge'],
       };
       const loaded = await Promise.all(
         Object.entries(subpaths).map(async ([sub, names]) => {

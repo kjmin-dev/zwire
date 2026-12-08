@@ -357,6 +357,13 @@ for (const [index, entry] of [
     description:
       "Out-of-order SSR hydration, coalesced echo-safe SyncBridge, browser transports, WASM transport, and lossless 64-bit integer transfer.",
   },
+  {
+    source: "docs/guides/migration-v05.md",
+    path: "migration-v05",
+    title: "Migrating from v0.4 to v0.5",
+    description:
+      "Step-by-step upgrade guide from v0.4 to v0.5 covering free-function core APIs, Wire Protocol v5, WASM push/tx/collections, and UI adapter hooks.",
+  },
 ].entries()) {
   await docPage(
     entry.source,

@@ -6,12 +6,15 @@ import {
   useCollectionSize,
   useCollectionTopK,
 } from '@zwire/vue/collections';
-import { HydrationBoundary, useHydrate } from '@zwire/vue/protocol';
-import { useResource } from '@zwire/vue/resource';
+import { HydrationBoundary, useHydrate, useSyncBridge } from '@zwire/vue/protocol';
+import { useResource, useSuspenseResource } from '@zwire/vue/resource';
+import { resource } from '@zwire/core/resource';
+import type { StatePatch, SyncAdapter } from '@zwire/core/protocol';
 import { describeFlow, flowFixture, flowModel } from './flows.ts';
 import { useDraft, useOptimisticAction, useOptimisticLayer } from '@zwire/vue/tx';
 import { describeState, transactionFixture } from './transactions.ts';
 import {
+  Suspense,
   createApp,
   createSSRApp,
   defineComponent,
@@ -19,6 +22,7 @@ import {
   h,
   isReactive,
   nextTick,
+  onErrorCaptured,
   ref,
   shallowRef,
   watchEffect,
@@ -670,10 +674,147 @@ try {
       () => useCollectionRange(flow.orders, 0, 1),
       /\[@zwire\/vue\] useCollectionRange\(\) must be called/,
     );
+
+    // useSyncBridge: lifecycle-bound connect, reactive enabled toggle, and unmount dispose
+    {
+      const syncScope = createScope();
+      const synced = hydratable('vueSync', 0, { scope: syncScope });
+      const pushed: StatePatch[][] = [];
+      let remoteDeliver: ((patches: readonly StatePatch[]) => void) | undefined;
+      let connects = 0;
+      let disconnects = 0;
+      const adapter: SyncAdapter = {
+        push(patches) {
+          pushed.push([...patches]);
+        },
+        subscribe(listener) {
+          connects++;
+          remoteDeliver = listener;
+          return () => {
+            disconnects++;
+            if (remoteDeliver === listener) remoteDeliver = undefined;
+          };
+        },
+      };
+      const enabled = ref(true);
+      const SyncView = defineComponent({
+        setup() {
+          useSyncBridge(adapter, { enabled });
+          const val = useSignal(synced);
+          return () => h('span', String(val.value));
+        },
+      });
+      const syncView = mountInto({
+        render: () => h(ScopeProvider, { scope: syncScope }, () => h(SyncView)),
+      });
+      assert.strictEqual(connects, 1);
+      assert.strictEqual(syncView.el.textContent, '0');
+      synced.set(9);
+      assert.strictEqual(pushed.length, 1);
+      assert.strictEqual(pushed[0]![0]!.value, 9);
+      remoteDeliver!([{ key: 'vueSync', value: 33, origin: 'remote', txId: 'srv_v1' }]);
+      await nextTick();
+      assert.strictEqual(syncView.el.textContent, '33');
+      enabled.value = false;
+      await nextTick();
+      assert.strictEqual(disconnects, 1);
+      enabled.value = true;
+      await nextTick();
+      assert.strictEqual(connects, 2);
+      syncView.unmount();
+      assert.strictEqual(disconnects, 2);
+      assert.throws(
+        () => useSyncBridge(adapter),
+        /\[@zwire\/vue\] useSyncBridge\(\) must be called/,
+      );
+      disposeScope(syncScope);
+    }
+
+    // useSuspenseResource: <Suspense> fallback -> resolved ComputedRef -> refresh -> error capture
+    {
+      const susScope = createScope();
+      const loads: { resolve(v: string): void; reject(e: unknown): void }[] = [];
+      const remote = resource(
+        () =>
+          new Promise<string>((resolve, reject) => {
+            loads.push({ resolve, reject });
+          }),
+        { scope: susScope, lazy: true },
+      );
+      const AsyncChild = defineComponent({
+        async setup() {
+          const data = await useSuspenseResource(remote);
+          return () => h('span', data.value);
+        },
+      });
+      const susView = mountInto({
+        render: () =>
+          h(ScopeProvider, { scope: susScope }, () =>
+            h(Suspense, null, {
+              default: () => h(AsyncChild),
+              fallback: () => h('span', 'loading'),
+            }),
+          ),
+      });
+      assert.strictEqual(susView.el.textContent, 'loading');
+      loads.shift()!.resolve('v1');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await nextTick();
+      assert.strictEqual(susView.el.textContent, 'v1');
+      remote.refetch();
+      await nextTick();
+      assert.strictEqual(susView.el.textContent, 'v1', 'refreshing keeps the last value');
+      loads.shift()!.resolve('v2');
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await nextTick();
+      assert.strictEqual(susView.el.textContent, 'v2');
+      susView.unmount();
+
+      // Initial load failure is captured by onErrorCaptured
+      const failRes = resource(() => Promise.reject(new Error('down')), {
+        scope: susScope,
+        lazy: true,
+      });
+      const FailChild = defineComponent({
+        async setup() {
+          const data = await useSuspenseResource(failRes);
+          return () => h('span', data.value);
+        },
+      });
+      const Boundary = defineComponent({
+        setup(_, { slots }) {
+          const errMsg = ref('');
+          onErrorCaptured((err) => {
+            errMsg.value = err.message;
+            return false;
+          });
+          return () => (errMsg.value ? h('span', `failed:${errMsg.value}`) : slots.default?.());
+        },
+      });
+      const failView = mountInto({
+        render: () =>
+          h(ScopeProvider, { scope: susScope }, () =>
+            h(Boundary, null, () =>
+              h(Suspense, null, {
+                default: () => h(FailChild),
+                fallback: () => h('span', 'loading'),
+              }),
+            ),
+          ),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await nextTick();
+      assert.strictEqual(failView.el.textContent, 'failed:down');
+      failView.unmount();
+      disposeScope(susScope);
+    }
   }
 
-  // Vue's development build must not have reported any warning (hydration mismatch, misuse, ...)
-  assert.deepStrictEqual(diagnostics.messages, []);
+  // Vue's development build must not have reported any unexpected warning
+  const unexpected = diagnostics.messages.filter(
+    (msg) => !msg.includes('<Suspense> is an experimental feature'),
+  );
+  assert.deepStrictEqual(unexpected, []);
 } finally {
   diagnostics.restore();
   await closeDom();

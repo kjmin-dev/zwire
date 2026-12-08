@@ -50,10 +50,13 @@ The publish jobs must log both lines below (for every `@zwire/*` package); a ref
 
 ## 2. Cutting a New Release (`vX.Y.Z`)
 
-1. Synchronize the version across all TS packages and Rust crates in one step:
+1. Synchronize the version across all TS packages and Rust crates in one step, then refresh lockfiles:
    ```bash
    mise run release:bump -- X.Y.Z
-   (cd ts && npm install --package-lock-only --ignore-scripts)
+   pnpm install --lockfile-only
+   (cd rust && cargo update --workspace --offline)
+   cargo update --manifest-path bridges/wasm/Cargo.toml --offline
+   cargo update --manifest-path bridges/serde/Cargo.toml --offline
    ```
 2. Promote pending fragments under [`changes/`](../changes/README.md) into [`CHANGELOG.md`](../CHANGELOG.md):
    ```bash

@@ -412,3 +412,28 @@ fn sync_draft_diamond_memoization() {
         "SyncDraft diamond computed must evaluate once"
     );
 }
+
+#[test]
+fn raw_optimistic_and_draft_helpers() {
+    use alloc::rc::Rc;
+
+    let scope = Scope::new();
+    let count = scope.atom(10i32);
+
+    let mut layer = OptimisticLayer::new(&scope);
+    layer.set_raw(count.id(), Rc::new(42i32)).unwrap();
+    assert_eq!(scope.get(count), 42);
+    layer.revert();
+    assert_eq!(scope.get(count), 10);
+
+    let mut draft = Draft::new(&scope);
+    assert!(draft.is_open());
+    let read_val = draft.get_raw(count.id()).unwrap();
+    assert_eq!(*read_val.downcast_ref::<i32>().unwrap(), 10);
+    draft.set_raw(count.id(), Rc::new(99i32)).unwrap();
+    let staged = draft.get_raw(count.id()).unwrap();
+    assert_eq!(*staged.downcast_ref::<i32>().unwrap(), 99);
+    draft.commit_verified().unwrap();
+    assert!(!draft.is_open());
+    assert_eq!(scope.get(count), 99);
+}

@@ -18,7 +18,7 @@ npm install @zwire/core @zwire/solid
 | `@zwire/solid/tx` | `@zwire/core/tx` | `useOptimisticLayer`, `useOptimisticAction`, `useDraft` |
 | `@zwire/solid/collections` | `@zwire/core/collections` | `useCollectionTopK`, `useCollectionRange`, `useCollectionItem`, `useCollectionSize` |
 | `@zwire/solid/resource` | `@zwire/core/resource` | `useResource`, `useSuspenseResource` |
-| `@zwire/solid/protocol` | `@zwire/core/protocol` | `useHydrate`, `HydrationBoundary` |
+| `@zwire/solid/protocol` | `@zwire/core/protocol` | `useHydrate`, `HydrationBoundary`, `useSyncBridge` |
 
 Every primitive takes an optional options object as its last argument; `{ scope }` overrides the scope from `ScopeProvider`. Reactive fields are accessors.
 

@@ -1,0 +1,1 @@
+- **Stability & Docs** — Add multi-threaded Rust `SyncScope` stress tests (`sync_stress.rs`), deterministic WebSocket fault-injection chaos tests (`ws_chaos.test.ts`), v0.5.0 API freeze and GC soak verification (`soak.test.ts`), the `v0.4 -> v0.5` migration guide (`docs/guides/migration-v05.md`), and updated `pnpm` / Cargo lockfile release instructions in `docs/RELEASING.md`.

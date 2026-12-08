@@ -14,7 +14,7 @@ npm install @zwire/core @zwire/react
 | `@zwire/react/tx` | `@zwire/core/tx` | `useOptimisticLayer`, `useOptimisticAction`, `useDraft` |
 | `@zwire/react/collections` | `@zwire/core/collections` | `useCollectionTopK`, `useCollectionRange`, `useCollectionItem`, `useCollectionSize` |
 | `@zwire/react/resource` | `@zwire/core/resource` | `useResource`, `useSuspenseResource` |
-| `@zwire/react/protocol` | `@zwire/core/protocol` | `useHydrate`, `HydrationBoundary` |
+| `@zwire/react/protocol` | `@zwire/core/protocol` | `useHydrate`, `HydrationBoundary`, `useSyncBridge` |
 
 Every hook takes an optional options object as its last argument; `{ scope }` overrides the scope from `ScopeProvider`.
 
