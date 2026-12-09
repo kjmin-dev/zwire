@@ -56,5 +56,5 @@ assert_eq!(leaders, vec![2, 1]);
 
 ```toml
 [dependencies]
-zwire-collections = { version = "0.4.0", default-features = false }
+zwire-collections = { version = "0.5.0", default-features = false }
 ```

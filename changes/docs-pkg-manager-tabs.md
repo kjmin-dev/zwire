@@ -1,1 +1,0 @@
-- **Docs** — Add synchronized package manager selector tabs (`npm`, `pnpm`, `yarn`, `bun`, persisted via `syncKey="pkg"`) for TypeScript install commands, and automatically synchronize Rust crate `Cargo.toml` version snippets in generated docs and `scripts/bump-version.ts` to the latest released version.

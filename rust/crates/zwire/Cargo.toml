@@ -26,11 +26,11 @@ protocol = ["core", "dep:zwire-protocol"]
 derive = ["core", "zwire-protocol?/derive", "dep:zwire-derive"]
 
 [dependencies]
-zwire-core = { path = "../zwire-core", version = "0.4.0", default-features = false, optional = true }
-zwire-derive = { path = "../zwire-derive", version = "0.4.0", optional = true }
-zwire-tx = { path = "../zwire-tx", version = "0.4.0", default-features = false, optional = true }
-zwire-collections = { path = "../zwire-collections", version = "0.4.0", default-features = false, optional = true }
-zwire-protocol = { path = "../zwire-protocol", version = "0.4.0", default-features = false, optional = true }
+zwire-core = { path = "../zwire-core", version = "0.5.0", default-features = false, optional = true }
+zwire-derive = { path = "../zwire-derive", version = "0.5.0", optional = true }
+zwire-tx = { path = "../zwire-tx", version = "0.5.0", default-features = false, optional = true }
+zwire-collections = { path = "../zwire-collections", version = "0.5.0", default-features = false, optional = true }
+zwire-protocol = { path = "../zwire-protocol", version = "0.5.0", default-features = false, optional = true }
 
 [lints]
 workspace = true
