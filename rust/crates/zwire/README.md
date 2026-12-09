@@ -15,10 +15,10 @@ Use the umbrella `zwire` crate with granular feature flags, or depend directly o
 
 ```toml
 # Only exact incremental Top-K collections (no_std + alloc, zero deps)
-zwire = { version = "0.4.0", default-features = false, features = ["collections"] }
+zwire = { version = "0.5.0", default-features = false, features = ["collections"] }
 
 # Full transactional reactive engine + multi-threaded SyncScope + @zwire/core wire protocol
-zwire = "0.4.0"
+zwire = "0.5.0"
 ```
 
 ## Quick Start

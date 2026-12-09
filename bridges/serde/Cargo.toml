@@ -1,6 +1,6 @@
 [package]
 name = "zwire-serde"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -16,8 +16,8 @@ std = ["serde/std", "zwire-protocol/std"]
 
 [dependencies]
 serde = { version = "1", default-features = false, features = ["alloc"] }
-zwire-protocol = { path = "../../rust/crates/zwire-protocol", version = "0.4.0", default-features = false }
+zwire-protocol = { path = "../../rust/crates/zwire-protocol", version = "0.5.0", default-features = false }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
-zwire = { path = "../../rust/crates/zwire", version = "0.4.0" }
+zwire = { path = "../../rust/crates/zwire", version = "0.5.0" }

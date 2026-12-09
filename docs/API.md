@@ -203,7 +203,7 @@ TypeScript-specific fine-grained keyed atom maps and type-safe subscribable lens
 
 ## 7. UI Framework Adapter Packages
 
-All 4 UI adapter packages depend only on published `@zwire/core` entry points (`peerDependencies: { "@zwire/core": "^0.4.0" }`): the root entry imports `@zwire/core` alone and a subpath `@zwire/<fw>/<x>` may additionally import its mirror `@zwire/core/<x>`. They share the `useSignal` / `useAtom` / `useSelector` / `useScope` / `useScoped` vocabulary, read through to `signal.get()`, and release subscriptions with their owning component or SSR request.
+All 4 UI adapter packages depend only on published `@zwire/core` entry points (`peerDependencies: { "@zwire/core": "^0.5.0" }`): the root entry imports `@zwire/core` alone and a subpath `@zwire/<fw>/<x>` may additionally import its mirror `@zwire/core/<x>`. They share the `useSignal` / `useAtom` / `useSelector` / `useScope` / `useScoped` vocabulary, read through to `signal.get()`, and release subscriptions with their owning component or SSR request.
 
 Every hook takes an optional options object as its last parameter; `{ scope }` overrides the scope provided by `ScopeProvider`. `useSelector` also accepts a bare equality function there: `useSelector(user, pick, shallowEqual)` or `useSelector(user, pick, { equals, scope })`. `useScoped(definition, options?)` returns the instance of a core `scoped()` definition for the active scope.
 
@@ -213,7 +213,7 @@ Each adapter also ships subpaths that mirror `@zwire/core` subpaths: [`/tx`](#75
 
 ### 7.1 `@zwire/react`
 
-React 18/19 Compiler-safe hooks (`peerDependencies: { "@zwire/core": "^0.4.0", "react": ">=18.0.0" }`).
+React 18/19 Compiler-safe hooks (`peerDependencies: { "@zwire/core": "^0.5.0", "react": ">=18.0.0" }`).
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
@@ -228,7 +228,7 @@ React 18/19 Compiler-safe hooks (`peerDependencies: { "@zwire/core": "^0.4.0", "
 
 ### 7.2 `@zwire/vue`
 
-Vue 3.5+ composables (`peerDependencies: { "@zwire/core": "^0.4.0", "vue": ">=3.5.0" }`). `useSignal`, `useAtom` and `useSelector` throw when called outside `setup()` or an effect scope, where the returned ref could never update.
+Vue 3.5+ composables (`peerDependencies: { "@zwire/core": "^0.5.0", "vue": ">=3.5.0" }`). `useSignal`, `useAtom` and `useSelector` throw when called outside `setup()` or an effect scope, where the returned ref could never update.
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
@@ -241,7 +241,7 @@ Vue 3.5+ composables (`peerDependencies: { "@zwire/core": "^0.4.0", "vue": ">=3.
 
 ### 7.3 `@zwire/solid`
 
-Solid 2 primitives (`peerDependencies: { "@zwire/core": "^0.4.0", "solid-js": ">=2.0.0" }`, `engines.node >= 22.12.0`).
+Solid 2 primitives (`peerDependencies: { "@zwire/core": "^0.5.0", "solid-js": ">=2.0.0" }`, `engines.node >= 22.12.0`).
 
 This adapter targets Solid 2’s callable context providers and owned writes. Solid 1.x is outside its supported peer range.
 
@@ -256,7 +256,7 @@ This adapter targets Solid 2’s callable context providers and owned writes. So
 
 ### 7.4 `@zwire/svelte`
 
-Svelte 5.7+ runes-compatible refs and store adapters (`peerDependencies: { "@zwire/core": "^0.4.0", "svelte": ">=5.7.0" }`).
+Svelte 5.7+ runes-compatible refs and store adapters (`peerDependencies: { "@zwire/core": "^0.5.0", "svelte": ">=5.7.0" }`).
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |

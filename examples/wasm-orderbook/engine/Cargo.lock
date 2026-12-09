@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "zwire"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "zwire-collections",
  "zwire-core",
@@ -167,29 +167,29 @@ dependencies = [
 
 [[package]]
 name = "zwire-collections"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "zwire-core"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "zwire-protocol"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "zwire-core",
 ]
 
 [[package]]
 name = "zwire-tx"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "zwire-core",
 ]
 
 [[package]]
 name = "zwire-wasm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "js-sys",
  "wasm-bindgen",

@@ -1,6 +1,6 @@
 {
   "name": "@zwire/react",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "React 18/19 Compiler-safe hooks and concurrent selector adapter for @zwire/core",
   "keywords": [
     "react",
@@ -56,7 +56,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@zwire/core": "^0.4.0",
+    "@zwire/core": "^0.5.0",
     "react": ">=18.0.0"
   },
   "engines": {

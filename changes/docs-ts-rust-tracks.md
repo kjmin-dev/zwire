@@ -1,1 +1,0 @@
-- **Docs** — Separate documentation into four focused tracks (`Core & Guides`, `TypeScript`, `Rust`, and `Protocol & Arch`) with a sidebar track switcher, track-scoped pagination, ecosystem page eyebrow badges, per-track accent theming (blue for TypeScript, orange for Rust, emerald for Protocol & Arch), and dual TypeScript/Rust entry cards on the homepage.
