@@ -1,3 +1,4 @@
+import { testDevtoolsPanel } from './devtools_panel.test.ts';
 import assert from 'node:assert/strict';
 import {
   NotReady,
@@ -1446,6 +1447,7 @@ export async function testCorePrimitives(): Promise<void> {
   testHierarchyAndPeek();
   testLensAndGraph();
   testDevtoolsV2();
+  await testDevtoolsPanel();
   await testM2Ergonomics();
   testShallowEqual();
   testCreateSelector();

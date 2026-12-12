@@ -1,4 +1,4 @@
-import { decodePatches, encode } from './transports/wire.ts';
+import { decodePatches, encode, report } from './transports/wire.ts';
 import type { ReactiveScope, Unsubscribe } from '../core/types.ts';
 import {
   createCollectionSyncBridge,
@@ -20,6 +20,11 @@ export interface WasmWirePeer {
   applyPatches(json: string): void;
   takePatchBatch(): string | undefined;
   takeAllPatchBatches?(): string | undefined;
+  /** New batches arrive directly. Existing queues remain available to pull(). */
+  setBatchSink?(
+    callback: ((json: string, collection: boolean) => void) | undefined,
+    collections: boolean,
+  ): void;
   setNotify?(callback: (() => void) | undefined): void;
   applyCollectionPatches?(json: string): void;
   takeCollectionPatchBatch?(): string | undefined;
@@ -28,6 +33,8 @@ export interface WasmWirePeer {
 }
 
 export interface ConnectWasmOptions extends Omit<SyncBridgeOptions, 'scope'> {
+  /** Decode and subscriber errors during automatic delivery. Manual pull() throws. */
+  onPullError?: (error: unknown) => void;
   /** Optional collections synchronized incrementally via `CollectionPatch` batches. */
   collections?: Record<string, SyncableCollection | CollectionBinding>;
   /** Optional callback for asynchronous collection push errors. */
@@ -73,7 +80,10 @@ export function connectWasm(
   }
   let deliver: ((batch: readonly StatePatch[]) => void) | undefined;
   let deliverCollections: ((batch: readonly CollectionPatch[]) => void) | undefined;
+  const direct = typeof peer.setBatchSink === 'function';
+  let disposed = false;
   let pulling = false;
+  const pending: [string, boolean][] = [];
   let pullAgain = false;
 
   const drainState = (): void => {
@@ -117,29 +127,50 @@ export function connectWasm(
     }
   };
 
-  const pull = (): void => {
+  // Keep nested callbacks behind the transaction (or pre-connection backlog)
+  // currently being applied, including callbacks from the other channel.
+  const receive = (json: string, collection: boolean): void => {
+    try {
+      if (collection) deliverCollections?.(decodeCollectionPatches(json));
+      else deliver?.(decodePatches(JSON.parse(json)));
+    } catch (error) {
+      report(options?.onPullError, error);
+    }
+  };
+
+  const run = (json?: string, collection = false): void => {
+    if (disposed || scope.disposed) return;
     if (pulling) {
-      pullAgain = true;
+      if (json === undefined) pullAgain = true;
+      else pending.push([json, collection]);
       return;
     }
     pulling = true;
     try {
+      pullAgain = json === undefined;
+      if (json !== undefined) receive(json, collection);
       do {
-        pullAgain = false;
-        drainState();
-        drainCollections();
+        if (pullAgain) {
+          pullAgain = false;
+          drainState();
+          drainCollections();
+        }
+        for (const [batch, isCollection] of pending) receive(batch, isCollection);
+        pending.length = 0;
       } while (pullAgain);
     } finally {
+      pending.length = 0;
       pulling = false;
     }
   };
+  const pull = (): void => run();
 
   const bridge = createSyncBridge(
     scope,
     {
       push(batch) {
         peer.applyPatches(encode(batch));
-        pull();
+        if (!direct) pull();
       },
       subscribe(listener): Unsubscribe {
         deliver = listener;
@@ -157,7 +188,7 @@ export function connectWasm(
       {
         push(batch) {
           peer.applyCollectionPatches?.(encodeCollectionPatches(batch));
-          pull();
+          if (!direct) pull();
         },
         subscribe(listener): Unsubscribe {
           deliverCollections = listener;
@@ -176,17 +207,35 @@ export function connectWasm(
     );
   }
 
-  peer.setNotify?.(() => {
-    pull();
-  });
+  function dispose(): void {
+    if (disposed) return;
+    disposed = true;
+    if (direct) peer.setBatchSink?.(undefined, false);
+    else peer.setNotify?.(undefined);
+    collectionBridge?.dispose();
+    bridge.dispose();
+    peer.disconnect?.();
+  }
 
-  return {
-    pull,
-    dispose() {
-      peer.setNotify?.(undefined);
-      collectionBridge?.dispose();
-      bridge.dispose();
-      peer.disconnect?.();
-    },
-  };
+  try {
+    if (direct) {
+      peer.setBatchSink?.(run, !!collectionBridge);
+      // The snapshot covers only state. Drain earlier collection changes before
+      // any subsequent direct updates, plus writes made during hydration.
+      pull();
+    } else {
+      peer.setNotify?.(() => {
+        try {
+          pull();
+        } catch (error) {
+          report(options?.onPullError, error);
+        }
+      });
+    }
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+
+  return { pull, dispose };
 }

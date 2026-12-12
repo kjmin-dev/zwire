@@ -882,6 +882,95 @@ async function testP0ProtocolRegressions(): Promise<void> {
   }
 }
 
+const wasmState = (value: number): string =>
+  JSON.stringify([{ key: 'count', value, origin: 'remote', txId: 's' + value }]);
+const wasmRow = (score: number): string =>
+  JSON.stringify([
+    {
+      collection: 'rows',
+      op: 'upsert',
+      item: { id: 1, score },
+      origin: 'remote',
+      txId: 'c' + score,
+    },
+  ]);
+
+function testDirectWasmDelivery(): void {
+  const scope = createScope();
+  let sink: ((json: string, collection: boolean) => void) | undefined;
+  let drains = 0;
+  let writes = 0;
+  let disconnects = 0;
+  const errors: unknown[] = [];
+  const backlog = ['[' + wasmRow(1) + ',' + wasmRow(2) + ']'];
+  const peer: WasmWirePeer = {
+    snapshot: () => '{"count":10}',
+    applyPatches: () => {
+      writes++;
+    },
+    takePatchBatch: () => {
+      drains++;
+      return undefined;
+    },
+    takeAllCollectionPatchBatches: () => {
+      drains++;
+      return backlog.shift();
+    },
+    setNotify: () => assert.fail('legacy callback registered on direct peer'),
+    setBatchSink: (cb, collections) => {
+      assert.equal(collections, !!cb);
+      sink = cb;
+    },
+    disconnect: () => {
+      disconnects++;
+    },
+  };
+  const rows = createQueryCollection<{ id: number; score: number }, number>({
+    scope,
+    getId: (r) => r.id,
+    compare: (a, b) => b.score - a.score,
+  });
+  const connection = connectWasm(scope, peer, {
+    collections: { rows },
+    onPullError: (e) => errors.push(e),
+  });
+  const count = hydratable('count', 0, { scope });
+  assert.equal(count.get(), 10);
+  assert.equal(rows.get(1)?.score, 2);
+  const startup = drains;
+  const seen: number[] = [];
+  count.subscribe((value) => {
+    seen.push(value);
+    if (value === 20) {
+      sink!(wasmRow(3), true);
+      sink!(wasmState(30), false);
+      assert.equal(rows.get(1)?.score, 2);
+    }
+    if (value === 30) assert.equal(rows.get(1)?.score, 3);
+  });
+  assert.ok(sink);
+  sink(wasmState(20), false);
+  assert.deepEqual(seen, [20, 30]);
+  sink('[{}]', false);
+  sink('invalid', true);
+  assert.equal(errors.length, 2);
+  sink(wasmState(40), false);
+  assert.equal(count.get(), 40);
+  count.set(41);
+  assert.equal(writes, 1);
+  assert.equal(drains, startup);
+  const stale = sink;
+  connection.dispose();
+  connection.dispose();
+  stale(wasmState(50), false);
+  connection.pull();
+  assert.equal(drains, startup);
+  assert.equal(count.get(), 41);
+  assert.equal(sink, undefined);
+  assert.equal(disconnects, 1);
+  disposeScope(scope);
+}
+
 function testConnectWasmPushBatchesAndCollections(): void {
   const sc = createScope();
   const stateQueue: string[] = [
@@ -990,6 +1079,7 @@ export async function test17ProtocolAndInstrumentation(): Promise<void> {
   testFromExternalSource();
   testCreateSyncBridge();
   testConnectWasmPushBatchesAndCollections();
+  testDirectWasmDelivery();
   const inspected = createScope();
   const stop = attachInspector(inspected, {
     onOptimisticLayer: ({ phase }) => {
