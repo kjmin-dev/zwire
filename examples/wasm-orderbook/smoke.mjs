@@ -12,7 +12,10 @@ Object.assign(globalThis, { window, document: window.document });
 await init({ module_or_path: await readFile(new URL('./dist/engine_bg.wasm', import.meta.url)) });
 const { mountBook } = await import('./dist/view.js');
 const engine = new OrderBook();
-const close = mountBook(document.body, engine);
+const container = document.createElement('div');
+const inspector = document.createElement('div');
+document.body.append(container, inspector);
+const close = mountBook(container, engine, inspector);
 
 async function expectText(selector, value) {
   for (let i = 0; i < 100; i++) {
@@ -30,6 +33,13 @@ try {
   document.querySelector('#market').click();
   await expectText('#balance', '1350');
   await expectText('#best', '125');
+  await expectText('#power', '10');
+  await new Promise((resolve) => window.requestAnimationFrame(resolve));
+  const panel = inspector.firstElementChild.shadowRoot;
+  assert.equal(panel.querySelector('.node.computed b').textContent, 'Buying power');
+  assert.match(panel.querySelector('aside').textContent, /Value1350Committed1500/);
+  assert.ok(panel.querySelector('.row.compute'));
+  assert.ok(panel.querySelector('.row.write'));
   document.querySelector('#hold').click();
   await expectText('#balance', '1500');
   document.querySelector('input').value = 'desk B';
@@ -45,6 +55,57 @@ try {
   const { connectWasm } = await import(
     pathToFileURL(require.resolve('@zwire/core/protocol/wasm')).href
   );
+  // Count public delivery callbacks and queue drains, excluding setup and domain commands.
+  for (const direct of [false, true]) {
+    const probe = new OrderBook();
+    const wire = probe.connect('probe');
+    const scope = createScope();
+    const bids = createQueryCollection({
+      scope,
+      getId: (b) => b.id,
+      compare: (a, b) => b.price - a.price,
+    });
+    let callbacks = 0;
+    let drains = 0;
+    if (!direct) wire.setBatchSink = undefined;
+    const register = direct ? 'setBatchSink' : 'setNotify';
+    const original = wire[register].bind(wire);
+    wire[register] = (cb, ...args) =>
+      original(
+        cb &&
+          ((...data) => {
+            callbacks++;
+            cb(...data);
+          }),
+        ...args,
+      );
+    for (const key of ['takeAllPatchBatches', 'takeAllCollectionPatchBatches']) {
+      const drain = wire[key].bind(wire);
+      wire[key] = () => {
+        drains++;
+        return drain();
+      };
+    }
+    const connection = connectWasm(scope, wire, { collections: { bids } });
+    const amount = atom(0, { key: 'balance', scope });
+    try {
+      drains = 0;
+      probe.updateMarket();
+      assert.equal(amount.get(), 1500);
+      assert.equal(bids.get(3).price, 125);
+      assert.equal(callbacks, 2);
+      assert.equal(drains, direct ? 0 : 4);
+      drains = 0;
+      amount.set(1550);
+      assert.equal(probe.effectiveBalance(), 1550);
+      assert.equal(drains, direct ? 0 : 2);
+    } finally {
+      connection.dispose();
+      disposeScope(scope);
+      wire.free();
+      probe.free();
+    }
+  }
   const checkpoint = createScope();
   const peer = engine.connect(crypto.randomUUID());
   try {
@@ -62,6 +123,7 @@ try {
       compare: (a, b) => b.price - a.price,
     });
     const connection = connectWasm(checkpoint, peer, { collections: { bids } });
+    assert.equal(bids.get(3)?.price, 155); // Queued before the direct sink was installed.
     const amount = atom(0, { key: 'balance', scope: checkpoint });
     const ticket = atom(0n, { key: 'ticket', scope: checkpoint });
     const observed = [];
@@ -134,6 +196,7 @@ try {
   );
 } finally {
   close();
+  assert.equal(inspector.childElementCount, 0);
   engine.free();
   await window.happyDOM.close();
 }

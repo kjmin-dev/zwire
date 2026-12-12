@@ -1,3 +1,4 @@
+import { createPanel } from './panel.ts';
 import { registerInstrumentation } from '../core/instrumentation.ts';
 import {
   F_DIRTY,
@@ -424,4 +425,40 @@ export function createInspectableScope(
       return dt.toDot();
     },
   });
+}
+
+export interface DevtoolsPanel {
+  /** Take an immediate snapshot, including while the live view is paused. */
+  refresh(): void;
+  /** Remove only this panel and its recorder. Also runs on scope disposal. */
+  dispose(): void;
+}
+
+/** Mount an isolated, frame-coalesced graph and event timeline in an existing DOM element. */
+export function mountDevtools(
+  container: HTMLElement,
+  scope: ReactiveScope,
+  options?: DevtoolsOptions,
+): DevtoolsPanel {
+  const sc = resolveScope(scope);
+  if (sc.disposed) throw new Error('Cannot mount DevTools on a disposed scope');
+  const recorder = attachDevtools(scope, options);
+  const panel = createPanel(container, recorder, options?.includeValues ?? false);
+  const schedule = panel.schedule;
+  const detach = registerInstrumentation(sc, {
+    onCreate: schedule,
+    onWrite: schedule,
+    onCompute: schedule,
+    onOptimisticLayer: schedule,
+    onFlush: schedule,
+    onError: schedule,
+  });
+  const unregister = registerScopeCleanup(sc, dispose);
+  function dispose(): void {
+    unregister();
+    detach();
+    recorder.dispose();
+    panel.dispose();
+  }
+  return { refresh: panel.refresh, dispose };
 }

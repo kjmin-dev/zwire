@@ -3,19 +3,41 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>zwire · Live order book</title>
 <style>
-  :root { color-scheme: light dark; font: 1.1rem/1.5 system-ui, sans-serif }
-  body { margin: 3rem auto; max-width: 36rem; padding: 1rem }
-  dl { display: grid; grid-template-columns: 1fr 1fr; font-variant-numeric: tabular-nums }
-  dd { font-weight: 650; text-align: right }
-  form { margin-block: 1.5rem } button, input { font: inherit; margin: .25rem; padding: .35rem }
+  :root { color-scheme: dark; font: 15px/1.45 system-ui, sans-serif; background: #090e16; color: #eef4ff }
+  * { box-sizing: border-box }
+  body { margin: 0 auto; max-width: 1070px; padding: clamp(12px, 3vw, 36px) }
+  main { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; margin: 16px 0 24px }
+  .eyebrow, h1, dl, output { grid-column: 1/-1 }
+  .eyebrow { font: 600 12px ui-monospace, monospace; color: #62e5bd; letter-spacing: 1.6px }
+  h1 { font-size: clamp(26px, 4vw, 36px); letter-spacing: -.04em; line-height: 1; margin: 0 }
+  dl { display: grid; grid-auto-flow: column; grid-template-rows: auto auto; grid-template-columns: repeat(3, 1fr); margin: 12px 0; border-block: 1px solid #2a3443; padding: 16px 0 }
+  dt, label { color: #a2b0c3; font-size: 13px }
+  dd { font: 600 26px ui-monospace, monospace; margin: 4px 0 0 }
+  form, label { display: flex; align-items: center; gap: 8px }
+  form { grid-column: 3; justify-self: end }
+  button, input { background: #182333; color: inherit; border: 1px solid #394659; font: 500 14px system-ui; border-radius: 7px; padding: 9px 12px }
+  input { max-width: 150px; background: #0d141f }
+  button { cursor: pointer; justify-self: start }
+  button:hover { border-color: #62e5bd }
+  #market { background: #62e5bd; border-color: transparent; color: #08221c; font-weight: 650 }
+  output { text-align: right; color: #62e5bd; overflow-wrap: anywhere }
+  output:empty { display: none }
+  @media (max-width: 850px) {
+    form { grid-column: 1/-1; justify-self: start; flex-wrap: wrap }
+    main { gap: 8px; grid-template-columns: auto 1fr }
+    button { padding: 9px; font-size: 13px }
+    dt { font-size: 12px }
+    dd { font-size: 21px }
+  }
 </style>
 <div id="book"></div>
+<div id="inspector"></div>
 <script type="module">
   import init, { OrderBook } from './engine.js';
   import { mountBook } from './view.js';
   await init();
   const engine = new OrderBook();
-  const close = mountBook(document.querySelector('#book'), engine);
+  const close = mountBook(document.querySelector('#book'), engine, document.querySelector('#inspector'));
   addEventListener('pagehide', event => { if (!event.persisted) { close(); engine.free(); } });
 </script>
 </html>

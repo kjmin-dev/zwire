@@ -34,7 +34,7 @@ Each adapter mirrors the subpaths below (`@zwire/<fw>/tx`, `/collections`, `/res
 | `@zwire/core/store` | TS-only | `createObjectStore` (lazy CoW immutable snapshots), `createDeepStore` (PathTrie proxy) |
 | `@zwire/core/optics` | TS-only | `createAtomMap` (`O(1)` keyed atoms w/ eviction), `focus` (type-safe subscribable `DeepPath` lens), `lens` (custom bidirectional projection) |
 | `@zwire/core/resource` | TS-only | `resource` (dependency-tracked async reads, cancellation and Suspense) |
-| `@zwire/core/devtools` | TS-only | `createInspectableScope` (weak node registry and graph snapshots) |
+| `@zwire/core/devtools` | TS-only | `attachDevtools`, `createInspectableScope`, `mountDevtools` (graph inspector and event timeline) |
 
 All subpaths declare `"sideEffects": false` and compose with `@zwire/core` through 5 lazy zero-cost extension slots — zero unused subpath bytes ever ship in your bundle.
 

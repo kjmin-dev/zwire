@@ -13,6 +13,15 @@ type CollectionListener = Rc<dyn Fn(&[CollectionPatch])>;
 
 const MAX_OUTGOING_BATCHES: usize = 1024;
 
+#[derive(Clone)]
+enum Delivery {
+    Notify(js_sys::Function),
+    Sink {
+        callback: js_sys::Function,
+        collections: bool,
+    },
+}
+
 #[derive(Clone, Default)]
 struct Mailbox {
     outgoing: Rc<RefCell<VecDeque<String>>>,
@@ -20,19 +29,47 @@ struct Mailbox {
     collection_outgoing: Rc<RefCell<VecDeque<String>>>,
     collection_incoming: Rc<RefCell<Vec<(u64, CollectionListener)>>>,
     next_listener_id: Rc<Cell<u64>>,
-    on_notify: Rc<RefCell<Option<js_sys::Function>>>,
+    delivery: Rc<RefCell<Option<Delivery>>>,
 }
 
 impl Mailbox {
-    fn notify(&self) {
-        let cb = self.on_notify.borrow().clone();
-        if let Some(func) = cb {
-            let _ = func.call0(&JsValue::NULL);
+    fn send(&self, json: String, collection: bool) {
+        // Both kinds of callback may synchronously re-enter this mailbox.
+        let delivery = self.delivery.borrow().clone();
+        if let Some(Delivery::Sink {
+            callback,
+            collections,
+        }) = &delivery
+            && (!collection || *collections)
+        {
+            // The sink consumes the batch, just like takePatchBatch. Never replay a
+            // partially applied transaction if a JS subscriber throws.
+            let _ = callback.call2(
+                &JsValue::NULL,
+                &JsValue::from_str(&json),
+                &JsValue::from_bool(collection),
+            );
+            return;
+        }
+        {
+            let channel = if collection {
+                &self.collection_outgoing
+            } else {
+                &self.outgoing
+            };
+            let mut queue = channel.borrow_mut();
+            if queue.len() >= MAX_OUTGOING_BATCHES {
+                queue.pop_front();
+            }
+            queue.push_back(json);
+        }
+        if let Some(Delivery::Notify(callback)) = delivery {
+            let _ = callback.call0(&JsValue::NULL);
         }
     }
 
     fn set_notify(&self, callback: Option<js_sys::Function>) {
-        self.on_notify.replace(callback);
+        self.delivery.replace(callback.map(Delivery::Notify));
     }
 
     fn deliver_state_patches(&self, scope: &Scope, patches: &[StatePatch]) -> Result<(), String> {
@@ -63,14 +100,7 @@ impl Mailbox {
 
 impl SyncAdapter for Mailbox {
     fn push(&self, patches: &[StatePatch]) {
-        {
-            let mut queue = self.outgoing.borrow_mut();
-            if queue.len() >= MAX_OUTGOING_BATCHES {
-                queue.pop_front();
-            }
-            queue.push_back(StatePatch::slice_to_json(patches));
-        }
-        self.notify();
+        self.send(StatePatch::slice_to_json(patches), false);
     }
 
     fn subscribe(&self, callback: Box<dyn Fn(&[StatePatch])>) -> Box<dyn FnOnce()> {
@@ -89,14 +119,8 @@ struct CollectionMailbox {
 
 impl CollectionSyncAdapter for CollectionMailbox {
     fn push(&self, patches: &[CollectionPatch]) {
-        {
-            let mut queue = self.mailbox.collection_outgoing.borrow_mut();
-            if queue.len() >= MAX_OUTGOING_BATCHES {
-                queue.pop_front();
-            }
-            queue.push_back(CollectionPatch::slice_to_json(patches));
-        }
-        self.mailbox.notify();
+        self.mailbox
+            .send(CollectionPatch::slice_to_json(patches), true);
     }
 
     fn subscribe(&self, callback: Box<dyn Fn(&[CollectionPatch])>) -> Box<dyn FnOnce()> {
@@ -213,6 +237,19 @@ impl WireScope {
     #[wasm_bindgen(js_name = setNotify)]
     pub fn set_notify(&self, callback: Option<js_sys::Function>) {
         self.mailbox.set_notify(callback);
+    }
+
+    /// Replace the notification handler with direct delivery of new batches as
+    /// `callback(json, isCollection)`. Previously queued batches remain pullable.
+    /// With collections disabled, collection batches still enter the bounded queue.
+    #[wasm_bindgen(js_name = setBatchSink)]
+    pub fn set_batch_sink(&self, callback: Option<js_sys::Function>, collections: bool) {
+        self.mailbox
+            .delivery
+            .replace(callback.map(|callback| Delivery::Sink {
+                callback,
+                collections,
+            }));
     }
 
     /// Apply a complete batch from JS. Malformed JSON leaves the scope untouched.
