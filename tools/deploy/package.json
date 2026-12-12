@@ -3,6 +3,6 @@
   "private": true,
   "description": "Holds Wrangler at a version pinned in pnpm-lock.yaml so CI deploy jobs install nothing beyond reviewed deploy tooling.",
   "devDependencies": {
-    "wrangler": "4.170.0"
+    "wrangler": "4.172.1"
   }
 }
