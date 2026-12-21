@@ -42,11 +42,12 @@ pub use sync_session::{
 };
 #[cfg(feature = "sync")]
 pub use threaded::{
-    SyncExternalSource, SyncInspectorGuard, SyncInspectorHook, ThreadSyncAdapter, ThreadSyncBridge,
-    ThreadSyncBridgeOptions, attach_sync_inspector, create_thread_sync_bridge,
-    create_thread_sync_bridge_with, from_sync_external_source, from_sync_external_source_with_eq,
-    register_sync_hydratable, sync_dehydrate, sync_dehydrate_json, sync_delete_keyed,
-    sync_hydratable, sync_hydrate, sync_hydrate_json,
+    SyncDevtoolsRecorder, SyncExternalSource, SyncInspectorGuard, SyncInspectorHook,
+    ThreadSyncAdapter, ThreadSyncBridge, ThreadSyncBridgeOptions, attach_sync_devtools_recorder,
+    attach_sync_inspector, create_thread_sync_bridge, create_thread_sync_bridge_with,
+    from_sync_external_source, from_sync_external_source_with_eq, register_sync_hydratable,
+    sync_dehydrate, sync_dehydrate_json, sync_delete_keyed, sync_hydratable, sync_hydrate,
+    sync_hydrate_json,
 };
 
 pub use external::{ExternalSource, from_external_source, from_external_source_with_eq};
@@ -55,7 +56,8 @@ pub use frame::{
     negotiate_capabilities,
 };
 pub use inspector::{
-    ComputeTraceEvent, FlushTraceEvent, InspectorHook, WriteTraceEvent, attach_inspector,
+    ComputeTraceEvent, DevtoolsEvent, DevtoolsRecorder, FlushTraceEvent, InspectorHook,
+    WriteTraceEvent, attach_devtools_recorder, attach_inspector,
 };
 pub use session::{
     HeartbeatStatus, OptimisticSettlement, ReplayLog, ReplayResult, SettlementCallbacks,

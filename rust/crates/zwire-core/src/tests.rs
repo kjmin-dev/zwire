@@ -2233,3 +2233,57 @@ fn scope_and_sync_scope_inspect_graph_v2() {
         assert_eq!(sync.inspect_graph(), Vec::new());
     }
 }
+
+#[test]
+fn graph_export_mermaid_and_dot_for_scope_and_sync_scope() {
+    let scope = Scope::new();
+    let count = scope.atom_with(1i32, AtomOptions::new().label("count \"x\"\nline"));
+    let doubled = scope.computed_with(
+        move |ctx, _| ctx.get(count) * 2,
+        crate::ComputedOptions::new().label("doubled"),
+    );
+    assert_eq!(scope.get(doubled), 2);
+
+    let mermaid = scope.to_mermaid();
+    assert!(mermaid.starts_with("graph LR"));
+    assert!(mermaid.contains("count #quot;x#quot; line (atom)"));
+    assert!(mermaid.contains("doubled (computed)"));
+    assert!(mermaid.contains(&format!(
+        "n{} --> n{}",
+        count.id().index(),
+        doubled.id().index()
+    )));
+
+    let dot = scope.to_dot();
+    assert!(dot.starts_with("digraph zwire {"));
+    assert!(dot.ends_with('}'));
+    assert!(dot.contains("shape=box"));
+    assert!(dot.contains("shape=ellipse"));
+    assert!(dot.contains("count \\\"x\\\"\\nline\\n(atom)"));
+    assert!(dot.contains(&format!(
+        "n{} -> n{};",
+        count.id().index(),
+        doubled.id().index()
+    )));
+
+    let snap = scope.inspect_graph();
+    assert_eq!(crate::format_graph_mermaid(&snap), mermaid);
+    assert_eq!(crate::format_graph_dot(&snap), dot);
+
+    #[cfg(feature = "sync")]
+    {
+        let sync = crate::SyncScope::new();
+        let sa = sync.atom_with(3i32, crate::SyncAtomOptions::new().label("sa"));
+        let sb = sync.computed_with(
+            move |ctx, _| ctx.get(sa) + 1,
+            crate::SyncComputedOptions::new().label("sb"),
+        );
+        assert_eq!(sync.get(sb), 4);
+        let sm = sync.to_mermaid();
+        let sd = sync.to_dot();
+        assert!(sm.contains("sa (atom)"));
+        assert!(sm.contains(&format!("n{} --> n{}", sa.id().index(), sb.id().index())));
+        assert!(sd.contains("sb\\n(computed)"));
+        assert!(sd.contains(&format!("n{} -> n{};", sa.id().index(), sb.id().index())));
+    }
+}

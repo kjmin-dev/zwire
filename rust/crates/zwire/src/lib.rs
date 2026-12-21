@@ -99,7 +99,8 @@ pub mod prelude {
     pub use crate::core::{
         Atom, AtomOptions, BatchGuard, Computed, ComputedOptions, CoreError, EvalContext,
         GraphNodeInfo, GraphNodeKind, GraphNodeState, HookGuard, NodeId, Owner, OwnerId, Scope,
-        ScopeMode, Scoped, Signal, Subscription, WatchOptions, WeakScope,
+        ScopeMode, Scoped, Signal, Subscription, WatchOptions, WeakScope, format_graph_dot,
+        format_graph_mermaid,
     };
     #[cfg(feature = "sync")]
     pub use crate::core::{
@@ -112,12 +113,13 @@ pub mod prelude {
     #[cfg(feature = "protocol")]
     pub use crate::protocol::{
         CollectionBridgeTarget, CollectionPatch, CollectionPatchOp, CollectionSyncAdapter,
-        CollectionSyncBridge, CollectionSyncBridgeOptions, CollectionWireDelta, ExternalSource,
-        HeartbeatStatus, HydratedState, InspectorHook, OptimisticSettlement, PatchOp, PatchOrigin,
-        ReplayLog, ReplayResult, SettlementCallbacks, StatePatch, SyncAdapter, SyncBridge,
-        SyncBridgeOptions, WIRE_PROTOCOL_VERSION, WireCapability, WireCodec, WireErrorCode,
-        WireFrame, WireFrameAdapter, WireMessage, WireSession, WireSessionOptions, WireSessionRole,
-        WireSessionState, WireValue, attach_inspector, coalesce_collection_deltas,
+        CollectionSyncBridge, CollectionSyncBridgeOptions, CollectionWireDelta, DevtoolsEvent,
+        DevtoolsRecorder, ExternalSource, HeartbeatStatus, HydratedState, InspectorHook,
+        OptimisticSettlement, PatchOp, PatchOrigin, ReplayLog, ReplayResult, SettlementCallbacks,
+        StatePatch, SyncAdapter, SyncBridge, SyncBridgeOptions, WIRE_PROTOCOL_VERSION,
+        WireCapability, WireCodec, WireErrorCode, WireFrame, WireFrameAdapter, WireMessage,
+        WireSession, WireSessionOptions, WireSessionRole, WireSessionState, WireValue,
+        attach_devtools_recorder, attach_inspector, coalesce_collection_deltas,
         create_collection_sync_bridge, create_sync_bridge, create_wire_session, decode_keyed_wire,
         dehydrate, dehydrate_json, delete_keyed, encode_keyed_wire, from_external_source,
         hydratable, hydrate, hydrate_json, negotiate_capabilities,
@@ -125,9 +127,10 @@ pub mod prelude {
     #[cfg(all(feature = "protocol", feature = "sync"))]
     pub use crate::protocol::{
         SyncCollectionBridgeTarget, SyncCollectionSyncAdapter, SyncCollectionSyncBridge,
-        SyncCollectionSyncBridgeOptions, SyncExternalSource, SyncInspectorGuard, SyncInspectorHook,
-        SyncOptimisticSettlement, SyncSettlementCallbacks, SyncWireFrameAdapter, SyncWireSession,
-        SyncWireSessionOptions, ThreadSyncAdapter, ThreadSyncBridge, ThreadSyncBridgeOptions,
+        SyncCollectionSyncBridgeOptions, SyncDevtoolsRecorder, SyncExternalSource,
+        SyncInspectorGuard, SyncInspectorHook, SyncOptimisticSettlement, SyncSettlementCallbacks,
+        SyncWireFrameAdapter, SyncWireSession, SyncWireSessionOptions, ThreadSyncAdapter,
+        ThreadSyncBridge, ThreadSyncBridgeOptions, attach_sync_devtools_recorder,
         attach_sync_inspector, create_sync_collection_sync_bridge, create_sync_wire_session,
         create_thread_sync_bridge, create_thread_sync_bridge_with, from_sync_external_source,
         from_sync_external_source_with_eq, register_sync_hydratable, sync_dehydrate,

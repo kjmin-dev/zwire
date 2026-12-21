@@ -2,23 +2,174 @@ import { NODE_HEIGHT, NODE_WIDTH, layoutGraph } from './layout.ts';
 import { panelStyles } from './styles.ts';
 import type { DevtoolsEvent, DevtoolsHandle, GraphNode } from './index.ts';
 
-function preview(value: unknown): string {
-  // Avoid walking arbitrary application objects, invoking getters or calling toJSON.
+const MAX_PREVIEW_DEPTH = 2;
+const MAX_PREVIEW_ITEMS = 8;
+
+function isPrimitive(value: unknown): value is string | number | boolean | null {
+  return (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  );
+}
+
+function parseEditedValue(
+  raw: string,
+  current: string | number | boolean | null,
+): {
+  ok: boolean;
+  value: string | number | boolean | null;
+} {
+  if (typeof current === 'boolean') {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'true') return { ok: true, value: true };
+    if (normalized === 'false') return { ok: true, value: false };
+    return { ok: false, value: current };
+  }
+  if (typeof current === 'number') {
+    const n = Number(raw.trim());
+    if (raw.trim() === '' || Number.isNaN(n)) return { ok: false, value: current };
+    return { ok: true, value: n };
+  }
+  if (current === null) {
+    return { ok: true, value: raw === 'null' ? null : raw };
+  }
+  return { ok: true, value: raw };
+}
+
+function previewSafe(value: unknown, depth: number, seen: WeakSet<object>): string {
+  // Inspect only own enumerable data properties; never invoke getters or toJSON().
   if (value === null) return 'null';
-  if (typeof value === 'object') return '[object]';
   if (typeof value === 'function') return '[function]';
   if (typeof value === 'string')
     return JSON.stringify(value.slice(0, 200)) + (value.length > 200 ? '…' : '');
   if (typeof value === 'bigint') return value.toString() + 'n';
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'symbol')
     return value.toString();
-  return 'undefined';
+  if (typeof value !== 'object') return 'undefined';
+
+  if (seen.has(value)) return '[Circular]';
+  if (value instanceof Date)
+    return `Date(${Number.isNaN(value.getTime()) ? 'Invalid' : value.toISOString()})`;
+  if (value instanceof RegExp) return value.toString();
+  if (value instanceof Map) return `Map(${value.size})`;
+  if (value instanceof Set) return `Set(${value.size})`;
+  if (value instanceof Error) {
+    const msgDesc = Object.getOwnPropertyDescriptor(value, 'message');
+    const msg =
+      msgDesc && 'value' in msgDesc && typeof msgDesc.value === 'string' ? msgDesc.value : '';
+    return msg ? `${value.name}: ${msg}` : value.name;
+  }
+
+  if (depth >= MAX_PREVIEW_DEPTH) {
+    return Array.isArray(value) ? `[Array(${value.length})]` : '{…}';
+  }
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const len = value.length;
+      const shown = Math.min(len, MAX_PREVIEW_ITEMS);
+      const parts: string[] = [];
+      for (let i = 0; i < shown; i++) {
+        const desc = Object.getOwnPropertyDescriptor(value, i);
+        if (!desc) parts.push('<empty>');
+        else if ('value' in desc) parts.push(previewSafe(desc.value, depth + 1, seen));
+        else parts.push('[getter]');
+      }
+      if (len > shown) parts.push(`… +${len - shown}`);
+      return `[${parts.join(', ')}]`;
+    }
+    const keys = Object.keys(value);
+    const shown = Math.min(keys.length, MAX_PREVIEW_ITEMS);
+    const parts: string[] = [];
+    for (let i = 0; i < shown; i++) {
+      const key = keys[i]!;
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (!desc) continue;
+      if ('value' in desc) parts.push(`${key}: ${previewSafe(desc.value, depth + 1, seen)}`);
+      else parts.push(`${key}: [getter]`);
+    }
+    if (keys.length > shown) parts.push(`… +${keys.length - shown}`);
+    return `{${parts.join(', ')}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function preview(value: unknown): string {
+  return previewSafe(value, 0, new WeakSet<object>());
+}
+
+function structuredPreview(value: object, depth = 0, seen = new WeakSet<object>()): string {
+  const indent = '  '.repeat(depth);
+  const childIndent = '  '.repeat(depth + 1);
+  if (seen.has(value)) return '[Circular]';
+  if (depth >= MAX_PREVIEW_DEPTH) return previewSafe(value, depth, seen);
+  if (
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof Error
+  ) {
+    return previewSafe(value, depth, seen);
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      if (value.length === 0) return '[]';
+      const shown = Math.min(value.length, MAX_PREVIEW_ITEMS);
+      const lines: string[] = ['['];
+      for (let i = 0; i < shown; i++) {
+        const desc = Object.getOwnPropertyDescriptor(value, i);
+        const entry = !desc
+          ? '<empty>'
+          : 'value' in desc
+            ? desc.value !== null && typeof desc.value === 'object'
+              ? structuredPreview(desc.value, depth + 1, seen)
+              : previewSafe(desc.value, depth + 1, seen)
+            : '[getter]';
+        lines.push(`${childIndent}${entry}${i < shown - 1 || value.length > shown ? ',' : ''}`);
+      }
+      if (value.length > shown) lines.push(`${childIndent}… +${value.length - shown}`);
+      lines.push(`${indent}]`);
+      return lines.join('\n');
+    }
+    const keys = Object.keys(value);
+    if (keys.length === 0) return '{}';
+    const shown = Math.min(keys.length, MAX_PREVIEW_ITEMS);
+    const lines: string[] = ['{'];
+    for (let i = 0; i < shown; i++) {
+      const key = keys[i]!;
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (!desc) continue;
+      const entry =
+        'value' in desc
+          ? desc.value !== null && typeof desc.value === 'object'
+            ? structuredPreview(desc.value, depth + 1, seen)
+            : previewSafe(desc.value, depth + 1, seen)
+          : '[getter]';
+      lines.push(
+        `${childIndent}${key}: ${entry}${i < shown - 1 || keys.length > shown ? ',' : ''}`,
+      );
+    }
+    if (keys.length > shown) lines.push(`${childIndent}… +${keys.length - shown}`);
+    lines.push(`${indent}}`);
+    return lines.join('\n');
+  } finally {
+    seen.delete(value);
+  }
 }
 
 function describe(event: DevtoolsEvent, includeValues: boolean): string {
   switch (event.type) {
     case 'write':
+    case 'storeWrite':
       return 'prev' in event ? preview(event.prev) + ' → ' + preview(event.next) : 'Value hidden';
+    case 'optimisticLayer':
+      return `layer #${event.layerId} · ${event.phase}`;
     case 'compute':
       return event.durationMs.toFixed(3) + ' ms · ' + (event.changed ? 'changed' : 'unchanged');
     case 'flush':
@@ -48,6 +199,7 @@ export function createPanel(
   container: HTMLElement,
   recorder: DevtoolsHandle,
   includeValues: boolean,
+  setAtomValue?: (nodeId: number, value: unknown) => boolean,
 ): PanelView {
   const doc = container.ownerDocument;
   const win = doc.defaultView;
@@ -77,6 +229,9 @@ export function createPanel(
   let disposed = false;
   let frame: number | undefined;
   let selected: number | undefined;
+  let query = '';
+  let zoom = 1;
+  let canvasEl: HTMLElement | undefined;
   let nodes = new Map<number, GraphNode>();
   let events: readonly DevtoolsEvent[] = [];
   const header = el('header');
@@ -84,6 +239,26 @@ export function createPanel(
   const status = el('span', 'live', 'Live');
   title.append(el('span', 'logo', '⌁'), el('span', '', 'zwire DevTools'), status);
   const controls = el('div', 'controls');
+  function copyText(btn: HTMLButtonElement, label: string, getText: () => string): void {
+    const text = getText();
+    const clip = win?.navigator?.clipboard;
+    if (!clip || typeof clip.writeText !== 'function') return;
+    void (async () => {
+      try {
+        await clip.writeText(text);
+        btn.textContent = 'Copied';
+        win?.setTimeout(() => {
+          if (!disposed) btn.textContent = label;
+        }, 1200);
+      } catch {
+        btn.textContent = 'Copy failed';
+      }
+    })();
+  }
+  const copyMermaid = button('Copy Mermaid', () =>
+    copyText(copyMermaid, 'Copy Mermaid', () => recorder.toMermaid()),
+  );
+  const copyDot = button('Copy DOT', () => copyText(copyDot, 'Copy DOT', () => recorder.toDot()));
   const pause = button('Pause', () => {
     paused = !paused;
     pause.textContent = paused ? 'Resume' : 'Pause';
@@ -92,12 +267,38 @@ export function createPanel(
     if (!paused) refresh();
   });
   pause.title = 'Freeze the view while recording continues';
-  controls.append(pause, button('Refresh', refresh));
+  controls.append(copyMermaid, copyDot, pause, button('Refresh', refresh));
   header.append(title, controls);
 
   const graphBar = el('div', 'bar');
+  const graphLeft = el('div', 'controls');
   const graphCount = el('span', 'count');
-  graphBar.append(el('span', 'title', 'Dependency graph'), graphCount);
+  graphLeft.append(el('span', 'title', 'Dependency graph'), graphCount);
+  const graphTools = el('div', 'controls');
+  const search = el('input', 'search');
+  search.type = 'search';
+  search.placeholder = 'Filter nodes…';
+  search.setAttribute('aria-label', 'Search nodes');
+  search.addEventListener('input', () => {
+    query = search.value.trim().toLowerCase();
+    applyGraphFilters();
+  });
+  const zoomReset = button('100%', () => setZoom(1));
+  zoomReset.setAttribute('aria-label', 'Reset zoom');
+  const zoomOut = button('−', () => setZoom(zoom - 0.25));
+  zoomOut.setAttribute('aria-label', 'Zoom out');
+  const zoomIn = button('+', () => setZoom(zoom + 0.25));
+  zoomIn.setAttribute('aria-label', 'Zoom in');
+  function setZoom(next: number): void {
+    zoom = Math.min(2, Math.max(0.5, Math.round(next * 4) / 4));
+    zoomReset.textContent = `${Math.round(zoom * 100)}%`;
+    if (canvasEl) {
+      canvasEl.style.transform = zoom === 1 ? '' : `scale(${zoom})`;
+      canvasEl.style.transformOrigin = '0 0';
+    }
+  }
+  graphTools.append(search, zoomOut, zoomReset, zoomIn);
+  graphBar.append(graphLeft, graphTools);
   const workspace = el('div', 'workspace');
   const viewport = el('div', 'viewport');
   viewport.tabIndex = 0;
@@ -114,7 +315,15 @@ export function createPanel(
   const filters = el('div', 'controls');
   const kind = el('select');
   kind.setAttribute('aria-label', 'Event type');
-  for (const type of ['All events', 'write', 'compute', 'flush', 'error']) {
+  for (const type of [
+    'All events',
+    'write',
+    'storeWrite',
+    'optimisticLayer',
+    'compute',
+    'flush',
+    'error',
+  ]) {
     const option = el('option', '', type[0]!.toUpperCase() + type.slice(1));
     option.value = type;
     kind.append(option);
@@ -175,7 +384,14 @@ export function createPanel(
       bin.setAttribute('aria-label', 'Inspect ' + bin.title);
       bin.replaceChildren();
       if (!group.length) return;
-      const counts = { write: 0, compute: 0, flush: 0, error: 0 };
+      const counts: Record<DevtoolsEvent['type'], number> = {
+        write: 0,
+        storeWrite: 0,
+        optimisticLayer: 0,
+        compute: 0,
+        flush: 0,
+        error: 0,
+      };
       for (const event of group) counts[event.type]++;
       for (const [type, count] of Object.entries(counts)) {
         if (!count) continue;
@@ -211,11 +427,64 @@ export function createPanel(
     field('Inputs', node.dependencies.map((id) => '#' + id).join(', ') || '—');
     field('Subscribers', node.subscribers.map((id) => '#' + id).join(', ') || '—');
     if (node.kind === 'atom') field('Layers', node.optimisticLayers.join(', ') || '—');
+    const extras: HTMLElement[] = [];
+    if ('value' in node && node.value !== null && typeof node.value === 'object') {
+      const details = el('details', 'struct');
+      details.append(
+        el('summary', '', 'Inspect structure'),
+        el('pre', '', structuredPreview(node.value)),
+      );
+      extras.push(details);
+    }
+    if (
+      setAtomValue &&
+      node.kind === 'atom' &&
+      node.state !== 'disposed' &&
+      'value' in node &&
+      isPrimitive(node.value)
+    ) {
+      const currentVal = node.value;
+      const form = el('form', 'editor');
+      const input = el('input');
+      input.type = 'text';
+      input.value = String(currentVal);
+      input.setAttribute('aria-label', 'Edit atom value');
+      const submit = el('button', '', 'Apply');
+      submit.type = 'submit';
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const parsed = parseEditedValue(input.value, currentVal);
+        if (!parsed.ok) return;
+        if (setAtomValue(node.id, parsed.value)) refresh();
+      });
+      form.append(input, submit);
+      extras.push(form);
+    }
     inspector.replaceChildren(
       el('span', 'tag ' + node.kind, node.kind + ' #' + node.id),
       el('h3', '', nameOf(node)),
       fields,
+      ...extras,
     );
+  }
+
+  function matchesQuery(node: GraphNode): boolean {
+    if (!query) return true;
+    const hay = `${node.label ?? ''} ${node.kind} #${node.id}`.toLowerCase();
+    return hay.includes(query);
+  }
+
+  function applyGraphFilters(): void {
+    let matched = 0;
+    for (const node of nodes.values()) {
+      const ok = matchesQuery(node);
+      if (ok) matched++;
+      const card = cards.get(node.id);
+      if (card) card.button.classList.toggle('dimmed', !ok);
+    }
+    graphCount.textContent = query
+      ? `${matched} / ${nodes.size} matched`
+      : nodes.size + (nodes.size === 1 ? ' node' : ' nodes');
   }
 
   function selectNode(id: number, reveal: boolean): void {
@@ -238,11 +507,12 @@ export function createPanel(
   }
 
   function renderGraph(rebuild = true): void {
-    graphCount.textContent = nodes.size + (nodes.size === 1 ? ' node' : ' nodes');
     const current = selected === undefined ? undefined : nodes.get(selected);
     byNode.disabled = !current;
     if (rebuild) cards.clear();
     if (!current) {
+      canvasEl = undefined;
+      graphCount.textContent = nodes.size + (nodes.size === 1 ? ' node' : ' nodes');
       viewport.replaceChildren(el('p', 'empty', 'Waiting for reactive nodes'));
       inspector.replaceChildren();
       byNode.setAttribute('aria-pressed', 'false');
@@ -251,6 +521,7 @@ export function createPanel(
     inspect(current);
     if (!rebuild) {
       for (const node of nodes.values()) updateCard(node);
+      applyGraphFilters();
       return;
     }
     const focused = viewport.contains(root.activeElement)
@@ -260,6 +531,11 @@ export function createPanel(
     const canvas = el('div', 'canvas');
     canvas.style.width = width + 'px';
     canvas.style.height = height + 'px';
+    if (zoom !== 1) {
+      canvas.style.transform = `scale(${zoom})`;
+      canvas.style.transformOrigin = '0 0';
+    }
+    canvasEl = canvas;
     const ns = 'http://www.w3.org/2000/svg';
     const edges = doc.createElementNS(ns, 'svg');
     edges.setAttribute('width', String(width));
@@ -303,6 +579,7 @@ export function createPanel(
       canvas.append(card);
     }
     viewport.replaceChildren(canvas);
+    applyGraphFilters();
     if (focused)
       canvas
         .querySelector<HTMLButtonElement>(`[data-id="${focused}"]`)
@@ -326,11 +603,15 @@ export function createPanel(
         row = node && id !== undefined ? button('', () => selectNode(id, true)) : el('div');
         const subject = node
           ? nameOf(node)
-          : 'nodeId' in event
+          : 'nodeId' in event && event.nodeId !== undefined
             ? event.label || '#' + event.nodeId
-            : event.type === 'error'
-              ? event.source
-              : 'Scope';
+            : event.type === 'optimisticLayer'
+              ? 'Layer #' + event.layerId
+              : event.type === 'storeWrite'
+                ? 'Store'
+                : event.type === 'error'
+                  ? event.source
+                  : 'Scope';
         const time = new Date(event.timestamp).toISOString().slice(11, 23);
         const detail = describe(event, includeValues);
         row.title = subject + ' · ' + detail;
