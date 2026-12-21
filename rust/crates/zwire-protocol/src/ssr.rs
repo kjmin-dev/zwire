@@ -57,8 +57,12 @@ impl WireRegistry {
     }
 
     pub(crate) fn encode(&self, id: NodeId, val: &AnyVal) -> Option<WireValue> {
+        self.encode_ref(id, &**val)
+    }
+
+    pub(crate) fn encode_ref(&self, id: NodeId, val: &dyn Any) -> Option<WireValue> {
         let enc = self.encoders.borrow().get(&id).map(Rc::clone)?;
-        Some(enc(&**val))
+        Some(enc(val))
     }
 
     pub(crate) fn decode(&self, id: NodeId, wire: &WireValue) -> Result<Option<AnyVal>, WireError> {
@@ -276,4 +280,11 @@ pub fn decode_keyed_wire(
 /// Returns `None` if `id` has no registered wire codec.
 pub fn encode_keyed_wire(scope: &Scope, id: NodeId, val: &AnyVal) -> Option<WireValue> {
     WireRegistry::for_scope(scope).encode(id, val)
+}
+
+/// Encodes a borrowed `&dyn Any` atom value using the registered [`WireCodec`] for `id` in `scope`.
+///
+/// Returns `None` if `id` has no registered wire codec.
+pub fn encode_keyed_wire_ref(scope: &Scope, id: NodeId, val: &dyn Any) -> Option<WireValue> {
+    WireRegistry::for_scope(scope).encode_ref(id, val)
 }

@@ -64,7 +64,7 @@ pub use session::{
 };
 pub use ssr::{
     HydratedState, decode_keyed_wire, dehydrate, dehydrate_json, delete_keyed, encode_keyed_wire,
-    hydratable, hydrate, hydrate_json, register_hydratable,
+    encode_keyed_wire_ref, hydratable, hydrate, hydrate_json, register_hydratable,
 };
 pub use sync_bridge::{
     PatchOp, PatchOrigin, StatePatch, SyncAdapter, SyncBridge, SyncBridgeOptions,

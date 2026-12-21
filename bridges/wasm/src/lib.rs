@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
-use zwire::core::internal::find_keyed_atom;
+use zwire::core::internal::{find_keyed_atom, report_error};
 use zwire::prelude::*;
+use zwire::protocol::encode_keyed_wire_ref;
 
 type Listener = Rc<dyn Fn(&[StatePatch])>;
 type CollectionListener = Rc<dyn Fn(&[CollectionPatch])>;
@@ -334,6 +335,12 @@ impl WireScope {
         drain_json_batches(&self.mailbox.collection_outgoing)
     }
 
+    /// Returns a JSON array snapshot of all live reactive graph nodes in the connected Rust scope.
+    #[wasm_bindgen(js_name = inspectGraph)]
+    pub fn inspect_graph(&self) -> String {
+        serialize_graph_nodes(&self.scope.inspect_graph())
+    }
+
     /// Open a rebaseable optimistic layer on the connected Rust scope.
     #[wasm_bindgen(js_name = beginOptimistic)]
     pub fn begin_optimistic(&self) -> WasmOptimisticLayer {
@@ -399,6 +406,74 @@ impl WasmOptimisticLayer {
         };
         self.layer
             .set_raw(id, typed)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Stage a rebaseable functional optimistic update on a registered keyed atom.
+    ///
+    /// On every initial application and authoritative rebase, invokes `updater(prevJson)` in JS
+    /// and decodes the returned JSON string back into the atom's typed value.
+    #[wasm_bindgen(js_name = updateKey)]
+    pub fn update_key(&mut self, key: &str, updater: js_sys::Function) -> Result<(), String> {
+        let Some(id) = find_keyed_atom(&self.scope, key) else {
+            return Err(format!("zwire-wasm: unknown keyed atom '{key}'"));
+        };
+        let weak_scope = self.scope.downgrade();
+        let key_owned = key.to_owned();
+        let func = Rc::new(updater);
+        self.layer
+            .update_raw(
+                id,
+                Rc::new(move |prev_any| {
+                    let Some(sc) = weak_scope.upgrade() else {
+                        return Rc::new(());
+                    };
+                    let Some(prev_wire) = encode_keyed_wire_ref(&sc, id, prev_any) else {
+                        return Rc::new(());
+                    };
+                    let prev_json = prev_wire.to_json();
+                    let next_js = match func.call1(&JsValue::NULL, &JsValue::from_str(&prev_json)) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            report_error(
+                                &sc,
+                                &format!("zwire-wasm: updateKey('{key_owned}') JS callback threw"),
+                                zwire::core::ErrorSource::Effect,
+                            );
+                            return decode_keyed_wire(&sc, &key_owned, &prev_wire)
+                                .ok()
+                                .flatten()
+                                .map_or_else(
+                                    || Rc::new(()) as zwire::core::internal::AnyVal,
+                                    |(_, v)| v,
+                                );
+                        }
+                    };
+                    let next_json = next_js.as_string().unwrap_or(prev_json);
+                    match WireValue::from_json(&next_json)
+                        .ok()
+                        .and_then(|w| decode_keyed_wire(&sc, &key_owned, &w).ok().flatten())
+                    {
+                        Some((_, typed)) => typed,
+                        None => {
+                            report_error(
+                                &sc,
+                                &format!(
+                                    "zwire-wasm: updateKey('{key_owned}') returned invalid JSON"
+                                ),
+                                zwire::core::ErrorSource::Effect,
+                            );
+                            decode_keyed_wire(&sc, &key_owned, &prev_wire)
+                                .ok()
+                                .flatten()
+                                .map_or_else(
+                                    || Rc::new(()) as zwire::core::internal::AnyVal,
+                                    |(_, v)| v,
+                                )
+                        }
+                    }
+                }),
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -486,5 +561,292 @@ impl WasmDraft {
     /// Discard staged writes and close this draft.
     pub fn discard(&mut self) {
         self.draft.discard();
+    }
+}
+
+fn serialize_graph_nodes(nodes: &[GraphNodeInfo]) -> String {
+    let arr: Vec<WireValue> = nodes
+        .iter()
+        .map(|n| {
+            let mut m = BTreeMap::new();
+            m.insert("id".to_owned(), u64::from(n.id.index()).to_wire());
+            let kind = match n.kind {
+                GraphNodeKind::Atom => "atom",
+                GraphNodeKind::Computed => "computed",
+                GraphNodeKind::Effect => "effect",
+                GraphNodeKind::Subscription => "subscription",
+            };
+            m.insert("kind".to_owned(), WireValue::String(kind.to_owned()));
+            if let Some(label) = &n.label {
+                m.insert("label".to_owned(), WireValue::String(label.clone()));
+            }
+            let state = match n.state {
+                GraphNodeState::Clean => "clean",
+                GraphNodeState::Pending => "pending",
+                GraphNodeState::Dirty => "dirty",
+                GraphNodeState::Error => "error",
+                GraphNodeState::Disposed => "disposed",
+            };
+            m.insert("state".to_owned(), WireValue::String(state.to_owned()));
+            m.insert("version".to_owned(), n.version.to_wire());
+            m.insert(
+                "dependencies".to_owned(),
+                WireValue::Array(
+                    n.dependencies
+                        .iter()
+                        .map(|d| u64::from(d.index()).to_wire())
+                        .collect(),
+                ),
+            );
+            m.insert(
+                "subscribers".to_owned(),
+                WireValue::Array(
+                    n.subscribers
+                        .iter()
+                        .map(|s| u64::from(s.index()).to_wire())
+                        .collect(),
+                ),
+            );
+            m.insert(
+                "optimisticLayers".to_owned(),
+                WireValue::Array(
+                    n.optimistic_layers
+                        .iter()
+                        .map(|seq| (*seq).to_wire())
+                        .collect(),
+                ),
+            );
+            WireValue::Object(m)
+        })
+        .collect();
+    WireValue::Array(arr).to_json()
+}
+
+type FrameListener = Rc<dyn Fn(&WireFrame)>;
+
+#[derive(Clone)]
+enum FrameDelivery {
+    Notify(js_sys::Function),
+    Sink(js_sys::Function),
+}
+
+#[derive(Clone, Default)]
+struct FrameMailbox {
+    outgoing: Rc<RefCell<VecDeque<String>>>,
+    incoming: Rc<RefCell<Option<FrameListener>>>,
+    delivery: Rc<RefCell<Option<FrameDelivery>>>,
+}
+
+impl FrameMailbox {
+    fn push_frame(&self, json: String) {
+        let delivery = self.delivery.borrow().clone();
+        if let Some(FrameDelivery::Sink(cb)) = &delivery {
+            let _ = cb.call1(&JsValue::NULL, &JsValue::from_str(&json));
+            return;
+        }
+        {
+            let mut q = self.outgoing.borrow_mut();
+            if q.len() >= MAX_OUTGOING_BATCHES {
+                q.pop_front();
+            }
+            q.push_back(json);
+        }
+        if let Some(FrameDelivery::Notify(cb)) = delivery {
+            let _ = cb.call0(&JsValue::NULL);
+        }
+    }
+}
+
+impl WireFrameAdapter for FrameMailbox {
+    fn send(&self, frame: &WireFrame) {
+        self.push_frame(frame.to_json());
+    }
+
+    fn subscribe(&self, on_frame: Box<dyn Fn(&WireFrame)>) -> zwire::core::CleanupFn {
+        self.incoming.replace(Some(Rc::from(on_frame)));
+        let slot = Rc::clone(&self.incoming);
+        Box::new(move || {
+            slot.take();
+        })
+    }
+}
+
+/// Wire Protocol v5 session bound to a Rust [`Scope`] for bidirectional `WireFrame` exchange
+/// with JavaScript (`createWasmFrameAdapter` / `connectWasmSession`).
+#[wasm_bindgen]
+pub struct WasmWireSession {
+    scope: Scope,
+    mailbox: FrameMailbox,
+    session: Option<WireSession>,
+}
+
+impl WasmWireSession {
+    /// Connects a Rust [`Scope`] as a v5 `Server` session with a bounded [`ReplayLog`].
+    pub fn connect_server(
+        scope: &Scope,
+        peer_id: impl Into<String>,
+        replay_capacity: usize,
+    ) -> Self {
+        Self::connect_with_options(
+            scope,
+            WireSessionOptions::new()
+                .role(WireSessionRole::Server)
+                .peer_id(peer_id)
+                .replay_log(ReplayLog::new(replay_capacity)),
+        )
+    }
+
+    /// Connects a Rust [`Scope`] with custom [`WireSessionOptions`].
+    pub fn connect_with_options(scope: &Scope, options: WireSessionOptions) -> Self {
+        let mailbox = FrameMailbox::default();
+        let session = create_wire_session(scope, mailbox.clone(), options);
+        Self {
+            scope: scope.clone(),
+            mailbox,
+            session: Some(session),
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl WasmWireSession {
+    /// Applies a single inbound v5 `WireFrame` JSON string from JS.
+    #[wasm_bindgen(js_name = applyFrame)]
+    pub fn apply_frame(&self, json: &str) -> Result<(), String> {
+        let frame = WireFrame::from_json(json).map_err(|e| e.to_string())?;
+        let listener = self.mailbox.incoming.borrow().as_ref().cloned();
+        if let Some(deliver) = listener {
+            deliver(&frame);
+        }
+        Ok(())
+    }
+
+    /// Takes the oldest queued outbound v5 `WireFrame` JSON string.
+    #[wasm_bindgen(js_name = takeFrame)]
+    pub fn take_frame(&self) -> Option<String> {
+        self.mailbox.outgoing.borrow_mut().pop_front()
+    }
+
+    /// Drains all queued outbound v5 `WireFrame` JSON strings as a JSON array in one crossing.
+    #[wasm_bindgen(js_name = takeAllFrames)]
+    pub fn take_all_frames(&self) -> Option<String> {
+        drain_json_batches(&self.mailbox.outgoing)
+    }
+
+    /// Delivers new outbound v5 `WireFrame` JSON strings directly to `callback(json)`.
+    #[wasm_bindgen(js_name = setFrameSink)]
+    pub fn set_frame_sink(&self, callback: Option<js_sys::Function>) {
+        self.mailbox
+            .delivery
+            .replace(callback.map(FrameDelivery::Sink));
+    }
+
+    /// Registers or clears a notification callback invoked when outbound v5 frames are queued.
+    #[wasm_bindgen(js_name = setNotify)]
+    pub fn set_notify(&self, callback: Option<js_sys::Function>) {
+        self.mailbox
+            .delivery
+            .replace(callback.map(FrameDelivery::Notify));
+    }
+
+    /// Sends a v5 `hello` handshake frame.
+    pub fn handshake(&self, after_seq: Option<u64>) {
+        if let Some(s) = &self.session {
+            s.handshake(after_seq);
+        }
+    }
+
+    /// Sends an explicit v5 `resume` frame.
+    pub fn resume(&self, after_seq: Option<u64>) {
+        if let Some(s) = &self.session {
+            s.resume(after_seq);
+        }
+    }
+
+    /// Sends a v5 `ping` frame stamped with `now_ms`.
+    pub fn ping(&self, now_ms: u64) {
+        if let Some(s) = &self.session {
+            s.ping(now_ms);
+        }
+    }
+
+    /// Sends a full v5 `snapshot` frame.
+    #[wasm_bindgen(js_name = sendSnapshot)]
+    pub fn send_snapshot(&self) {
+        if let Some(s) = &self.session {
+            s.send_snapshot();
+        }
+    }
+
+    /// Returns the current session state (`"idle"`, `"handshaking"`, `"ready"`, `"resuming"`, `"closed"`).
+    pub fn state(&self) -> String {
+        let st = self
+            .session
+            .as_ref()
+            .map_or(WireSessionState::Closed, WireSession::state);
+        match st {
+            WireSessionState::Idle => "idle",
+            WireSessionState::Handshaking => "handshaking",
+            WireSessionState::Ready => "ready",
+            WireSessionState::Resuming => "resuming",
+            WireSessionState::Closed => "closed",
+        }
+        .to_owned()
+    }
+
+    /// Returns the last contiguously applied LSN as a decimal string (lossless u64).
+    #[wasm_bindgen(js_name = lastAppliedSeq)]
+    pub fn last_applied_seq(&self) -> String {
+        self.session
+            .as_ref()
+            .map_or(0, WireSession::last_applied_seq)
+            .to_string()
+    }
+
+    /// Returns a JSON array snapshot of all live reactive graph nodes in this session's Rust scope.
+    #[wasm_bindgen(js_name = inspectGraph)]
+    pub fn inspect_graph(&self) -> String {
+        serialize_graph_nodes(&self.scope.inspect_graph())
+    }
+
+    /// Disconnects this v5 session and clears queued frames and callbacks.
+    pub fn disconnect(&mut self) {
+        self.session.take();
+        self.mailbox.incoming.take();
+        self.mailbox.outgoing.borrow_mut().clear();
+        self.mailbox.delivery.replace(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zwire::prelude::{AtomOptions, ComputedOptions};
+
+    #[test]
+    fn serialize_graph_nodes_emits_valid_json_with_labels() {
+        let scope = Scope::new();
+        let count = scope.atom_with(1_i64, AtomOptions::new().label("count \"a\""));
+        let doubled = scope.computed_with(
+            move |ctx, _prev| ctx.get(count) * 2,
+            ComputedOptions::new().label("doubled"),
+        );
+        assert_eq!(scope.get(doubled), 2);
+
+        let json = serialize_graph_nodes(&scope.inspect_graph());
+        let parsed = WireValue::from_json(&json).expect("valid json");
+        let WireValue::Array(items) = parsed else {
+            panic!("expected array");
+        };
+        assert!(items.len() >= 2);
+        let has_count = items.iter().any(|v| {
+            matches!(
+                v,
+                WireValue::Object(map)
+                    if map.get("kind") == Some(&WireValue::String("atom".to_owned()))
+                    && map.get("label") == Some(&WireValue::String("count \"a\"".to_owned()))
+            )
+        });
+        assert!(has_count);
     }
 }

@@ -87,7 +87,12 @@ export async function test30ApiFreezeAndSoak(): Promise<void> {
     'createWebSocketAdapter',
     'createWebSocketFrameAdapter',
   ]);
-  assertExports('@zwire/core/protocol/wasm', wasm, ['connectWasm']);
+  assertExports('@zwire/core/protocol/wasm', wasm, [
+    'connectWasm',
+    'connectWasmSession',
+    'createWasmFrameAdapter',
+    'inspectWasmGraph',
+  ]);
   assertExports('@zwire/core/store', store, [
     'createDeepStore',
     'createObjectStore',

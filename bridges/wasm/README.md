@@ -30,13 +30,22 @@ engine.updateMarket();
 // Keyed Rust optimistic layers & STM drafts are also available directly from JS:
 const layer = peer.beginOptimistic();
 layer.setKey('balance', '850');
+// Functional rebase-safe optimistic update:
+layer.updateKey('balance', (prevJson) => String(JSON.parse(prevJson) - 10));
 layer.revert();
 layer.free();
+
+// Inspect the Rust reactive dependency graph as JSON:
+const rustNodes = inspectWasmGraph(peer);
 
 connection.dispose();
 peer.free();
 disposeScope(scope);
 ```
+
+## Wire Protocol v5 Session Bridge (`WasmWireSession`)
+
+Return a `WasmWireSession` from Rust (`WasmWireSession::connect_server(&scope, peer)` or `WasmWireSession::connect_with_options(&scope, options)`) and connect it in TypeScript with `connectWasmSession(scope, peer, options?)` (or `createWasmFrameAdapter(peer, options?)`) from `@zwire/core/protocol/wasm` for full v5 handshake, resume, replay log, heartbeat, and graph inspection (`inspectGraph()`).
 
 ## Delivery and ownership
 
