@@ -734,6 +734,24 @@ impl WireSession {
         retryable: Option<bool>,
         patches: Option<Vec<StatePatch>>,
     ) {
+        self.nack_with_collections(tx_id, code, reason, seq, retryable, patches, None);
+    }
+
+    /// Sends an authoritative `nack` frame for `tx_id` with optional corrective collection patches.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors all optional WireFrame::Nack fields"
+    )]
+    pub fn nack_with_collections(
+        &self,
+        tx_id: impl Into<String>,
+        code: WireErrorCode,
+        reason: Option<String>,
+        seq: Option<u64>,
+        retryable: Option<bool>,
+        patches: Option<Vec<StatePatch>>,
+        collections: Option<Vec<CollectionPatch>>,
+    ) {
         if self.disposed.get() {
             return;
         }
@@ -744,6 +762,7 @@ impl WireSession {
             seq,
             retryable,
             patches,
+            collections,
         };
         self.adapter.send(&frame);
     }
@@ -1459,14 +1478,25 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     patches,
                     collections: col_patches,
                 } => {
-                    let settlement = {
+                    let (settlement, gap_info) = {
                         let mut st = shared.borrow_mut();
-                        if let Some(s) = *seq
-                            && s == st.last_applied_seq.saturating_add(1)
-                        {
-                            st.last_applied_seq = s;
+                        let mut gap: Option<(u64, u64, Option<u64>)> = None;
+                        if let Some(s) = *seq {
+                            let last = st.last_applied_seq;
+                            if s == last.saturating_add(1) {
+                                st.last_applied_seq = s;
+                            } else if s > last.saturating_add(1) {
+                                st.state = WireSessionState::Resuming;
+                                let req = if st.resume_requested_for == Some(last) {
+                                    None
+                                } else {
+                                    st.resume_requested_for = Some(last);
+                                    Some(last)
+                                };
+                                gap = Some((last.saturating_add(1), s, req));
+                            }
                         }
-                        st.pending_settlements.remove(tx_id)
+                        (st.pending_settlements.remove(tx_id), gap)
                     };
                     let ps = patches.as_deref().unwrap_or(&[]);
                     let cs = col_patches.as_deref().unwrap_or(&[]);
@@ -1479,32 +1509,68 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     } else if !ps.is_empty() || !cs.is_empty() {
                         apply_patches_batch(&sc, ps, cs);
                     }
-                    drain_gap(&sc);
+                    if let Some((expected, received, maybe_req)) = gap_info {
+                        if let Some(cb) = &on_gap {
+                            cb(expected, received);
+                        }
+                        if let Some(after_seq) = maybe_req {
+                            adapter.send(&WireFrame::Resume {
+                                after_seq,
+                                session_id: session_id.clone(),
+                            });
+                        }
+                    } else {
+                        drain_gap(&sc);
+                    }
                 }
                 WireFrame::Nack {
                     tx_id,
                     seq,
                     patches,
+                    collections: col_patches,
                     ..
                 } => {
-                    let settlement = {
+                    let (settlement, gap_info) = {
                         let mut st = shared.borrow_mut();
-                        if let Some(s) = *seq
-                            && s == st.last_applied_seq.saturating_add(1)
-                        {
-                            st.last_applied_seq = s;
+                        let mut gap: Option<(u64, u64, Option<u64>)> = None;
+                        if let Some(s) = *seq {
+                            let last = st.last_applied_seq;
+                            if s == last.saturating_add(1) {
+                                st.last_applied_seq = s;
+                            } else if s > last.saturating_add(1) {
+                                st.state = WireSessionState::Resuming;
+                                let req = if st.resume_requested_for == Some(last) {
+                                    None
+                                } else {
+                                    st.resume_requested_for = Some(last);
+                                    Some(last)
+                                };
+                                gap = Some((last.saturating_add(1), s, req));
+                            }
                         }
-                        st.pending_settlements.remove(tx_id)
+                        (st.pending_settlements.remove(tx_id), gap)
                     };
                     if let Some(mut s) = settlement {
                         s.revert();
                     }
-                    if let Some(ps) = patches
-                        && !ps.is_empty()
-                    {
-                        apply_patches_batch(&sc, ps, &[]);
+                    let ps = patches.as_deref().unwrap_or(&[]);
+                    let cs = col_patches.as_deref().unwrap_or(&[]);
+                    if !ps.is_empty() || !cs.is_empty() {
+                        apply_patches_batch(&sc, ps, cs);
                     }
-                    drain_gap(&sc);
+                    if let Some((expected, received, maybe_req)) = gap_info {
+                        if let Some(cb) = &on_gap {
+                            cb(expected, received);
+                        }
+                        if let Some(after_seq) = maybe_req {
+                            adapter.send(&WireFrame::Resume {
+                                after_seq,
+                                session_id: session_id.clone(),
+                            });
+                        }
+                    } else {
+                        drain_gap(&sc);
+                    }
                 }
                 WireFrame::Ping { ts, .. } => {
                     let seq = {

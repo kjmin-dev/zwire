@@ -39,6 +39,21 @@ export interface EventSourceOptions extends NetworkOptions {
   fetch?: typeof globalThis.fetch;
 }
 
+export interface EventSourceFrameOptions {
+  url: string;
+  /** POST endpoint for outbound v5 WireFrame messages. */
+  pushUrl: string;
+  /** Reconnect URI for an SSE event ID. Defaults to the lastEventId query parameter. */
+  resumeUrl?: (url: string, lastEventId: string) => string;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  maxPending?: number;
+  open?: (url: string) => EventSource;
+  fetch?: typeof globalThis.fetch;
+  onReconnect?: () => void;
+  onError?: ErrorReporter;
+}
+
 interface Connection {
   close(): void;
   send(text: string): void | Promise<void>;
@@ -359,6 +374,7 @@ export function createWebSocketFrameAdapter(options: WebSocketFrameOptions): Wir
   let timer: ReturnType<typeof setTimeout> | undefined;
   let ready = false;
   const queue: OutboundFrame[] = [];
+  const reconnectListeners = new Set<() => void>();
 
   function disconnect(): void {
     ++generation;
@@ -418,7 +434,10 @@ export function createWebSocketFrameAdapter(options: WebSocketFrameOptions): Wir
           if (active !== generation) return;
           ready = true;
           if (!queue.length) delay = initial;
-          if (connectedOnce) options.onReconnect?.();
+          if (connectedOnce) {
+            options.onReconnect?.();
+            for (const cb of reconnectListeners) cb();
+          }
           connectedOnce = true;
           drain();
         },
@@ -480,6 +499,12 @@ export function createWebSocketFrameAdapter(options: WebSocketFrameOptions): Wir
         }
       };
     },
+    onReconnect(callback) {
+      reconnectListeners.add(callback);
+      return () => {
+        reconnectListeners.delete(callback);
+      };
+    },
     send(frame) {
       if (!listener) throw new Error('WebSocket frame adapter is detached');
       if (queue.length >= maxPending) throw new RangeError('WebSocket frame adapter queue is full');
@@ -491,6 +516,200 @@ export function createWebSocketFrameAdapter(options: WebSocketFrameOptions): Wir
       return new Promise<void>((resolve, reject) => {
         queue.push({ text, resolve, reject });
         drain();
+      });
+    },
+  };
+}
+
+/** Receives v5 WireFrames over SSE and POSTs outbound WireFrames with backoff retry. */
+export function createEventSourceFrameAdapter(options: EventSourceFrameOptions): WireFrameAdapter {
+  const initial = options.initialDelayMs ?? 250;
+  const maxDelay = options.maxDelayMs ?? 30_000;
+  const maxPending = options.maxPending ?? 256;
+  if (
+    !Number.isFinite(initial) ||
+    initial < 0 ||
+    !Number.isFinite(maxDelay) ||
+    maxDelay < initial ||
+    !Number.isSafeInteger(maxPending) ||
+    maxPending < 1
+  ) {
+    throw new RangeError('Invalid network retry settings');
+  }
+  const fetchFn = options.fetch ?? globalThis.fetch;
+  let delay = initial;
+  let generation = 0;
+  let connectedOnce = false;
+  let lastEventId = '';
+  let listener: ((frame: WireFrame) => void) | undefined;
+  let source: EventSource | undefined;
+  let abort: AbortController | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ready = false;
+  let sending = false;
+  const queue: OutboundFrame[] = [];
+  const reconnectListeners = new Set<() => void>();
+
+  function disconnect(): void {
+    ++generation;
+    ready = sending = false;
+    const prevAbort = abort;
+    const prevSource = source;
+    abort = undefined;
+    source = undefined;
+    prevAbort?.abort();
+    prevSource?.close();
+  }
+
+  function reconnect(): void {
+    disconnect();
+    if (!listener || timer !== undefined) return;
+    const jittered =
+      delay === 0 ? 0 : Math.max(1, Math.round(delay * (0.75 + Math.random() * 0.5)));
+    timer = setTimeout(() => {
+      timer = undefined;
+      connect();
+    }, jittered);
+    (timer as { unref?: () => void }).unref?.();
+    delay = Math.min(maxDelay, Math.max(1, delay * 2));
+  }
+
+  async function drain(): Promise<void> {
+    const item = queue[0];
+    if (!item || !ready || sending || !abort) return;
+    const active = generation;
+    sending = true;
+    try {
+      const response = await fetchFn(options.pushUrl, {
+        method: 'POST',
+        body: item.text,
+        signal: abort.signal,
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (active !== generation) return;
+      if (!response.ok) {
+        const message = `WireFrame POST returned HTTP ${response.status}`;
+        if (
+          response.status >= 400 &&
+          response.status < 500 &&
+          response.status !== 408 &&
+          response.status !== 429
+        ) {
+          throw new PermanentPushError(message);
+        }
+        throw new Error(message);
+      }
+      delay = initial;
+      queue.shift();
+      item.resolve();
+    } catch (error) {
+      if (active !== generation) return;
+      if (!(error instanceof PermanentPushError)) {
+        reconnect();
+        report(options.onError, error);
+        return;
+      }
+      queue.shift();
+      item.reject(error);
+    } finally {
+      if (active === generation) {
+        sending = false;
+        void drain();
+      }
+    }
+  }
+
+  function connect(): void {
+    const active = ++generation;
+    try {
+      const url = lastEventId
+        ? (options.resumeUrl ?? resumeUrl)(options.url, lastEventId)
+        : options.url;
+      const es = options.open?.(url) ?? new EventSource(url);
+      const ac = new AbortController();
+      source = es;
+      abort = ac;
+      const { signal } = ac;
+      es.addEventListener(
+        'open',
+        () => {
+          if (active !== generation) return;
+          ready = true;
+          if (!queue.length) delay = initial;
+          if (connectedOnce) {
+            options.onReconnect?.();
+            for (const cb of reconnectListeners) cb();
+          }
+          connectedOnce = true;
+          void drain();
+        },
+        { signal },
+      );
+      es.addEventListener(
+        'error',
+        () => {
+          if (active === generation) reconnect();
+        },
+        { signal },
+      );
+      es.addEventListener(
+        'message',
+        (event: MessageEvent<unknown>) => {
+          if (active !== generation) return;
+          try {
+            if (typeof event.data !== 'string') {
+              throw new TypeError('Expected WireFrame JSON text');
+            }
+            const frame = decodeFrame(event.data);
+            if (event.lastEventId) lastEventId = event.lastEventId;
+            listener?.(frame);
+          } catch (error) {
+            report(options.onError, error);
+          }
+        },
+        { signal },
+      );
+    } catch (error) {
+      reconnect();
+      report(options.onError, error);
+    }
+  }
+
+  return {
+    subscribe(onFrame) {
+      if (listener) throw new Error('EventSource frame adapter already subscribed');
+      listener = onFrame;
+      connect();
+      let subscribed = true;
+      return () => {
+        if (!subscribed) return;
+        subscribed = false;
+        listener = undefined;
+        clearTimeout(timer);
+        timer = undefined;
+        disconnect();
+        delay = initial;
+        connectedOnce = false;
+        for (const item of queue.splice(0)) {
+          item.reject(new Error('EventSource frame adapter detached'));
+        }
+      };
+    },
+    onReconnect(callback) {
+      reconnectListeners.add(callback);
+      return () => {
+        reconnectListeners.delete(callback);
+      };
+    },
+    send(frame) {
+      if (!listener) throw new Error('EventSource frame adapter is detached');
+      if (queue.length >= maxPending) {
+        throw new RangeError('EventSource frame adapter queue is full');
+      }
+      const text = encodeFrame(frame);
+      return new Promise<void>((resolve, reject) => {
+        queue.push({ text, resolve, reject });
+        void drain();
       });
     },
   };

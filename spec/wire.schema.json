@@ -237,7 +237,8 @@
         "reason": { "type": "string" },
         "seq": { "$ref": "#/$defs/WireSeq" },
         "retryable": { "type": "boolean" },
-        "patches": { "$ref": "#/$defs/StatePatchBatch" }
+        "patches": { "$ref": "#/$defs/StatePatchBatch" },
+        "collections": { "$ref": "#/$defs/CollectionPatchBatch" }
       }
     },
     "PingFrame": {
