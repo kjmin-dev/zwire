@@ -174,6 +174,12 @@ pub fn restore_atom_snapshot(
     scope.restore_atom_snapshot_impl(id, prev_base, prev_base_ver, prev_eff, prev_eff_ver);
 }
 
+/// Returns `true` while a `Draft` interceptor is currently active on `scope`.
+#[inline]
+pub fn has_active_draft(scope: &Scope) -> bool {
+    scope.has_active_draft_impl()
+}
+
 /// Temporarily installs or clears the active [`DraftInterceptor`] on `scope`, restoring the
 /// previous interceptor on exit or panic.
 pub fn with_draft<R>(

@@ -22,9 +22,12 @@ use core::marker::PhantomData;
 use std::sync::{PoisonError, RwLock};
 
 use zwire_collections::{AcceptAll, ItemFilter, KeyedCollection, TopKViewId};
-use zwire_core::{SyncAtom, SyncScope, SyncSignal, WeakSyncScope};
+use zwire_core::{SyncAtom, SyncCleanupFn, SyncComputed, SyncScope, SyncSignal, WeakSyncScope};
 
+use crate::CollectionChange;
 use crate::sync_top_k::{DirtyView, TopKView};
+
+type SyncPureChangeListener<T, K> = (u64, Arc<dyn Fn(&[CollectionChange<T, K>]) + Send + Sync>);
 
 type ArcIdFn<T, K> = Box<dyn Fn(&Arc<T>) -> K + Send + Sync>;
 type ArcSkFn<T, S> = Box<dyn Fn(&Arc<T>) -> S + Send + Sync>;
@@ -41,6 +44,8 @@ where
     index: SyncPureIndex<T, K, S>,
     views: Vec<Arc<TopKView<T>>>,
     cached_top_k: BTreeMap<usize, SyncAtom<Vec<T>>>,
+    revision: Option<SyncAtom<u64>>,
+    change_listeners: Vec<SyncPureChangeListener<T, K>>,
 }
 
 struct SyncPureInner<T, K, S>
@@ -173,6 +178,8 @@ where
                     index,
                     views: Vec::new(),
                     cached_top_k: BTreeMap::new(),
+                    revision: None,
+                    change_listeners: Vec::new(),
                 }),
             }),
             _marker: PhantomData,
@@ -251,12 +258,239 @@ where
             .collect()
     }
 
+    /// Returns a cloned snapshot of the sorted window `[offset, offset + limit)`.
+    #[inline]
+    pub fn get_range(&self, offset: usize, limit: usize) -> Vec<T> {
+        let state = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        state
+            .index
+            .range_refs(offset, limit)
+            .into_iter()
+            .map(|r| (**r).clone())
+            .collect()
+    }
+
+    fn rev_atom(&self) -> SyncAtom<u64> {
+        {
+            let state = self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(atom) = state.revision {
+                return atom;
+            }
+        }
+        let ver = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .index
+            .version();
+        let candidate = self.scope.atom(ver);
+        let existing = {
+            let mut state = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev) = state.revision {
+                Some(prev)
+            } else {
+                state.revision = Some(candidate);
+                None
+            }
+        };
+        if let Some(prev) = existing {
+            let _ = self.scope.dispose(candidate);
+            prev
+        } else {
+            candidate
+        }
+    }
+
+    /// Subscribes to local row mutations (`Upsert`, `Delete`, `Clear`) invoked outside locks.
+    pub fn subscribe_changes(
+        &self,
+        listener: impl Fn(&[CollectionChange<T, K>]) + Send + Sync + 'static,
+    ) -> SyncCleanupFn {
+        let token = self.scope.extension_token();
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .change_listeners
+            .push((token, Arc::new(listener)));
+        let weak = Arc::downgrade(&self.inner);
+        Box::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner
+                    .state
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .change_listeners
+                    .retain(|(id, _)| *id != token);
+            }
+        })
+    }
+
+    fn emit_changes(&self, changes: &[CollectionChange<T, K>]) {
+        if changes.is_empty() {
+            return;
+        }
+        let listeners: Vec<_> = {
+            let state = self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.change_listeners.is_empty() {
+                return;
+            }
+            state
+                .change_listeners
+                .iter()
+                .map(|(_, cb)| Arc::clone(cb))
+                .collect()
+        };
+        for cb in listeners {
+            cb(changes);
+        }
+    }
+
+    /// Reactive sorted window signal `[offset, offset + limit)`.
+    pub fn range_signal(&self, offset: usize, limit: usize) -> SyncComputed<Vec<T>> {
+        let rev = self.rev_atom();
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(rev);
+            let state = inner.state.read().unwrap_or_else(PoisonError::into_inner);
+            state
+                .index
+                .range_refs(offset, limit)
+                .into_iter()
+                .map(|r| (**r).clone())
+                .collect()
+        })
+    }
+
+    /// Reactive per-key row signal (`Option<T>`).
+    pub fn get_signal(&self, id: K) -> SyncComputed<Option<T>> {
+        let rev = self.rev_atom();
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .get(&id)
+                .map(|r| (**r).clone())
+        })
+    }
+
+    /// Reactive per-key membership signal.
+    pub fn has_signal(&self, id: K) -> SyncComputed<bool> {
+        let rev = self.rev_atom();
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .contains_key(&id)
+        })
+    }
+
+    /// Reactive total row count signal.
+    pub fn len_signal(&self) -> SyncComputed<usize> {
+        let rev = self.rev_atom();
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .len()
+        })
+    }
+
+    /// Reactive indexed (filter-passing) row count signal.
+    pub fn indexed_len_signal(&self) -> SyncComputed<usize> {
+        let rev = self.rev_atom();
+        let inner = Arc::clone(&self.inner);
+        self.scope.computed(move |cx| {
+            let _ = cx.get(rev);
+            inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .index
+                .indexed_len()
+        })
+    }
+
+    /// Derives a reactive aggregate value over all indexed rows.
+    pub fn aggregate_signal<R>(
+        &self,
+        reducer: impl Fn(&[T]) -> R + Send + Sync + 'static,
+    ) -> SyncComputed<R>
+    where
+        R: PartialEq + Send + Sync + 'static,
+    {
+        let rows = self.range_signal(0, usize::MAX);
+        self.scope
+            .computed(move |cx| cx.with(rows, |slice| reducer(slice)))
+    }
+
+    /// Groups all indexed rows by `key_of` in collection sort order.
+    pub fn group_by_signal<G>(
+        &self,
+        key_of: impl Fn(&T) -> G + Send + Sync + 'static,
+    ) -> SyncComputed<BTreeMap<G, Vec<T>>>
+    where
+        G: Ord + Send + Sync + 'static,
+    {
+        let rows = self.range_signal(0, usize::MAX);
+        self.scope.computed(move |cx| {
+            cx.with(rows, |slice| {
+                let mut map: BTreeMap<G, Vec<T>> = BTreeMap::new();
+                for item in slice {
+                    map.entry(key_of(item)).or_default().push(item.clone());
+                }
+                map
+            })
+        })
+    }
+
     /// Inserts or replaces an item and incrementally updates any affected watched Top-K signals.
     pub fn upsert(&self, item: T) {
+        let arc = Arc::new(item);
+        let item_for_change = Arc::clone(&arc);
         self.mutate(|index| {
-            index.upsert(Arc::new(item));
+            index.upsert(arc);
             Some(())
         });
+        if !self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .change_listeners
+            .is_empty()
+        {
+            self.emit_changes(&[CollectionChange::Upsert((*item_for_change).clone())]);
+        }
     }
 
     /// Inserts or replaces a batch of items and updates any affected watched Top-K signals.
@@ -268,10 +502,26 @@ where
         if batch.is_empty() {
             return;
         }
+        let track = !self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .change_listeners
+            .is_empty();
+        let changes = track.then(|| {
+            batch
+                .iter()
+                .map(|a| CollectionChange::Upsert((**a).clone()))
+                .collect::<Vec<_>>()
+        });
         self.mutate(|index| {
             index.upsert_many(batch);
             Some(())
         });
+        if let Some(c) = changes {
+            self.emit_changes(&c);
+        }
     }
 
     /// Updates a detached snapshot and migrates changed keys. Returns `false` if the
@@ -282,36 +532,71 @@ where
         };
         let next = Arc::new(f(&original));
         let next_id = (self.id)(&next);
-        self.mutate(|index| {
-            if !index.get(id).is_some_and(|cur| Arc::ptr_eq(cur, &original)) {
-                return None;
+        let next_for_change = Arc::clone(&next);
+        let updated = self
+            .mutate(|index| {
+                if !index.get(id).is_some_and(|cur| Arc::ptr_eq(cur, &original)) {
+                    return None;
+                }
+                // The displaced row is returned so its payload drops after the lock is released.
+                let displaced = if &next_id == id {
+                    None
+                } else {
+                    index.delete(id)
+                };
+                index.upsert(next);
+                Some(displaced)
+            })
+            .is_some();
+        if updated
+            && !self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .change_listeners
+                .is_empty()
+        {
+            let mut changes = Vec::new();
+            if &next_id != id {
+                changes.push(CollectionChange::Delete(id.clone()));
             }
-            // The displaced row is returned so its payload drops after the lock is released.
-            let displaced = if &next_id == id {
-                None
-            } else {
-                index.delete(id)
-            };
-            index.upsert(next);
-            Some(displaced)
-        })
-        .is_some()
+            changes.push(CollectionChange::Upsert((*next_for_change).clone()));
+            self.emit_changes(&changes);
+        }
+        updated
     }
 
     /// Deletes an item by key, returning the removed `Arc<T>` payload if present.
     pub fn delete(&self, id: &K) -> Option<Arc<T>> {
-        self.mutate(|index| index.delete(id))
+        let removed = self.mutate(|index| index.delete(id))?;
+        if !self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .change_listeners
+            .is_empty()
+        {
+            self.emit_changes(&[CollectionChange::Delete(id.clone())]);
+        }
+        Some(removed)
     }
 
     /// Removes all items from the collection.
     pub fn clear(&self) {
-        self.mutate(|index| {
-            if index.is_empty() {
-                return None;
-            }
-            index.clear();
-            Some(())
-        });
+        let changed = self
+            .mutate(|index| {
+                if index.is_empty() {
+                    return None;
+                }
+                index.clear();
+                Some(())
+            })
+            .is_some();
+        if changed {
+            self.emit_changes(&[CollectionChange::Clear]);
+        }
     }
 
     /// Creates (or returns a cached live) first-class reactive [`SyncSignal<Vec<T>>`] tracking
@@ -450,19 +735,107 @@ where
         &self,
         mutate: impl FnOnce(&mut SyncPureIndex<T, K, S>) -> Option<R>,
     ) -> Option<R> {
-        let (out, dirty) = {
+        let (out, dirty, rev_update) = {
             let mut state = self
                 .inner
                 .state
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             let out = mutate(&mut state.index)?;
-            (out, collect_dirty_watched(&mut state))
+            let rev_update = state.revision.map(|atom| (atom, state.index.version()));
+            (out, collect_dirty_watched(&mut state), rev_update)
         };
         for (view, version, rows) in dirty {
             view.publish(&self.scope, version, rows, false);
         }
+        if let Some((atom, ver)) = rev_update {
+            self.scope.set(atom, ver);
+        }
         Some(out)
+    }
+}
+
+#[cfg(feature = "protocol")]
+impl<T, K, S, IdFn, SkFn, Flt> zwire_protocol::SyncCollectionBridgeTarget
+    for SyncPureReactiveCollection<T, K, S, IdFn, SkFn, Flt>
+where
+    T: zwire_protocol::WireCodec + Clone + PartialEq + Send + Sync + 'static,
+    K: zwire_protocol::WireCodec + Ord + Clone + Send + Sync + 'static,
+    S: Ord + Copy + Send + Sync + 'static,
+    IdFn: Fn(&T) -> K + Send + Sync + 'static,
+    SkFn: Fn(&T) -> S + Send + Sync + 'static,
+    Flt: ItemFilter<T> + Send + Sync + 'static,
+{
+    fn apply_patch(
+        &self,
+        patch: &zwire_protocol::CollectionPatch,
+    ) -> Result<(), zwire_protocol::WireError> {
+        match patch.op {
+            zwire_protocol::CollectionPatchOp::Upsert => {
+                let wire = patch
+                    .item
+                    .as_ref()
+                    .ok_or(zwire_protocol::WireError::MissingField("item"))?;
+                self.upsert(T::from_wire(wire)?);
+                Ok(())
+            }
+            zwire_protocol::CollectionPatchOp::Delete => {
+                let wire = patch
+                    .id
+                    .as_ref()
+                    .ok_or(zwire_protocol::WireError::MissingField("id"))?;
+                let id = K::from_wire(wire)?;
+                drop(self.delete(&id));
+                Ok(())
+            }
+            zwire_protocol::CollectionPatchOp::Clear => {
+                self.clear();
+                Ok(())
+            }
+        }
+    }
+
+    fn subscribe_changes(
+        &self,
+        listener: Arc<dyn Fn(&[zwire_protocol::CollectionWireDelta]) + Send + Sync>,
+    ) -> SyncCleanupFn {
+        let get_id = Arc::clone(&self.id);
+        Self::subscribe_changes(self, move |changes| {
+            let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
+                .iter()
+                .map(|c| match c {
+                    CollectionChange::Upsert(item) => zwire_protocol::CollectionWireDelta::Upsert {
+                        id: get_id(item).to_wire(),
+                        item: item.to_wire(),
+                    },
+                    CollectionChange::Delete(id) => {
+                        zwire_protocol::CollectionWireDelta::Delete(id.to_wire())
+                    }
+                    CollectionChange::Clear => zwire_protocol::CollectionWireDelta::Clear,
+                })
+                .collect();
+            listener(&wire_deltas);
+        })
+    }
+
+    fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
+        self.get_range(0, usize::MAX)
+            .into_iter()
+            .map(|item| item.to_wire())
+            .collect()
+    }
+
+    fn replace_snapshot(
+        &self,
+        rows: &[zwire_protocol::WireValue],
+    ) -> Result<(), zwire_protocol::WireError> {
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            items.push(T::from_wire(row)?);
+        }
+        self.clear();
+        self.upsert_many(items);
+        Ok(())
     }
 }
 

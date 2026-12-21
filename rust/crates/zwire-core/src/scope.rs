@@ -4568,6 +4568,10 @@ impl Scope {
         }
     }
 
+    pub(crate) fn has_active_draft_impl(&self) -> bool {
+        self.inner.borrow().draft.is_some()
+    }
+
     pub(crate) fn with_draft_impl<R>(
         &self,
         draft: Option<Rc<dyn DraftInterceptor>>,

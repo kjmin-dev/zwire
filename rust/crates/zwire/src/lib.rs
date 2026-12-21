@@ -59,6 +59,8 @@ pub use sync_reactive_collection::SyncReactiveCollection;
 
 #[cfg(all(feature = "tx", feature = "collections"))]
 mod transactional_collection;
+#[cfg(all(feature = "sync", feature = "tx", feature = "collections"))]
+pub use transactional_collection::SyncTransactionalCollection;
 #[cfg(all(feature = "tx", feature = "collections"))]
 pub use transactional_collection::{RowEdit, TransactionalCollection};
 
@@ -66,8 +68,12 @@ pub use transactional_collection::{RowEdit, TransactionalCollection};
 mod protocol_bridge;
 #[cfg(all(feature = "core", feature = "protocol"))]
 pub use protocol_bridge::apply_map_store_patch;
+#[cfg(all(feature = "sync", feature = "protocol"))]
+pub use protocol_bridge::apply_sync_map_store_patch;
 #[cfg(all(feature = "tx", feature = "protocol"))]
 pub use protocol_bridge::bind_optimistic_layer;
+#[cfg(all(feature = "sync", feature = "tx", feature = "protocol"))]
+pub use protocol_bridge::bind_sync_optimistic_layer;
 
 /// Convenient re-exports of the most commonly used `zwire` primitives.
 pub mod prelude {
@@ -75,12 +81,18 @@ pub mod prelude {
     pub use crate::ReactiveStore;
     #[cfg(all(feature = "derive", feature = "sync"))]
     pub use crate::SyncReactiveStore;
+    #[cfg(all(feature = "sync", feature = "tx", feature = "collections"))]
+    pub use crate::SyncTransactionalCollection;
     #[cfg(all(feature = "tx", feature = "collections"))]
     pub use crate::TransactionalCollection;
     #[cfg(all(feature = "core", feature = "protocol"))]
     pub use crate::apply_map_store_patch;
+    #[cfg(all(feature = "sync", feature = "protocol"))]
+    pub use crate::apply_sync_map_store_patch;
     #[cfg(all(feature = "tx", feature = "protocol"))]
     pub use crate::bind_optimistic_layer;
+    #[cfg(all(feature = "sync", feature = "tx", feature = "protocol"))]
+    pub use crate::bind_sync_optimistic_layer;
     #[cfg(feature = "collections")]
     pub use crate::collections::{AcceptAll, Collection, KeyedCollection, TopKViewId};
     #[cfg(feature = "core")]
@@ -112,14 +124,21 @@ pub mod prelude {
     };
     #[cfg(all(feature = "protocol", feature = "sync"))]
     pub use crate::protocol::{
-        SyncCollectionBridgeTarget, SyncExternalSource, SyncInspectorGuard, SyncInspectorHook,
-        ThreadSyncAdapter, ThreadSyncBridge, ThreadSyncBridgeOptions, attach_sync_inspector,
+        SyncCollectionBridgeTarget, SyncCollectionSyncAdapter, SyncCollectionSyncBridge,
+        SyncCollectionSyncBridgeOptions, SyncExternalSource, SyncInspectorGuard, SyncInspectorHook,
+        SyncOptimisticSettlement, SyncSettlementCallbacks, SyncWireFrameAdapter, SyncWireSession,
+        SyncWireSessionOptions, ThreadSyncAdapter, ThreadSyncBridge, ThreadSyncBridgeOptions,
+        attach_sync_inspector, create_sync_collection_sync_bridge, create_sync_wire_session,
         create_thread_sync_bridge, create_thread_sync_bridge_with, from_sync_external_source,
         from_sync_external_source_with_eq, register_sync_hydratable, sync_dehydrate,
         sync_dehydrate_json, sync_delete_keyed, sync_hydratable, sync_hydrate, sync_hydrate_json,
     };
+    #[cfg(feature = "sync")]
+    pub use crate::resource::SyncResource;
     #[cfg(feature = "core")]
     pub use crate::resource::{Resource, ResourceState};
+    #[cfg(feature = "sync")]
+    pub use crate::store::SyncMapStore;
     #[cfg(feature = "core")]
     pub use crate::store::{MapStore, MapStoreChange, projection};
     #[cfg(feature = "tx")]

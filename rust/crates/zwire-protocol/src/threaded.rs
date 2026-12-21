@@ -1,6 +1,9 @@
 //! Thread-safe protocol adapters backed by per-scope registries and atomic publication.
-use crate::sync_bridge::{MAX_SENT_TX_IDS, PatchOp, accept_transactions};
-use crate::{HydratedState, JsonError, PatchOrigin, StatePatch, WireCodec, WireError, WireValue};
+use crate::sync_bridge::{
+    MAX_SENT_TX_IDS, PatchOp, PendingLocalPatch, accept_transactions, diff_object_into_pending,
+    materialize_pending_patches,
+};
+use crate::{HydratedState, JsonError, StatePatch, WireCodec, WireError, WireValue};
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -54,6 +57,71 @@ pub fn sync_delete_keyed(scope: &SyncScope, key: &str) {
 
 fn registry(scope: &SyncScope) -> Arc<Mutex<Registry>> {
     scope.extension(Mutex::<Registry>::default)
+}
+
+pub(crate) fn sync_encode_committed(
+    scope: &SyncScope,
+    id: NodeId,
+    val: &SyncVal,
+) -> Option<WireValue> {
+    let reg = registry(scope);
+    let codec = lock(&reg).codecs.get(&id).copied()?;
+    Some((codec.encode)(val))
+}
+
+pub(crate) fn apply_remote_sync_state_patches(
+    sc: &SyncScope,
+    batch: &[StatePatch],
+    on_delete: Option<&Arc<dyn Fn(&str) + Send + Sync>>,
+) {
+    let mut sets: Vec<(String, WireValue)> = Vec::new();
+    let mut deletes: Vec<String> = Vec::new();
+    let reg = registry(sc);
+    for patch in batch {
+        match patch.op {
+            PatchOp::Set => sets.push((patch.key.clone(), patch.value.clone())),
+            PatchOp::Delete => {
+                sync_delete_keyed(sc, &patch.key);
+                deletes.push(patch.key.clone());
+            }
+            PatchOp::Fields => {
+                let merged = {
+                    let mut r = lock(&reg);
+                    r.tombstones.remove(&patch.key);
+                    let mut map = if let Some(id) = sc.keyed_atom(&patch.key)
+                        && let Some(codec) = r.codecs.get(&id).copied()
+                        && let Ok(snap) = sc.atom_snapshot(id)
+                    {
+                        match (codec.encode)(snap.committed()) {
+                            WireValue::Object(m) => m,
+                            _ => BTreeMap::new(),
+                        }
+                    } else {
+                        match r.pending.get(&patch.key) {
+                            Some(WireValue::Object(m)) => m.clone(),
+                            _ => BTreeMap::new(),
+                        }
+                    };
+                    for dk in &patch.deletes {
+                        map.remove(dk);
+                    }
+                    for (fk, fv) in &patch.fields {
+                        map.insert(fk.clone(), fv.clone());
+                    }
+                    WireValue::Object(map)
+                };
+                sets.push((patch.key.clone(), merged));
+            }
+        }
+    }
+    if !sets.is_empty() {
+        sync_hydrate_ordered(sc, sets);
+    }
+    if let Some(cb) = on_delete {
+        for key in deletes {
+            cb(&key);
+        }
+    }
 }
 
 fn apply(scope: &SyncScope, values: &[(NodeId, SyncVal)]) {
@@ -324,7 +392,7 @@ struct History {
 
 #[derive(Default)]
 struct Outgoing {
-    pending: HashMap<ThreadId, BTreeMap<String, (NodeId, u64, WireValue)>>,
+    pending: HashMap<ThreadId, BTreeMap<String, (NodeId, u64, PendingLocalPatch)>>,
     ready: VecDeque<Vec<StatePatch>>,
     pushing: bool,
 }
@@ -335,6 +403,7 @@ pub struct ThreadSyncBridgeOptions {
     filter: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     create_tx_id: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     history_size: Option<usize>,
+    field_deltas: bool,
     on_delete: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
@@ -344,6 +413,7 @@ impl fmt::Debug for ThreadSyncBridgeOptions {
             .field("has_filter", &self.filter.is_some())
             .field("has_tx_id_fn", &self.create_tx_id.is_some())
             .field("history_size", &self.history_size)
+            .field("field_deltas", &self.field_deltas)
             .field("has_on_delete", &self.on_delete.is_some())
             .finish_non_exhaustive()
     }
@@ -370,6 +440,12 @@ impl ThreadSyncBridgeOptions {
     /// Sets the bounded sent/received transaction ID ring-buffer size (defaults to 64).
     pub fn history_size(mut self, size: usize) -> Self {
         self.history_size = Some(size.max(1));
+        self
+    }
+
+    /// Enables shallow `op: "fields"` delta emission when object-encoded atoms change.
+    pub const fn field_deltas(mut self, enabled: bool) -> Self {
+        self.field_deltas = enabled;
         self
     }
 
@@ -453,6 +529,7 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
     let disposed = Arc::new(AtomicBool::new(false));
     let token = scope.extension_token();
     let filter = options.filter;
+    let field_deltas = options.field_deltas;
     let on_delete = options.on_delete;
     let history_limit = options.history_size.unwrap_or(MAX_SENT_TX_IDS);
     let mk_tx_id: Arc<dyn Fn() -> String + Send + Sync> =
@@ -478,20 +555,13 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
                     return;
                 };
                 let tx_id = mk_tx_id();
-                let patches: Vec<_> = entries
-                    .into_iter()
-                    .filter_map(|(key, (id, version, value))| {
-                        if scope.keyed_base_version(&key, id) != Some(version) {
-                            return None;
-                        }
-                        Some(StatePatch::set(
-                            key,
-                            value,
-                            PatchOrigin::Local,
-                            tx_id.clone(),
-                        ))
-                    })
-                    .collect();
+                let mut live_entries: BTreeMap<String, PendingLocalPatch> = BTreeMap::new();
+                for (key, (id, version, pending_op)) in entries {
+                    if scope.keyed_base_version(&key, id) == Some(version) {
+                        live_entries.insert(key, pending_op);
+                    }
+                }
+                let patches = materialize_pending_patches(live_entries, &tx_id);
                 if patches.is_empty() {
                     return;
                 }
@@ -558,6 +628,7 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
                 return;
             };
             let value = (codec.encode)(&event.next);
+            let prev_wire = field_deltas.then(|| (codec.encode)(&event.previous));
             {
                 let mut out = lock(&outgoing);
                 let entries = out.pending.entry(thread::current().id()).or_default();
@@ -567,7 +638,22 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
                 {
                     return;
                 }
-                entries.insert(key, (event.target, event.version, value));
+                if let Some(prev_w) = prev_wire {
+                    let mut tmp = BTreeMap::new();
+                    if let Some((_, _, existing)) = entries.remove(&key) {
+                        tmp.insert(key.clone(), existing);
+                    }
+                    if diff_object_into_pending(&mut tmp, key.clone(), &prev_w, &value)
+                        && let Some(op) = tmp.remove(&key)
+                    {
+                        entries.insert(key, (event.target, event.version, op));
+                    }
+                } else {
+                    entries.insert(
+                        key,
+                        (event.target, event.version, PendingLocalPatch::Set(value)),
+                    );
+                }
             }
             sc.after_batch(token, Arc::clone(&flush));
         })
@@ -616,54 +702,7 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
                 }
                 if let Err(payload) =
                     std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                        let mut sets: Vec<(String, WireValue)> = Vec::new();
-                        let mut deletes: Vec<String> = Vec::new();
-                        let reg = registry(&sc);
-                        for patch in batch {
-                            match patch.op {
-                                PatchOp::Set => sets.push((patch.key, patch.value)),
-                                PatchOp::Delete => {
-                                    sync_delete_keyed(&sc, &patch.key);
-                                    deletes.push(patch.key);
-                                }
-                                PatchOp::Fields => {
-                                    let merged = {
-                                        let mut r = lock(&reg);
-                                        r.tombstones.remove(&patch.key);
-                                        let mut map = if let Some(id) = sc.keyed_atom(&patch.key)
-                                            && let Some(codec) = r.codecs.get(&id).copied()
-                                            && let Ok(snap) = sc.atom_snapshot(id)
-                                        {
-                                            match (codec.encode)(snap.committed()) {
-                                                WireValue::Object(m) => m,
-                                                _ => BTreeMap::new(),
-                                            }
-                                        } else {
-                                            match r.pending.get(&patch.key) {
-                                                Some(WireValue::Object(m)) => m.clone(),
-                                                _ => BTreeMap::new(),
-                                            }
-                                        };
-                                        for dk in &patch.deletes {
-                                            map.remove(dk);
-                                        }
-                                        for (fk, fv) in &patch.fields {
-                                            map.insert(fk.clone(), fv.clone());
-                                        }
-                                        WireValue::Object(map)
-                                    };
-                                    sets.push((patch.key, merged));
-                                }
-                            }
-                        }
-                        if !sets.is_empty() {
-                            sync_hydrate_ordered(&sc, sets);
-                        }
-                        if let Some(cb) = &on_delete {
-                            for key in deletes {
-                                cb(&key);
-                            }
-                        }
+                        apply_remote_sync_state_patches(&sc, &batch, on_delete.as_ref());
                     }))
                 {
                     lock(&history).received.retain(|id| !accepted.contains(id));
