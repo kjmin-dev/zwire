@@ -34,10 +34,16 @@ function main(): void {
   }
 
   const svelteDir = path.join(TS_ROOT_DIR, 'packages/adapters/svelte');
-  fs.copyFileSync(
-    path.join(svelteDir, 'src/ScopeProvider.svelte'),
-    path.join(svelteDir, 'dist/ScopeProvider.svelte'),
-  );
+  for (const svelteFile of [
+    'ScopeProvider.svelte',
+    'HydrationBoundary.svelte',
+    'DevtoolsPanel.svelte',
+  ]) {
+    fs.copyFileSync(
+      path.join(svelteDir, 'src', svelteFile),
+      path.join(svelteDir, 'dist', svelteFile),
+    );
+  }
 
   execFileSync(process.execPath, [path.join(TS_ROOT_DIR, 'scripts', 'rewrite-dts-extensions.ts')], {
     cwd: TS_ROOT_DIR,

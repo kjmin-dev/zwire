@@ -523,6 +523,12 @@ try {
     assert.strictEqual(hydratedTitle.get(), 'edited');
     useHydrate({ title: 'two' }, { scope: hydScope });
     assert.strictEqual(hydratedTitle.get(), 'two');
+    // Reactive getter input to useHydrate updates when zwire signal changes
+    const snapAtom = atom<{ title: string } | undefined>({ title: 'three' }, { scope: hydScope });
+    useHydrate(() => snapAtom.get(), { scope: hydScope });
+    assert.strictEqual(hydratedTitle.get(), 'three');
+    snapAtom.set({ title: 'four' });
+    assert.strictEqual(hydratedTitle.get(), 'four');
     useHydrate(undefined, { scope: hydScope });
     disposeScope(hydScope);
 

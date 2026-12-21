@@ -2790,9 +2790,10 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     ...(
       [
         ['tx', 1500, 'tx'],
-        ['collections', 500, 'collections'],
+        ['collections', 800, 'collections'],
         ['resource', 600, 'resource'],
-        ['protocol', 500, 'protocol'],
+        ['protocol', 1200, 'protocol'],
+        ['devtools', 700, 'devtools'],
       ] as const
     ).flatMap(([sub, budgetGzipBytes, mirror]) =>
       ['react', 'vue', 'solid', 'svelte'].map((name) => ({

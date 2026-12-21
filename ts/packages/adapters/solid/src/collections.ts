@@ -1,5 +1,12 @@
 import type { Accessor } from 'solid-js';
 import type { ReadableSignal } from '@zwire/core';
+import {
+  createAggregate,
+  createGroupBy,
+  type AggregateOptions,
+  type GroupByOptions,
+  type QueryCollection,
+} from '@zwire/core/collections';
 import { useSignal, type HookOptions, type MaybeAccessor } from './index.ts';
 
 export interface CollectionViewOptions<T> extends HookOptions {
@@ -104,4 +111,25 @@ export function useCollectionIndexedSize(
   options?: HookOptions,
 ): Accessor<number> {
   return useSignal(() => read(collection).indexedSizeSignal, options);
+}
+
+/** Any collection supporting `createAggregate` / `createGroupBy` (`QueryCollection`, `TransactionalCollection`). */
+export type AggregateSource<T> = Pick<QueryCollection<T, any>, 'range'>;
+
+/** Reactive aggregate derived over all indexed rows of a collection. */
+export function useCollectionAggregate<T, A>(
+  collection: MaybeAccessor<AggregateSource<T>>,
+  reducer: (items: readonly T[]) => A,
+  options?: AggregateOptions<A>,
+): Accessor<A> {
+  return useSignal(() => createAggregate(read(collection), reducer, options), options);
+}
+
+/** Reactive grouping of all indexed rows of a collection, preserving sort order per group. */
+export function useCollectionGroupBy<T, G>(
+  collection: MaybeAccessor<AggregateSource<T>>,
+  keyOf: (item: T) => G,
+  options?: GroupByOptions<T, G>,
+): Accessor<ReadonlyMap<G, readonly T[]>> {
+  return useSignal(() => createGroupBy(read(collection), keyOf, options), options);
 }

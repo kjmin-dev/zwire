@@ -317,6 +317,8 @@ Parameters are structural, so the hooks accept any collection exposing the match
 | `useCollectionHas` | `useCollectionHas(collection, id, options?)` | Whether a row with `id` exists (`QueryCollection`, `TransactionalCollection`). |
 | `useCollectionSize` | `useCollectionSize(collection, options?)` | The number of rows (`QueryCollection`, `TransactionalCollection`). |
 | `useCollectionIndexedSize` | `useCollectionIndexedSize(collection, options?)` | The number of rows matching the collection's index filter (`QueryCollection`, `TransactionalCollection`). |
+| `useCollectionAggregate` | `useCollectionAggregate(collection, reducer, options?)` | Reactive aggregate derived over all indexed rows via `createAggregate` (`QueryCollection`, `TransactionalCollection`). |
+| `useCollectionGroupBy` | `useCollectionGroupBy(collection, keyOf, options?)` | Reactive grouping of all indexed rows preserving sort order per group via `createGroupBy` (`QueryCollection`, `TransactionalCollection`). |
 
 ### 7.7 Resource hooks (`@zwire/<fw>/resource`)
 
@@ -327,13 +329,23 @@ The hooks read an existing `Resource<T>`; create it in a `scoped()` definition o
 | `useResource` | `useResource<T>(resource, options?): ResourceView<T>` | Never suspends. Exposes `status` (`'pending' \| 'refreshing' \| 'ready' \| 'error' \| 'disposed'`), `data` (the last successful value, kept while refreshing and after an error), `error`, `pending`, `refetch()` and `mutate(next)`. React returns a discriminated union, so checking `status` narrows `data`; Vue returns refs, Solid accessors and Svelte getters. |
 | `useSuspenseResource` | `useSuspenseResource<T>(resource, options?)` | All four adapters. React returns `T`: suspends on the initial load, throws a load error to the nearest error boundary, and keeps the last value while refreshing. Solid returns `Accessor<T>` integrated with `<Loading>` and `<Errored>`. Vue is `async` and returns `Promise<ComputedRef<T>>` for `async setup()` inside `<Suspense>` with `onErrorCaptured`. Svelte returns `Promise<SignalRef<T>>` for `{#await}` or async component `await`. |
 
-### 7.8 Hydration & Sync Bridge (`@zwire/<fw>/protocol`)
+### 7.8 Hydration, Sync Bridges & Wire Sessions (`@zwire/<fw>/protocol`)
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `useHydrate` | `useHydrate(state: HydratedState \| undefined, options?): void` | Applies `hydrate(scope, state)` synchronously, before descendants read, and at most once per `(scope, state object)` pair. React applies the state present on the first render during that render and a later `state` object after commit. Vue accepts a ref or getter, Solid an accessor, and Svelte a value or getter. |
-| `HydrationBoundary` | `<HydrationBoundary state={state}>{children}</HydrationBoundary>` | React, Vue and Solid. Hydrates the scope provided by the enclosing `ScopeProvider`, for use when the provider and the hydration call share a component. In Svelte call `useHydrate(state, { scope: provideScope() })` instead. |
-| `useSyncBridge` | `useSyncBridge(adapter, options?): SyncBridgeControl` | All four adapters. Attaches a lifecycle-bound `SyncBridge` to the active scope, automatically disposing on unmount / owner cleanup / disable (`enabled: false`). Exposes `pendingCount`, `deleteKey(key)`, and `flush()`. Accepts a `SyncAdapter` or factory/getter `() => SyncAdapter \| undefined` (safe under React StrictMode remounts). |
+| `useHydrate` | `useHydrate(state: HydratedState \| undefined, options?): void` | Applies `hydrate(scope, state)` synchronously, before descendants read, and at most once per `(scope, state object)` pair. React applies the state present on the first render during that render and a later `state` object after commit. Vue accepts a ref or getter, Solid an accessor, and Svelte a value or reactive getter. |
+| `HydrationBoundary` | `<HydrationBoundary state={state}>{children}</HydrationBoundary>` | All four adapters (imported from `@zwire/svelte/HydrationBoundary.svelte` in Svelte). Hydrates the scope provided by the enclosing `ScopeProvider`, for use when the provider and the hydration call share a component. |
+| `useSyncBridge` | `useSyncBridge(adapter, options?): SyncBridgeControl` | All four adapters. Attaches a lifecycle-bound `SyncBridge` to the active scope, automatically disposing on unmount / owner cleanup / disable (`enabled: false`). Exposes `pendingCount`, `deleteKey(key)`, and `flush()` (plus reactive `connected` in Svelte). Accepts a `SyncAdapter` or factory/getter `() => SyncAdapter \| undefined` (safe under React StrictMode remounts). |
+| `useCollectionSyncBridge` | `useCollectionSyncBridge(adapter, options): CollectionSyncBridgeControl` | All four adapters. Attaches a lifecycle-bound `CollectionSyncBridge` to the active scope with `enabled` toggle and `{ pendingCount, flush }`. |
+| `useWireSession` | `useWireSession(adapter, options?): WireSessionControl` | All four adapters. Attaches a lifecycle-bound Wire Protocol v5 `WireSession` to the active scope with `enabled` toggle, reactive `state` / `negotiatedCapabilities` / `lastAppliedSeq`, and session controls (`handshake`, `resume`, `ping`, `sendSnapshot`, `deleteKey`, `bindOptimistic`, `sendOptimistic`, `ack`, `nack`, `sendError`, `flush`). |
+
+### 7.9 DevTools (`@zwire/<fw>/devtools`)
+
+| Export | Signature | Description |
+| :--- | :--- | :--- |
+| `useDevtools` | `useDevtools(options?): DevtoolsControl` | All four adapters. Attaches `attachDevtools` to the active scope for the component/owner lifecycle (`enabled` toggle, `inspectGraph`, `events`, `clearEvents`, `toMermaid`, `toDot`). |
+| `DevtoolsPanel` | `<DevtoolsPanel scope?={scope} maxEvents?={256} includeValues?={false} />` | All four adapters (imported from `@zwire/svelte/DevtoolsPanel.svelte` in Svelte). Mounts the interactive `mountDevtools` graph and event timeline panel and disposes it on unmount. |
+| `devtoolsAction` | `use:devtoolsAction={options}` | Svelte action mounting `mountDevtools` directly onto a host DOM element. |
 
 ---
 
