@@ -306,6 +306,37 @@ function testReadsStayFlat(): void {
   assert.equal(runs, 1);
 }
 
+/** Reading again what a nested evaluation has read must not search the links once per read. */
+function testInterleavedReads(): void {
+  const scope = createScope();
+  const N = 2_000;
+  const atoms = Array.from({ length: N }, (_, i) => atom(i, { scope }));
+  const total = (): number => atoms.reduce((n, a) => n + a.get(), 0);
+  const inner = computed(total, { scope });
+  const outer = computed(() => total() + inner.get() + total(), { scope });
+  outer.subscribe(() => {});
+  let steps = 0;
+  let links = 0;
+  for (let l = (outer as unknown as ComputedNode)._deps; l !== undefined; l = l.n) {
+    links++;
+    let p = l.p;
+    Object.defineProperty(l, 'p', {
+      get: () => (steps++, p),
+      set: (v) => {
+        p = v;
+      },
+    });
+  }
+  assert.equal(links, N + 1, 'one link per dependency');
+  atoms[0]!.set(1);
+  assert.ok(steps < 40 * N, `${steps} steps back over ${N} links`);
+  assert.equal(outer.get(), 3 * ((N * (N - 1)) / 2 + 1));
+  links = 0;
+  for (let l = (outer as unknown as ComputedNode)._deps; l !== undefined; l = l.n) links++;
+  assert.equal(links, N + 1, 'still one link per dependency');
+  disposeScope(scope);
+}
+
 const attempt = (f: () => number): number | string => {
   try {
     return f();
@@ -432,5 +463,6 @@ export function test36ScopeVersion(): void {
   testEverySite();
   testExternalSources();
   testReadsStayFlat();
+  testInterleavedReads();
   testAgainstModel();
 }

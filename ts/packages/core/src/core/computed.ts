@@ -62,6 +62,27 @@ function mergeRoot(dep: DepNode, sub: ComputedNode<any>): void {
   }
 }
 
+/**
+ * Whether this run has linked `dep`, which a nested evaluation has stamped since: only the links can
+ * tell. After a run of such reads everything linked so far gets a new id, which settles all the
+ * reads that follow. Not part of linkDep(), which has to stay small enough to be inlined.
+ */
+function isLinked(dep: DepNode, sub: ComputedNode<any>, last: Link | undefined): boolean {
+  const sc = sub._scope;
+  if (sc._ls < sc._c) sc._ls = sc._c;
+  if (++sc._ls > sc._c + 16) {
+    sub._c = ++sc._c;
+    for (let l = last; l !== undefined; l = l.p) l.d._m = sub._c;
+  }
+  for (let l = last; l !== undefined; l = l.p) {
+    if (l.d === dep) {
+      dep._m = sub._c;
+      return true;
+    }
+  }
+  return false;
+}
+
 export function linkDep(dep: DepNode, sub: ComputedNode<any>): void {
   const prev = sub._u;
   if (prev !== undefined && prev.d === dep) return;
@@ -81,17 +102,9 @@ export function linkDep(dep: DepNode, sub: ComputedNode<any>): void {
   }
 
   const seen = dep._m;
-  if (seen >= cyc) {
-    if (seen === cyc) return;
-    for (let s = prev; s !== undefined; s = s.p) {
-      if (s.d === dep) {
-        dep._m = cyc;
-        return;
-      }
-    }
-  }
+  if (seen >= cyc && (seen === cyc || isLinked(dep, sub, prev))) return;
 
-  dep._m = cyc;
+  dep._m = sub._c;
   const link = mkLink(dep, sub, dep._version, prev, next);
   if (prev !== undefined) prev.n = link;
   else sub._deps = link;

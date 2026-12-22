@@ -813,6 +813,8 @@ export class ScopeImpl implements ReactiveScope {
   /** Changes made in this scope, see `bump()`. */
   declare _version: number;
   declare _ep: number;
+  /** `_c` plus how many reads in a row had to search the links, see `isLinked()`. */
+  declare _ls: number;
   declare _stk: Link[];
   declare _sub: ComputedNode<any> | undefined;
   declare _qh: EffectNode | undefined;
@@ -846,7 +848,7 @@ export class ScopeImpl implements ReactiveScope {
     this.mode = isSsr ? 'ssr' : 'client';
     this._disposed = this._schedPending = this._hasExt = false;
     this._batchDepth = isSsr ? -(1 << 29) : 0;
-    this._c = this._version = this._ep = 0;
+    this._c = this._version = this._ep = this._ls = 0;
     this._stk = [];
     this._parent =
       this._owner =
