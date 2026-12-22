@@ -14,6 +14,7 @@ use core::mem::DropGuard;
 
 use zwire_core::internal::{
     alloc_token, is_hydrating, remove_flush_hook, report_error, schedule_flush_hook,
+    with_change_origin,
 };
 use zwire_core::{CleanupFn, ErrorSource, Scope};
 
@@ -351,8 +352,9 @@ pub trait CollectionBridgeTarget: 'static {
     fn snapshot_wire(&self) -> Vec<WireValue>;
     /// Replaces all rows from a `snapshot` frame payload.
     fn replace_snapshot(&self, rows: &[WireValue]) -> Result<(), WireError>;
-    /// Whether `subscribe_changes` itself leaves out what `apply_patch` and `replace_snapshot`
-    /// of this handle wrote, no matter when it delivers the change.
+    /// Whether `subscribe_changes` itself leaves out what the subscribing bridge wrote through
+    /// `apply_patch` and `replace_snapshot` (see `change_origin` in `zwire_core::internal`), no
+    /// matter when it delivers the change.
     ///
     /// Otherwise a bridge ignores every change it is told about while it applies a patch,
     /// which also drops local changes that are delivered at that moment.
@@ -375,14 +377,36 @@ pub trait SyncCollectionBridgeTarget: Send + Sync + 'static {
     fn snapshot_wire(&self) -> Vec<WireValue>;
     /// Replaces all rows from a `snapshot` frame payload.
     fn replace_snapshot(&self, rows: &[WireValue]) -> Result<(), WireError>;
-    /// Whether `subscribe_changes` itself leaves out what `apply_patch` and `replace_snapshot`
-    /// of this handle wrote, no matter when and on which thread it delivers the change.
+    /// Whether `subscribe_changes` itself leaves out what the subscribing bridge wrote through
+    /// `apply_patch` and `replace_snapshot` (see `change_origin` in `zwire_core::internal`), no
+    /// matter when and on which thread it delivers the change.
     ///
     /// Otherwise a bridge ignores every change it is told about while it applies a patch on the same thread,
     /// which also drops local changes that are delivered at that moment.
     fn tracks_origin(&self) -> bool {
         false
     }
+}
+
+/// Coalesced patches for the local changes of one transaction.
+pub(crate) fn local_patches(
+    entries: BTreeMap<String, Vec<CollectionWireDelta>>,
+    tx_id: &str,
+) -> Vec<CollectionPatch> {
+    let mut patches = Vec::new();
+    for (name, deltas) in entries {
+        for delta in coalesce_collection_deltas(&deltas) {
+            let (name, origin, tx_id) = (name.clone(), PatchOrigin::Local, tx_id.to_owned());
+            patches.push(match delta {
+                CollectionWireDelta::Upsert { item, .. } => {
+                    CollectionPatch::upsert(name, item, origin, tx_id)
+                }
+                CollectionWireDelta::Delete(id) => CollectionPatch::delete(name, id, origin, tx_id),
+                CollectionWireDelta::Clear => CollectionPatch::clear(name, origin, tx_id),
+            });
+        }
+    }
+    patches
 }
 
 /// Transport adapter exchanging [`CollectionPatch`] batches on a single-threaded [`Scope`].
@@ -535,6 +559,7 @@ pub fn create_collection_sync_bridge<A: CollectionSyncAdapter>(
     let applying_remote = Rc::new(Cell::new(false));
     let disposed = Rc::new(Cell::new(false));
     let flush_token = alloc_token(scope);
+    let origin = Rc::as_ptr(&disposed).addr();
 
     let flush_fn: Rc<dyn Fn()> = {
         let disposed = Rc::clone(&disposed);
@@ -548,36 +573,7 @@ pub fn create_collection_sync_bridge<A: CollectionSyncAdapter>(
             }
             let entries = core::mem::take(&mut *pending.borrow_mut());
             let tx_id = mk_tx_id();
-            let mut patches = Vec::new();
-            for (name, deltas) in entries {
-                for delta in coalesce_collection_deltas(&deltas) {
-                    match delta {
-                        CollectionWireDelta::Upsert { item, .. } => {
-                            patches.push(CollectionPatch::upsert(
-                                name.clone(),
-                                item,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Delete(id) => {
-                            patches.push(CollectionPatch::delete(
-                                name.clone(),
-                                id,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Clear => {
-                            patches.push(CollectionPatch::clear(
-                                name.clone(),
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
+            let patches = local_patches(entries, &tx_id);
             if patches.is_empty() {
                 return;
             }
@@ -602,7 +598,7 @@ pub fn create_collection_sync_bridge<A: CollectionSyncAdapter>(
         let flush_fn = Rc::clone(&flush_fn);
         let col_name = name.clone();
         let tracks_origin = target.tracks_origin();
-        let cleanup = target.subscribe_changes(Rc::new(move |deltas: &[CollectionWireDelta]| {
+        let listener = Rc::new(move |deltas: &[CollectionWireDelta]| {
             if disposed.get() || (!tracks_origin && applying_remote.get()) || deltas.is_empty() {
                 return;
             }
@@ -623,7 +619,8 @@ pub fn create_collection_sync_bridge<A: CollectionSyncAdapter>(
                 .or_default()
                 .extend_from_slice(deltas);
             schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
-        }));
+        });
+        let cleanup = with_change_origin(scope, origin, || target.subscribe_changes(listener));
         local_cleanups.push(cleanup);
     }
 
@@ -676,7 +673,8 @@ pub fn create_collection_sync_bridge<A: CollectionSyncAdapter>(
                         continue;
                     }
                     if let Some(target) = targets.get(&patch.collection)
-                        && let Err(err) = target.apply_patch(patch)
+                        && let Err(err) =
+                            with_change_origin(&sc, origin, || target.apply_patch(patch))
                     {
                         report_error(
                             &sc,

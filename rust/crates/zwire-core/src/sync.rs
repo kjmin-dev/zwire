@@ -16,12 +16,14 @@ use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
 use std::thread::{self, ThreadId};
 
+use crate::callbacks::run_callback;
 use crate::flags::{
     F_ATOM_INIT, F_CHECK_MASK, F_COMP_INIT, F_DIRTY, F_DISPOSED, F_ERROR, F_EXTERNAL, F_HAS_HOOKS,
     F_HAS_VALUE, F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED, F_UNWATCHED, F_USER_EFFECT,
     F_WATCHING,
 };
-use crate::panics::CallbackPanics;
+use crate::panics::{CallbackPanics, run_contained};
+use crate::teardown::{Teardowns, is_sweep_due, sweep};
 use crate::types::{
     CoreError, ErrorSource, GraphNodeInfo, GraphNodeKind, GraphNodeState, NodeId, OwnerId,
     ScopeMode, WatchOptions,
@@ -36,7 +38,9 @@ const MAX_COMPUTE_RETRIES: usize = 128;
 #[path = "sync_extensions.rs"]
 mod extensions;
 use extensions::{BaseObserver, SyncOverlay};
-pub use extensions::{SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncReadVersion};
+pub use extensions::{
+    SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncComputeGuard, SyncReadVersion,
+};
 
 #[derive(Clone)]
 pub(super) enum SyncValSlot {
@@ -196,10 +200,6 @@ type SyncErrorCallback = Arc<dyn Fn(&str, ErrorSource) + Send + Sync>;
 
 /// Optional thread-safe cleanup closure returned from `on_watched` or [`SyncScope::effect`].
 pub type SyncCleanupFn = Box<dyn FnOnce() + Send + Sync>;
-
-fn run_sync_unwatch_callback(cb: impl FnOnce()) {
-    drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(cb)));
-}
 
 /// Configuration options for creating a [`SyncAtom<T>`] via [`SyncScope::atom_with`] or
 /// [`SyncScope::atom_with_eq`].
@@ -571,12 +571,15 @@ impl<T: Send + Sync + 'static> From<SyncComputed<T>> for SyncSignal<T> {
 #[must_use = "dropping a SyncSubscription immediately unsubscribes; bind it or call `.detach()`"]
 pub struct SyncSubscription {
     cancel: Option<Box<dyn FnOnce() + Send + Sync>>,
+    /// Backing node, if cancelling does nothing once that node is gone.
+    node: Option<NodeId>,
 }
 
 impl fmt::Debug for SyncSubscription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SyncSubscription")
             .field("active", &self.cancel.is_some())
+            .field("node", &self.node)
             .finish()
     }
 }
@@ -589,11 +592,22 @@ impl SyncSubscription {
     fn new(cancel: Box<dyn FnOnce() + Send + Sync>) -> Self {
         Self {
             cancel: Some(cancel),
+            node: None,
+        }
+    }
+
+    fn for_node(node: NodeId, cancel: Box<dyn FnOnce() + Send + Sync>) -> Self {
+        Self {
+            cancel: Some(cancel),
+            node: Some(node),
         }
     }
 
     fn noop() -> Self {
-        Self { cancel: None }
+        Self {
+            cancel: None,
+            node: None,
+        }
     }
 
     /// Cancels this subscription immediately (idempotent).
@@ -679,6 +693,24 @@ struct ThreadBatch {
     after_batch: BTreeMap<u64, Arc<dyn Fn() + Send + Sync>>,
 }
 
+enum Teardown {
+    Call(SyncCleanupFn),
+    Child(WeakSyncScope),
+}
+
+impl Teardown {
+    fn run(self) {
+        match self {
+            Self::Call(cleanup) => cleanup(),
+            Self::Child(child) => {
+                if let Some(child) = child.upgrade() {
+                    child.dispose_scope();
+                }
+            }
+        }
+    }
+}
+
 struct SyncOwnerNode {
     parent: Option<OwnerId>,
     children: Vec<OwnerId>,
@@ -720,7 +752,9 @@ struct SyncScopeInner {
     keys: BTreeMap<String, NodeId>,
     labels: BTreeMap<NodeId, String>,
     pollers: BTreeMap<NodeId, Arc<dyn Fn() + Send + Sync>>,
-    dispose_cleanups: Vec<SyncCleanupFn>,
+    teardowns: Teardowns<Teardown>,
+    /// Parent scope and the key of this scope in its `teardowns`.
+    parent: Option<(WeakSyncScope, u32)>,
     scheduler: Option<Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>>,
     sched_pending: bool,
 }
@@ -754,7 +788,8 @@ impl SyncScopeInner {
             keys: BTreeMap::new(),
             labels: BTreeMap::new(),
             pollers: BTreeMap::new(),
-            dispose_cleanups: Vec::new(),
+            teardowns: Teardowns::default(),
+            parent: None,
             scheduler: None,
             sched_pending: false,
         }
@@ -956,6 +991,39 @@ impl SyncScopeInner {
                 generation: 1,
             }
         }
+    }
+
+    /// Frees a node's slot. Drop the node after releasing the lock.
+    #[inline]
+    #[must_use = "drop the node after releasing the lock"]
+    fn retire_node(&mut self, id: NodeId) -> Option<SyncNode> {
+        let slot = &mut self.nodes[id.index as usize];
+        let retired = slot.node.take();
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free_nodes.push(id.index);
+        retired
+    }
+
+    /// Ends a subscription: releases its link and its node. The flush queue is linked through the
+    /// nodes, so the drain retires a queued one.
+    #[inline]
+    #[must_use = "drop the node after releasing the lock"]
+    fn retire_effect(&mut self, id: NodeId, pending: &mut Vec<(NodeId, bool)>) -> Option<SyncNode> {
+        let n = self.node_mut(id)?;
+        let SyncNodeKind::Effect(ef) = &n.kind else {
+            return None;
+        };
+        let link_idx = ef.dep_link;
+        if (n.flags & F_DISPOSED) != 0 {
+            return None;
+        }
+        n.flags |= F_DISPOSED;
+        let queued = (n.flags & F_QUEUED) != 0;
+        if let Some(link_idx) = link_idx {
+            self.unlink_sub_collect(link_idx, pending);
+            self.free_link(link_idx);
+        }
+        if queued { None } else { self.retire_node(id) }
     }
 
     fn alloc_link(&mut self, link: SyncLink) -> u32 {
@@ -1303,25 +1371,39 @@ impl SyncScopeInner {
     }
 }
 
+/// Withdraws a disposed or dropped scope from its parent. Call without holding any lock.
+#[inline]
+fn detach_from_parent(parent: Option<(WeakSyncScope, u32)>) {
+    if let Some((parent, key)) = parent
+        && let Some(parent) = parent.upgrade()
+    {
+        let removed = parent.lock().teardowns.remove(key);
+        drop(removed);
+    }
+}
+
 impl Drop for SyncScopeInner {
     fn drop(&mut self) {
+        detach_from_parent(self.parent.take());
+        let mut panics = CallbackPanics::default();
         let mut owners = core::mem::take(&mut self.owners);
         while let Some(slot) = owners.pop() {
             if let Some(mut owner) = slot.owner {
                 while let Some(mut sub) = owner.subs.pop() {
-                    run_sync_unwatch_callback(|| sub.unsubscribe());
+                    panics.run(|| sub.unsubscribe());
                 }
                 while let Some(cleanup) = owner.cleanups.pop() {
-                    run_sync_unwatch_callback(cleanup);
+                    panics.run(cleanup);
                 }
             }
         }
         let hooks = core::mem::take(&mut self.hooks);
         for (_, entry) in hooks {
             for cleanup in entry.cleanups {
-                run_sync_unwatch_callback(cleanup);
+                panics.run(cleanup);
             }
         }
+        panics.finish();
     }
 }
 
@@ -1758,7 +1840,7 @@ impl SyncScope {
     /// Creates an isolated child [`SyncScope`] that inherits this scope's mode and scheduler.
     ///
     /// Disposing the parent cascades to the child via a [`WeakSyncScope`] (never a strong `Arc`
-    /// clone). Disposing the child early leaves the parent unaffected.
+    /// clone). Disposing or dropping the child early leaves nothing behind in the parent.
     pub fn child_scope(&self) -> Self {
         let (mode, scheduler, parent_disposed) = {
             let inner = self.read_lock();
@@ -1770,12 +1852,16 @@ impl SyncScope {
             child.dispose_scope();
             return child;
         }
-        let weak_child = child.downgrade();
-        self.on_dispose(move || {
-            if let Some(c) = weak_child.upgrade() {
-                c.dispose_scope();
-            }
-        });
+        let key = {
+            let mut inner = self.lock();
+            // Another thread may have disposed this scope meanwhile.
+            (!inner.disposed).then(|| inner.teardowns.push(Teardown::Child(child.downgrade())))
+        };
+        if let Some(key) = key {
+            child.lock().parent = Some((self.downgrade(), key));
+        } else {
+            child.dispose_scope();
+        }
         child
     }
 
@@ -1788,7 +1874,7 @@ impl SyncScope {
             if inner.disposed {
                 true
             } else {
-                inner.dispose_cleanups.push(Box::new(f));
+                inner.teardowns.push(Teardown::Call(Box::new(f)));
                 return;
             }
         };
@@ -2406,7 +2492,7 @@ impl SyncScope {
         };
 
         // Install the cancellation guard before any hook or post-link pull can unwind or fail.
-        let subscription = self.subscription_guard(eff_id, link_idx);
+        let subscription = self.subscription_guard(eff_id);
         if !pending_hooks.is_empty() {
             self.fire_pending_hooks(pending_hooks);
         }
@@ -2437,45 +2523,22 @@ impl SyncScope {
         subscription
     }
 
-    fn subscription_guard(&self, eff_id: NodeId, link_idx: u32) -> SyncSubscription {
+    fn subscription_guard(&self, eff_id: NodeId) -> SyncSubscription {
         let weak_sc = self.downgrade();
-        SyncSubscription::new(Box::new(move || {
-            let Some(sc) = weak_sc.upgrade() else {
-                return;
-            };
-            let mut pending_hooks = Vec::new();
-            let retired = {
-                let mut inner = sc.lock();
-                let should_dispose = inner
-                    .node(eff_id)
-                    .is_some_and(|n| (n.flags & F_DISPOSED) == 0);
-                if should_dispose {
-                    if let Some(en) = inner.node_mut(eff_id) {
-                        en.flags |= F_DISPOSED;
-                    }
-                    inner.unlink_sub_collect(link_idx, &mut pending_hooks);
-                    inner.free_link(link_idx);
-                    let is_queued = inner
-                        .node(eff_id)
-                        .is_some_and(|n| (n.flags & F_QUEUED) != 0);
-                    if is_queued {
-                        None
-                    } else {
-                        let slot = &mut inner.nodes[eff_id.index as usize];
-                        let retired = slot.node.take();
-                        slot.generation = slot.generation.wrapping_add(1).max(1);
-                        inner.free_nodes.push(eff_id.index);
-                        retired
-                    }
-                } else {
-                    None
+        SyncSubscription::for_node(
+            eff_id,
+            Box::new(move || {
+                let Some(sc) = weak_sc.upgrade() else {
+                    return;
+                };
+                let mut pending_hooks = Vec::new();
+                let retired = sc.lock().retire_effect(eff_id, &mut pending_hooks);
+                drop(retired);
+                if !pending_hooks.is_empty() {
+                    sc.fire_pending_hooks(pending_hooks);
                 }
-            };
-            drop(retired);
-            if !pending_hooks.is_empty() {
-                sc.fire_pending_hooks(pending_hooks);
-            }
-        }))
+            }),
+        )
     }
 
     /// Registers an auto-tracking thread-safe side effect that runs eagerly once and re-runs
@@ -2545,7 +2608,7 @@ impl SyncScope {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
                     if let Some(c) = pending {
-                        run_sync_unwatch_callback(c);
+                        run_contained(c);
                     }
                 },
             );
@@ -2573,7 +2636,7 @@ impl SyncScope {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             if let Some(c) = pending {
-                run_sync_unwatch_callback(c);
+                run_contained(c);
             }
         }))
     }
@@ -2628,11 +2691,74 @@ impl SyncScope {
         }))
     }
 
+    /// Runs a new effect for the first time. `initial` was read before it subscribed to `sig`, so
+    /// the value can have changed in between without an announcement. After that, another thread
+    /// can run the effect for a later change while this run is still going on. This one then
+    /// finishes last, and is followed by one with the latest value.
+    fn run_initially<V: Send + Sync + 'static>(
+        &self,
+        sig: SyncSignal<V>,
+        run: &(impl Fn(&V, Option<&V>) -> Option<SyncCleanupFn> + ?Sized),
+        initial: Arc<V>,
+        latest: &Mutex<Option<Arc<V>>>,
+        cleanup_slot: &Mutex<Option<SyncCleanupFn>>,
+        active: &AtomicBool,
+    ) {
+        fn lock<T>(slot: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        let mut value = self
+            .try_get_arc(sig)
+            .unwrap_or_else(|_| Arc::clone(&initial));
+        // Values are dropped after the lock is released.
+        let outdated = {
+            let mut latest = lock(latest);
+            match &*latest {
+                Some(newer) if !Arc::ptr_eq(newer, &initial) => {
+                    Some(core::mem::replace(&mut value, Arc::clone(newer)))
+                }
+                _ => latest.replace(Arc::clone(&value)),
+            }
+        };
+        drop((outdated, initial));
+        self.batch(|| {
+            let mut prev: Option<Arc<V>> = None;
+            loop {
+                if let Some(cleanup) = run(&value, prev.as_deref()) {
+                    if active.load(Ordering::Acquire) {
+                        let displaced = lock(cleanup_slot).replace(cleanup);
+                        if let Some(old) = displaced {
+                            old();
+                        }
+                    } else {
+                        cleanup();
+                    }
+                }
+                // Changes made by this run itself are not announced before the batch ends.
+                let newer = lock(latest).clone();
+                let Some(newer) = newer.filter(|newer| !Arc::ptr_eq(newer, &value)) else {
+                    break;
+                };
+                let outdated = lock(cleanup_slot).take();
+                if let Some(cleanup) = outdated {
+                    cleanup();
+                }
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                prev = Some(core::mem::replace(&mut value, newer));
+            }
+        });
+    }
+
     /// Separates a pure tracked computation (`track`) with `PartialEq` early-cutoff from an
     /// untracked thread-safe side effect (`run`).
     ///
     /// `run` executes eagerly once with `(&initial, None)`, and on every subsequent change of
-    /// `track` with `(&next, Some(&prev))` outside internal locks. Dropping the returned
+    /// `track` with `(&next, Some(&prev))` outside internal locks. If another thread changes the
+    /// value during the first run, the latest value follows on the calling thread.
+    /// Dropping the returned
     /// [`SyncSubscription`] automatically disposes the internal [`SyncComputed<V>`].
     pub fn split_effect<V: PartialEq + Send + Sync + 'static>(
         &self,
@@ -2735,26 +2861,19 @@ impl SyncScope {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(c) = pending {
-                    run_sync_unwatch_callback(c);
+                    run_contained(c);
                 }
             }))
         };
 
-        self.batch(|| {
-            if let Some(init_cleanup) = run(&init_arc, None) {
-                if active.load(Ordering::Acquire) {
-                    let displaced = cleanup_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .replace(init_cleanup);
-                    if let Some(old) = displaced {
-                        old();
-                    }
-                } else {
-                    init_cleanup();
-                }
-            }
-        });
+        self.run_initially(
+            tracked.into(),
+            &*run,
+            init_arc,
+            &prev_val,
+            &cleanup_slot,
+            &active,
+        );
 
         guard_sub
     }
@@ -2762,7 +2881,8 @@ impl SyncScope {
     /// Watches `sig` for changes, invoking `cb(prev, next)` outside internal locks with optional
     /// cleanup support.
     ///
-    /// When `options.immediate` is `true`, `cb(None, &current)` runs eagerly upon registration.
+    /// When `options.immediate` is `true`, `cb(None, &current)` runs eagerly upon registration. If
+    /// another thread changes the value meanwhile, the latest one follows on the calling thread.
     pub fn watch<T: Send + Sync + 'static>(
         &self,
         sig: impl Into<SyncSignal<T>>,
@@ -2849,27 +2969,14 @@ impl SyncScope {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(c) = pending {
-                    run_sync_unwatch_callback(c);
+                    run_contained(c);
                 }
             }))
         };
 
         if options.immediate {
-            self.batch(|| {
-                if let Some(init_cleanup) = cb(None, &init_arc) {
-                    if active.load(Ordering::Acquire) {
-                        let displaced = cleanup_slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .replace(init_cleanup);
-                        if let Some(old) = displaced {
-                            old();
-                        }
-                    } else {
-                        init_cleanup();
-                    }
-                }
-            });
+            let run = |next: &T, prev: Option<&T>| cb(prev, next);
+            self.run_initially(sig, &run, init_arc, &prev_val, &cleanup_slot, &active);
         }
 
         guard_sub
@@ -3024,6 +3131,14 @@ impl SyncScope {
                 Some(n) => n.flags,
                 None => return false,
             };
+            // A disposed scope abandons its flush queue and unwatches signals as it disposes them.
+            if (flags & F_IS_EFFECT) != 0 && !inner.disposed {
+                let retired = inner.retire_effect(id, &mut pending_hooks);
+                drop(inner);
+                drop(retired);
+                self.fire_pending_hooks(pending_hooks);
+                return (flags & F_DISPOSED) == 0;
+            }
             if (flags & F_IS_COMPUTED) != 0 {
                 let watched = (flags & F_UNWATCHED) == 0;
                 let mut cur = match &mut inner.node_mut(id).expect("alive").kind {
@@ -3049,21 +3164,22 @@ impl SyncScope {
                 sub_cur = nx;
             }
             inner.write_epoch += 1;
-            let slot = &mut inner.nodes[id.index as usize];
-            let disposed = slot.node.take();
-            slot.generation = slot.generation.wrapping_add(1).max(1);
-            inner.free_nodes.push(id.index);
+            let disposed = inner.retire_node(id);
             inner.keys.retain(|_, registered| *registered != id);
             inner.labels.remove(&id);
             disposed
         };
-        let _remove = DropGuard::new(id, |id| {
-            let entry = self.lock().hooks.remove(&id);
-            let poll = self.lock().pollers.remove(&id);
-            drop((entry, poll));
-        });
-        if !pending_hooks.is_empty() {
-            self.fire_pending_hooks(pending_hooks);
+        {
+            // The hooks stay until the last unwatch event is delivered, but not until effects
+            // run: a companion's hook also tracks whether its node still exists.
+            let _remove = DropGuard::new(id, |id| {
+                let entry = self.lock().hooks.remove(&id);
+                let poll = self.lock().pollers.remove(&id);
+                drop((entry, poll));
+            });
+            if !pending_hooks.is_empty() {
+                self.fire_pending_hooks(pending_hooks);
+            }
         }
         drop(disposed);
         let should_flush = self.lock().claim_flush_for(None);
@@ -3207,14 +3323,14 @@ impl SyncScope {
     /// cleanups and unwatch hooks outside internal locks, and releasing all live arena nodes.
     /// Safe to call repeatedly.
     pub fn dispose_scope(&self) {
-        let root_owners: Vec<OwnerId> = {
+        let (parent, root_owners): (_, Vec<OwnerId>) = {
             let mut inner = self.lock();
             if inner.disposed {
                 return;
             }
             inner.disposed = true;
             let sid = inner.scope_id;
-            inner
+            let owners = inner
                 .owners
                 .iter()
                 .enumerate()
@@ -3227,8 +3343,10 @@ impl SyncScope {
                         })
                     })
                 })
-                .collect()
+                .collect();
+            (inner.parent.take(), owners)
         };
+        detach_from_parent(parent);
 
         // Finish the teardown even if user code panics: a second call returns immediately.
         let mut panics = CallbackPanics::default();
@@ -3272,7 +3390,7 @@ impl SyncScope {
             flush_observers,
             pollers,
             extensions,
-            dispose_cleanups,
+            mut teardowns,
             scheduler,
         ) = {
             let mut inner = self.lock();
@@ -3291,7 +3409,7 @@ impl SyncScope {
             let pollers = core::mem::take(&mut inner.pollers);
             let extensions = core::mem::take(&mut inner.extensions);
             let remaining_hooks = core::mem::take(&mut inner.hooks);
-            let dispose_cleanups = core::mem::take(&mut inner.dispose_cleanups);
+            let teardowns = core::mem::take(&mut inner.teardowns);
             let scheduler = inner.scheduler.take();
             (
                 remaining_hooks,
@@ -3301,7 +3419,7 @@ impl SyncScope {
                 flush_observers,
                 pollers,
                 extensions,
-                dispose_cleanups,
+                teardowns,
                 scheduler,
             )
         };
@@ -3316,12 +3434,12 @@ impl SyncScope {
                 scheduler,
             ));
         });
-        for cleanup in dispose_cleanups.into_iter().rev() {
-            run_sync_unwatch_callback(cleanup);
+        while let Some(teardown) = teardowns.pop() {
+            panics.run(|| teardown.run());
         }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
-                run_sync_unwatch_callback(cleanup);
+                panics.run(cleanup);
             }
         }
         panics.finish();
@@ -3363,7 +3481,16 @@ impl SyncScope {
             let mut inner = self.lock();
             match inner.owner_mut(owner) {
                 Some(o) if !o.disposed => {
-                    o.nodes.push(node);
+                    if !is_sweep_due(&o.nodes) {
+                        o.nodes.push(node);
+                        return;
+                    }
+                    let mut nodes = core::mem::take(&mut o.nodes);
+                    drop(sweep(&mut nodes, |&id| inner.node(id).is_some()));
+                    nodes.push(node);
+                    if let Some(o) = inner.owner_mut(owner) {
+                        o.nodes = nodes;
+                    }
                     false
                 }
                 _ => true,
@@ -3375,19 +3502,35 @@ impl SyncScope {
     }
 
     pub(crate) fn owner_track_sub(&self, owner: OwnerId, mut sub: SyncSubscription) {
-        let dispose_now = {
+        if !sub.is_active() {
+            return;
+        }
+        let ended = {
             let mut inner = self.lock();
             match inner.owner_mut(owner) {
                 Some(o) if !o.disposed => {
-                    o.subs.push(sub);
+                    if !is_sweep_due(&o.subs) {
+                        o.subs.push(sub);
+                        return;
+                    }
+                    let mut subs = core::mem::take(&mut o.subs);
+                    let ended = sweep(&mut subs, |sub| {
+                        sub.node.is_none_or(|id| inner.node(id).is_some())
+                    });
+                    subs.push(sub);
+                    if let Some(o) = inner.owner_mut(owner) {
+                        o.subs = subs;
+                    }
+                    ended
+                }
+                _ => {
+                    drop(inner);
+                    sub.unsubscribe();
                     return;
                 }
-                _ => true,
             }
         };
-        if dispose_now {
-            sub.unsubscribe();
-        }
+        drop(ended);
     }
 
     pub(crate) fn owner_on_cleanup(&self, owner: OwnerId, cleanup: SyncCleanupFn) {
@@ -3402,7 +3545,7 @@ impl SyncScope {
             }
         };
         if run_now {
-            run_sync_unwatch_callback(cleanup);
+            run_contained(cleanup);
         }
     }
 
@@ -3431,47 +3574,39 @@ impl SyncScope {
         };
 
         self.batch(|| {
+            let mut panics = CallbackPanics::default();
             let mut children = children;
             while let Some(child) = children.pop() {
-                self.dispose_owner(child);
+                panics.run(|| self.dispose_owner(child));
             }
-
-            let (subs, cleanups, nodes) = {
-                let mut inner = self.lock();
-                let sid = inner.scope_id;
-                let Some(slot) = inner.owners.get_mut(owner.index as usize) else {
-                    return;
-                };
-                if owner.scope_id != sid || slot.generation != owner.generation {
-                    return;
+            if let Some(mut retired) = self.retire_owner(owner) {
+                while let Some(mut sub) = retired.subs.pop() {
+                    panics.run(|| sub.unsubscribe());
                 }
-                let retired = slot.owner.take();
-                slot.generation = slot.generation.wrapping_add(1).max(1);
-                inner.free_owners.push(owner.index);
-                match retired {
-                    Some(o) => (o.subs, o.cleanups, o.nodes),
-                    None => return,
+                while let Some(cleanup) = retired.cleanups.pop() {
+                    panics.run(cleanup);
                 }
-            };
-
-            let drain_all =
-                |(s, c, n): &mut (Vec<SyncSubscription>, Vec<SyncCleanupFn>, Vec<NodeId>)| {
-                    while let Some(mut sub) = s.pop() {
-                        run_sync_unwatch_callback(|| sub.unsubscribe());
-                    }
-                    while let Some(cleanup) = c.pop() {
-                        run_sync_unwatch_callback(cleanup);
-                    }
-                    while let Some(nid) = n.pop() {
-                        let _ = self.dispose_id(nid);
-                    }
-                };
-            let mut guard = DropGuard::new((subs, cleanups, nodes), |mut items| {
-                drain_all(&mut items);
-            });
-            drain_all(&mut guard);
-            drop(DropGuard::dismiss(guard));
+                while let Some(id) = retired.nodes.pop() {
+                    panics.run(|| {
+                        let _ = self.dispose_id(id);
+                    });
+                }
+            }
+            panics.finish();
         });
+    }
+
+    fn retire_owner(&self, owner: OwnerId) -> Option<SyncOwnerNode> {
+        let mut inner = self.lock();
+        let sid = inner.scope_id;
+        let slot = inner.owners.get_mut(owner.index as usize)?;
+        if owner.scope_id != sid || slot.generation != owner.generation {
+            return None;
+        }
+        let retired = slot.owner.take();
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        inner.free_owners.push(owner.index);
+        retired
     }
 
     /// Returns the number of currently live nodes (atoms + computeds + active effects) in the
@@ -3482,6 +3617,19 @@ impl SyncScope {
             .iter()
             .filter(|slot| slot.node.is_some())
             .count()
+    }
+
+    /// Slots allocated for children and `on_dispose` callbacks.
+    #[cfg(test)]
+    pub(crate) fn teardown_slot_count(&self) -> usize {
+        self.read_lock().teardowns.slot_count()
+    }
+
+    /// Nodes and subscriptions an owner still lists.
+    #[cfg(test)]
+    pub(crate) fn owned_entry_count(&self, id: OwnerId) -> usize {
+        let inner = self.read_lock();
+        inner.owner(id).map_or(0, |o| o.nodes.len() + o.subs.len())
     }
 
     #[cfg(test)]
@@ -3497,6 +3645,7 @@ impl SyncScope {
     }
 
     fn fire_pending_hooks(&self, pending: Vec<(NodeId, bool)>) {
+        let mut panics = CallbackPanics::default();
         for (dep, is_watched) in pending {
             if is_watched {
                 let cbs: Vec<SyncWatchedCallback> = {
@@ -3532,13 +3681,14 @@ impl SyncScope {
                     }
                 };
                 for c in cleanups {
-                    run_sync_unwatch_callback(c);
+                    panics.run(c);
                 }
                 for u in unwatched {
-                    run_sync_unwatch_callback(|| u());
+                    panics.run(|| u());
                 }
             }
         }
+        panics.finish();
     }
 
     fn notify_error(&self, msg: &str, source: ErrorSource) {
@@ -3573,9 +3723,13 @@ impl SyncScope {
                 let inner = self.read_lock();
                 let node = inner.node(id).ok_or(CoreError::Disposed)?;
                 match &node.kind {
-                    // An overlapping evaluation already committed the current inputs.
+                    // An overlapping evaluation already committed the current inputs. An effect
+                    // that was overtaken must run again all the same: its older run has finished
+                    // last, so what it did is what the outside world is left with.
                     SyncNodeKind::Computed(SyncComputedData { val: Some(val), .. })
-                        if parent_frame.is_none() && (node.flags & F_CHECK_MASK) == 0 =>
+                        if parent_frame.is_none()
+                            && (node.flags & F_CHECK_MASK) == 0
+                            && (retries == 0 || (node.flags & F_USER_EFFECT) == 0) =>
                     {
                         return Ok((val.clone(), node.version));
                     }
@@ -4106,8 +4260,15 @@ impl SyncScope {
                             let l = inner.link(li);
                             (l.dep, l.ver)
                         };
-                        let target_flags = inner.node(target).map_or(0, |n| n.flags);
-                        if (target_flags & (F_DIRTY | F_PENDING)) != 0 {
+                        let live_flags = inner.node(target).map(|n| n.flags);
+                        let target_flags = live_flags.unwrap_or(0);
+                        if live_flags.is_none() {
+                            // The signal was disposed, so nothing can notify this again.
+                            let retired = inner.retire_effect(eff_id, &mut Vec::new());
+                            drop(inner);
+                            drop(retired);
+                            Work::Skip
+                        } else if (target_flags & (F_DIRTY | F_PENDING)) != 0 {
                             Work::PullAndRun(eff_id, li, target, target_flags)
                         } else {
                             let target_info = inner.node(target).and_then(|tn| {
@@ -4276,7 +4437,7 @@ impl SyncScope {
         let mut first_panic: Option<Box<dyn Any + Send>> = None;
         loop {
             let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                self.drain_once(&phase, &count);
+                run_callback(|| self.drain_once(&phase, &count));
             }));
             if let Err(payload) = res {
                 let source = phase.replace(ErrorSource::Effect);
@@ -4304,7 +4465,7 @@ impl SyncScope {
                 drop(inner);
                 let _ = DropGuard::dismiss(guard);
                 for observer in observers {
-                    observer(count.get());
+                    run_callback(|| observer(count.get()));
                 }
                 break;
             }

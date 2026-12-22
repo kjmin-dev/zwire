@@ -176,9 +176,14 @@ A client may bind an in-flight `txId` to an active `OptimisticLayer`. The commit
 4. **`ack.seq`:** The LSN at which `txId` was committed, not merely the current head. Answers that may overtake `patch` frames, such as the answer to a transaction that arrives before the `hello` of its connection, MUST carry it. If values for the same keys can be written concurrently, the authority SHOULD send `seq` or `patches`, because a client cannot tell whether a value it received before a bare `ack` was committed before or after its own.
    - `seq === lastAppliedSeq + 1` advances `lastAppliedSeq`. The `patch` with the same `seq`, if it still arrives, applies, since other changes may have been committed with the transaction.
    - A higher `seq` settles the layer at once and triggers gap recovery. The missing frames apply underneath, and the frame at `seq` restores the confirmed values.
-5. **Broadcast before `ack`:** A *sequenced* `patch` whose `txId` is still in flight is the commit itself. It applies and settles the layer, so that losing the `ack` loses nothing. The later `ack` only completes the transaction. An *unsequenced* patch with that `txId` may come from a relay and is suppressed as an echo.
+5. **Broadcast before `ack`:** A *sequenced* `patch` whose `txId` is still in flight is the commit itself. It applies and settles the layer, so that losing the `ack` loses nothing. The later `ack` only completes the transaction. A client MAY complete a transaction without it once the broadcast has been applied, to bound what it keeps. An *unsequenced* patch with that `txId` may come from a relay and is suppressed as an echo.
 6. **`nack`:** The session reverts the layer, then applies corrective `nack.patches` and `nack.collections`, in one batch. What was sent is not committed.
 7. **Disconnect before the answer:** The transaction stays in flight, and its layer stays active across resume and snapshot recovery. The client MAY send the same `txId` and contents again, and an authority that already decided it MUST repeat its answer, with current `patches` or the original `seq`, without applying it twice.
+8. **Late answers:** The `patches` and `collections` of an answer whose transaction is not in flight are ignored if the stream has already delivered them, because newer values may have followed. That is the case for:
+   - an `ack` with `seq <= lastAppliedSeq`, unless `lastAppliedSeq` was reached by an answer and the `patch` of that `seq` has not arrived, or the sequenced `patch` with that `txId` was suppressed as an echo of a plain write;
+   - any answer, with or without such a `seq`, to a transaction that the client completed after its broadcast.
+
+   Every other answer applies as in rule 1, including one to a transaction the session never tracked. A `nack` with a low `seq` applies too, since a rejected transaction never enters the stream.
 
 ---
 
