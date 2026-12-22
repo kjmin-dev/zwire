@@ -2012,8 +2012,8 @@ export function createTransactionalCollection<T, K = number>(
         const state = readDraftState(draft);
         const nextWrites = new Map(state[1]);
         for (const k of allBaseKeys()) nextWrites.set(k, TOMBSTONE);
-        for (const [k, v] of state[0]) {
-          if (v !== TOMBSTONE) nextWrites.set(k, TOMBSTONE);
+        for (const m of state) {
+          for (const [k, v] of m) if (v !== TOMBSTONE) nextWrites.set(k, TOMBSTONE);
         }
         draft.writeStore(draftTarget, [state[0], nextWrites], true);
         return;

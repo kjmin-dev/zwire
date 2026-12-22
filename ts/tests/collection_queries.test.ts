@@ -125,6 +125,15 @@ export function testCollectionQueries(): void {
   commit.run(() => rows.update(1, (r) => ({ ...r, id: 7 })));
   commit.commit();
   assert.deepEqual(ids(rows.getRange(0, 5)), [7, 4]);
+  const clearing = createDraft(scope);
+  clearing.run(() => {
+    rows.upsert({ id: 8, rank: 1 });
+    rows.clear();
+    assert.equal(rows.size, 0, 'a draft clear() must also drop rows staged before it');
+    rows.upsert({ id: 9, rank: 2 });
+  });
+  clearing.commit();
+  assert.deepEqual(ids(rows.getRange(0, 5)), [9]);
 
   // Frontier build (W=256) -> topK -> frontier depletion refill -> promotion on range()/values() -> dense-to-Map migration.
   {
