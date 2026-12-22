@@ -4599,7 +4599,6 @@ impl Scope {
         &self,
         id: NodeId,
         prev_base: AnyVal,
-        prev_base_ver: u64,
         prev_eff: &AnyVal,
         prev_eff_ver: u64,
     ) {
@@ -4637,10 +4636,14 @@ impl Scope {
         };
 
         if !has_ext {
+            // Effects that saw another value, such as the one of a layer that is gone, must run.
+            let unchanged = values_equal(&eq, &prev_eff_slot, &prev_base_slot);
             if values_equal(&eq, &cur_eff, &prev_base_slot) {
-                self.inner
-                    .borrow_mut()
-                    .sync_rollback_effects(id, prev_base_ver);
+                if unchanged {
+                    self.inner
+                        .borrow_mut()
+                        .sync_rollback_effects(id, prev_eff_ver);
+                }
                 return;
             }
             let should_flush = {
@@ -4656,7 +4659,9 @@ impl Scope {
                     }
                     None => return,
                 };
-                inner.sync_rollback_effects(id, prev_base_ver);
+                if unchanged {
+                    inner.sync_rollback_effects(id, prev_eff_ver);
+                }
                 inner.atom_changed(id, subs_head);
                 inner.batch_depth == 0 && inner.qh.is_some()
             };

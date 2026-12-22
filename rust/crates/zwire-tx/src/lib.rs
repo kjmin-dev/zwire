@@ -414,11 +414,11 @@ fn atomic_writes<R, E>(
                     if let Some(at) = known {
                         list[at].2 = true;
                     } else {
-                        let (pe, pev) = if has_atom_ext(&sc_cap, id) {
-                            get_effective_val_and_ver(&sc_cap, id)
-                                .unwrap_or_else(|_| (Rc::clone(prev_base), prev_base_ver))
-                        } else {
-                            (Rc::clone(prev_base), prev_base_ver)
+                        let (pe, pev) = match get_effective_val_and_ver(&sc_cap, id) {
+                            Ok(before) if has_atom_ext(&sc_cap, id) => before,
+                            // Without layers the write is reported after it moved the version.
+                            Ok((_, after)) => (Rc::clone(prev_base), after.wrapping_sub(1)),
+                            Err(_) => (Rc::clone(prev_base), prev_base_ver),
                         };
                         list.push((
                             id,
@@ -447,17 +447,23 @@ fn atomic_writes<R, E>(
         let guard = DropGuard::new((sc.clone(), cap_token, Rc::clone(&undo)), |(s, tok, u)| {
             pop_write_capture(&s, tok);
             let entries = core::mem::take(&mut *u.borrow_mut());
+            // Restoring runs intents of other layers. If one panics, the rest is still restored,
+            // and a panic that caused the rollback is not joined by a second one.
+            let mut panics = CallbackPanics::default();
             for (id, entry, _) in entries {
-                restore_atom_snapshot(
-                    &s,
-                    id,
-                    entry.base_val,
-                    entry.base_ver,
-                    &entry.eff_val,
-                    entry.eff_ver,
-                );
+                panics.run(|| {
+                    restore_atom_snapshot(
+                        &s,
+                        id,
+                        entry.base_val,
+                        entry.base_ver,
+                        &entry.eff_val,
+                        entry.eff_ver,
+                    );
+                });
             }
-            run_settled_hooks(&s);
+            panics.run(|| run_settled_hooks(&s));
+            panics.finish();
         });
 
         let result = write();

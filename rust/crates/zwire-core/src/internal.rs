@@ -187,11 +187,11 @@ pub fn restore_atom_snapshot(
     scope: &Scope,
     id: NodeId,
     prev_base: AnyVal,
-    prev_base_ver: u64,
+    _prev_base_ver: u64,
     prev_eff: &AnyVal,
     prev_eff_ver: u64,
 ) {
-    scope.restore_atom_snapshot_impl(id, prev_base, prev_base_ver, prev_eff, prev_eff_ver);
+    scope.restore_atom_snapshot_impl(id, prev_base, prev_eff, prev_eff_ver);
 }
 
 /// Returns `true` while a `Draft` interceptor is currently active on `scope`.
