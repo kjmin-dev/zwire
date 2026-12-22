@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
 use std::thread::{self, ThreadId};
 
+use crate::callbacks::run_callback;
 use crate::flags::{
     F_ATOM_INIT, F_CHECK_MASK, F_COMP_INIT, F_DIRTY, F_DISPOSED, F_ERROR, F_EXTERNAL, F_HAS_HOOKS,
     F_HAS_VALUE, F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED, F_UNWATCHED, F_USER_EFFECT,
@@ -4268,7 +4269,7 @@ impl SyncScope {
         let mut first_panic: Option<Box<dyn Any + Send>> = None;
         loop {
             let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                self.drain_once(&phase, &count);
+                run_callback(|| self.drain_once(&phase, &count));
             }));
             if let Err(payload) = res {
                 let source = phase.replace(ErrorSource::Effect);
@@ -4296,7 +4297,7 @@ impl SyncScope {
                 drop(inner);
                 let _ = DropGuard::dismiss(guard);
                 for observer in observers {
-                    observer(count.get());
+                    run_callback(|| observer(count.get()));
                 }
                 break;
             }

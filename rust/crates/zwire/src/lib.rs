@@ -60,6 +60,8 @@ mod sync_top_k;
 pub use sync_reactive_collection::SyncReactiveCollection;
 
 #[cfg(all(feature = "tx", feature = "collections"))]
+mod row_log;
+#[cfg(all(feature = "collections", feature = "tx"))]
 mod transactional_collection;
 #[cfg(all(feature = "sync", feature = "tx", feature = "collections"))]
 pub use transactional_collection::SyncTransactionalCollection;
