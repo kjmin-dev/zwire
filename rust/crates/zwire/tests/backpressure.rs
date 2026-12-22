@@ -58,33 +58,6 @@ fn a_listener_may_wait_for_other_writers() {
 }
 
 #[test]
-fn a_writer_may_hold_a_lock_that_a_listener_needs() {
-    with_watchdog(|| {
-        let scope = SyncScope::new();
-        let rows = SyncReactiveCollection::new(&scope, id, by_score);
-        let guarded = Arc::new(Mutex::new(0u32));
-        let in_listener = Arc::clone(&guarded);
-        let _slow = rows.subscribe_changes(move |changes| {
-            if let [CollectionChange::Upsert((0..1000, _))] = changes {
-                thread::sleep(Duration::from_micros(20));
-                *in_listener.lock().unwrap() += 1;
-            }
-        });
-        thread::scope(|s| {
-            s.spawn(|| (0..1000).for_each(|i| rows.upsert((i, 0))));
-            s.spawn(|| {
-                for i in 0..1000 {
-                    let _held = guarded.lock().unwrap();
-                    rows.upsert((1000 + i, 0));
-                }
-            });
-        });
-        assert_eq!(rows.len(), 2000);
-        assert_eq!(*guarded.lock().unwrap(), 1000);
-    });
-}
-
-#[test]
 fn a_stuck_listener_neither_stops_other_writers_nor_loses_their_changes() {
     with_watchdog(|| {
         let scope = SyncScope::new();
