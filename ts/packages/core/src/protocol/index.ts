@@ -17,6 +17,7 @@ import {
   isDraftStoreTarget,
   isLiftedSignal,
   linkDep,
+  linkFailed,
   registerScopeCleanup,
   resolveDepNode,
   resolveScope,
@@ -242,7 +243,12 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
     const sc = this._scope;
     if (sc._draft) return sc._draft.readAtom(this);
     if (!this._lv) {
-      this._sync(runUntracked(sc, () => this._src.getSnapshot()));
+      try {
+        this._sync(runUntracked(sc, () => this._src.getSnapshot()));
+      } catch (err) {
+        linkFailed(this);
+        throw err;
+      }
     }
     if (sc._sub) linkDep(this, sc._sub);
     return this._val;

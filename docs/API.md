@@ -81,6 +81,16 @@ Library signals implement `peek(): T`. It reads the current value, including any
 | `onWatched` | `onWatched(sig: ReadableSignal<any>, listener: WatchedHook): Unsubscribe` | Fires when `sig` transitions from 0 → ≥1 subscribers. May return a `CleanupFn` invoked on unwatch. |
 | `onUnwatched` | `onUnwatched(sig: ReadableSignal<any>, listener: UnwatchedHook): Unsubscribe` | Fires when `sig` transitions from ≥1 → 0 subscribers. |
 
+#### Errors in `computed`
+
+An error thrown by a `computed` function is a result like any other:
+
+- It is cached. Every read throws the same error object until a dependency changes, without running the function again. A computed that throws without having read any signal keeps its error, just as it would keep a value; `subscribe()` on it makes a fresh attempt.
+- It propagates. A `computed` or `effect` that wraps `signal.get()` in `try`/`catch` catches the error whenever it occurs, stays subscribed to the failing signal, and re-runs when that signal recovers.
+- If nothing catches it, it is thrown from the read, or from the `set()` / `batch()` / `flush()` that ran the affected subscriber. Subscribers are not called for errors, nor when the signal recovers to the value they already have.
+
+Errors that do not depend on signals are not cached; the next read outside a computation tries again. These are `NotReady` and thrown promises, `Error('Cycle')`, and errors thrown by `equals`, by `onWatched` / `onUnwatched` hooks, or by an external source's `getSnapshot()`. The same goes for an error caused by one of them further upstream. If you throw because of state outside the graph, throw `NotReady` or make that state a signal.
+
 ---
 
 ### Async reads with `@zwire/core/resource`

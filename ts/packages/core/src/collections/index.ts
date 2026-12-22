@@ -7,6 +7,7 @@ import {
   endBatch,
   getCommittedVersion,
   linkDep,
+  linkFailed,
   propagate,
   resolveDepNode,
   resolveScope,
@@ -797,7 +798,12 @@ class TopKSignal<T, K> extends AtomNode<readonly T[]> {
     const sc = this._scope;
     if (sc._draft) return sc._draft.readAtom(this);
     if (this._d || (!this._w && this._rv !== this._c._ver)) {
-      syncView(this._c, this, false);
+      try {
+        syncView(this._c, this, false);
+      } catch (err) {
+        linkFailed(this);
+        throw err;
+      }
     }
     if (sc._sub) linkDep(this, sc._sub);
     return this._val;

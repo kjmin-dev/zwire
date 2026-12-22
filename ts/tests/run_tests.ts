@@ -46,6 +46,7 @@ import { test24Svelte5Adapter } from './svelte.test.ts';
 import { test28WireProtocolV5 } from './protocol_v5.test.ts';
 import { test29WsFaultInjectionChaos } from './ws_chaos.test.ts';
 import { test30ApiFreezeAndSoak } from './soak.test.ts';
+import { test31ComputedErrors } from './computed_errors.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 const noop = (): void => {};
@@ -1860,6 +1861,11 @@ const SUITES: readonly Suite[] = [
     id: 30,
     name: 'Soak: v0.5.0 API freeze export verification + rapid scope/tx/collection/session create-dispose GC soak',
     fn: test30ApiFreezeAndSoak,
+  },
+  {
+    id: 31,
+    name: 'Computed errors: consumer catch, caching, transient retry, surfacing + 160-graph differential fuzz',
+    fn: test31ComputedErrors,
   },
 ];
 
