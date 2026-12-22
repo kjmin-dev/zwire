@@ -15,6 +15,8 @@
 extern crate alloc;
 
 #[cfg(feature = "core")]
+mod change_feed;
+#[cfg(feature = "core")]
 pub mod optics;
 #[cfg(feature = "core")]
 pub mod resource;

@@ -315,9 +315,9 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
             } else {
                 None
             };
-            col.upsert(row);
+            let displaced = col.replace(row);
             drop(col);
-            drop(removed);
+            drop((removed, displaced));
             Some((delta, false))
         } else {
             // Repeated insertions between the same neighbors can exhaust their numeric gap.
@@ -464,7 +464,8 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
                         })
                         .collect()
                 };
-                self.data.borrow_mut().upsert_many(prepared);
+                let displaced = self.data.borrow_mut().replace_many(prepared);
+                drop(displaced);
                 return BulkOutcome::Incremental(deltas);
             }
 

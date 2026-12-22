@@ -60,13 +60,13 @@ fn replace_entry_value_parts<T, K>(
     next_rev: &mut u64,
     slot: u32,
     value: T,
-) {
+) -> T {
     let rev = next_nonzero_rev(next_rev);
     let entry = entries[slot as usize]
         .as_mut()
         .expect("replacing live slot");
-    entry.value = value;
     entry.rev = rev;
+    core::mem::replace(&mut entry.value, value)
 }
 
 /// Exact incremental filtered + sorted collection backed directly by a `BTreeSet<(S, K, u32)>`
@@ -198,6 +198,14 @@ where
 
     /// Inserts or replaces an item in `O(log N)` with `O(1)` Top-K boundary pruning.
     pub fn upsert(&mut self, item: T) {
+        drop(self.replace(item));
+    }
+
+    /// Like [`Self::upsert`], but hands back the item it displaced.
+    ///
+    /// Lets a caller that guards the collection run the displaced item's destructor after
+    /// releasing the guard.
+    pub fn replace(&mut self, item: T) -> Option<T> {
         let id = (self.get_id)(&item);
         if let Some(&slot) = self.by_id.get(&id) {
             let old_entry = self.entry(slot);
@@ -206,44 +214,30 @@ where
             let new_in = self.filter.matches(&item);
             let new_sk = new_in.then(|| (self.sort_key)(&item));
 
+            // Mark views and drop the old index key before the entry is overwritten.
             match (old_sk, new_sk) {
+                (Some(old_s), Some(new_s)) if old_s == new_s => {
+                    self.mark_views_for_point(old_s, &id);
+                }
                 (Some(old_s), Some(new_s)) => {
-                    if old_s == new_s {
-                        replace_entry_value_parts(
-                            &mut self.entries,
-                            &mut self.next_rev,
-                            slot,
-                            item,
-                        );
-                        self.mark_views_for_point(old_s, &id);
-                    } else {
-                        self.mark_views_for_two_points(old_s, new_s, &id);
-                        self.sorted.remove(&(old_s, id.clone(), slot));
-                        replace_entry_value_parts(
-                            &mut self.entries,
-                            &mut self.next_rev,
-                            slot,
-                            item,
-                        );
-                        self.sorted.insert((new_s, id, slot));
-                    }
+                    self.mark_views_for_two_points(old_s, new_s, &id);
+                    self.sorted.remove(&(old_s, id.clone(), slot));
+                    self.sorted.insert((new_s, id, slot));
                 }
                 (Some(old_s), None) => {
                     self.mark_views_for_point(old_s, &id);
                     self.sorted.remove(&(old_s, id, slot));
-                    replace_entry_value_parts(&mut self.entries, &mut self.next_rev, slot, item);
                 }
                 (None, Some(new_s)) => {
-                    replace_entry_value_parts(&mut self.entries, &mut self.next_rev, slot, item);
                     self.mark_views_for_point(new_s, &id);
                     self.sorted.insert((new_s, id, slot));
                 }
-                (None, None) => {
-                    replace_entry_value_parts(&mut self.entries, &mut self.next_rev, slot, item);
-                }
+                (None, None) => {}
             }
+            let displaced =
+                replace_entry_value_parts(&mut self.entries, &mut self.next_rev, slot, item);
             self.version += 1;
-            return;
+            return Some(displaced);
         }
 
         let new_in = self.filter.matches(&item);
@@ -261,10 +255,28 @@ where
             self.sorted.insert((new_s, id, slot));
         }
         self.version += 1;
+        None
     }
 
     /// Inserts or replaces a batch of items.
     pub fn upsert_many<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = T>,
+    {
+        self.upsert_batch(items, &mut drop);
+    }
+
+    /// Like [`Self::upsert_many`], but hands back every item it displaced.
+    pub fn replace_many<I>(&mut self, items: I) -> Vec<T>
+    where
+        I: IntoIterator<Item = T>,
+    {
+        let mut displaced = Vec::new();
+        self.upsert_batch(items, &mut |item| displaced.push(item));
+        displaced
+    }
+
+    fn upsert_batch<I>(&mut self, items: I, displaced: &mut impl FnMut(T))
     where
         I: IntoIterator<Item = T>,
     {
@@ -273,7 +285,7 @@ where
             return;
         };
         let Some(second) = iter.next() else {
-            self.upsert(first);
+            self.replace(first).into_iter().for_each(displaced);
             return;
         };
 
@@ -288,12 +300,12 @@ where
                 match self.by_id.entry(id) {
                     MapEntry::Occupied(occ) => {
                         let slot = *occ.get();
-                        replace_entry_value_parts(
+                        displaced(replace_entry_value_parts(
                             &mut self.entries,
                             &mut self.next_rev,
                             slot,
                             item,
-                        );
+                        ));
                     }
                     MapEntry::Vacant(vac) => {
                         let key = vac.key().clone();
@@ -336,7 +348,7 @@ where
             .chain(core::iter::once(second))
             .chain(iter)
         {
-            self.upsert(item);
+            self.replace(item).into_iter().for_each(&mut *displaced);
         }
     }
 
@@ -370,6 +382,18 @@ where
         if had_indexed {
             self.mark_all_views_dirty();
         }
+    }
+
+    /// Removes all items like [`Self::clear`] and returns them unordered.
+    ///
+    /// Dropping the iterator drops the items, so a caller that guards the collection can run
+    /// their destructors after releasing the guard.
+    pub fn take_all(&mut self) -> impl Iterator<Item = T> + use<T, K, S, IdFn, SkFn, Flt> {
+        let entries = core::mem::take(&mut self.entries);
+        // `clear` returns early when only vacant slots are left.
+        self.free_slots.clear();
+        self.clear();
+        entries.into_iter().flatten().map(|e| e.value)
     }
 
     /// Extracts references to the first `k` indexed items.
