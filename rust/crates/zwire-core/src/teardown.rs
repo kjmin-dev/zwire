@@ -78,3 +78,21 @@ impl<T> Teardowns<T> {
         self.slots.len()
     }
 }
+
+/// Whether to [`sweep`] a list before pushing to it. Small lists are left alone.
+pub(crate) const fn is_sweep_due<T>(list: &Vec<T>) -> bool {
+    list.len() == list.capacity() && list.len() >= 32
+}
+
+/// Removes entries that are no longer `live` from a full `list`, so that a long-lived owner does
+/// not grow with every resource it ever tracked. Returns them, and the caller drops them after
+/// releasing the scope's guard.
+pub(crate) fn sweep<T>(list: &mut Vec<T>, live: impl Fn(&T) -> bool) -> Vec<T> {
+    let visited = list.len();
+    let dead = list.extract_if(.., |entry| !live(entry)).collect();
+    if list.len() > visited / 2 {
+        // Leave room for as many pushes as this sweep visited entries.
+        list.reserve(visited);
+    }
+    dead
+}

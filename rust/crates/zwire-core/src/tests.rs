@@ -2366,6 +2366,96 @@ on_both_scopes!(
     }
 );
 
+on_both_scopes!(
+    long_lived_owner_forgets_what_ended_early,
+    long_lived_sync_owner_forgets_what_ended_early,
+    |scope| {
+        let mut owner = scope.owner();
+        let kept = owner.atom(0i32);
+        owner.subscribe(kept, |_| {});
+        for _ in 0..500 {
+            let atom = owner.atom(1i32);
+            owner.subscribe(atom, |_| {});
+            assert!(scope.dispose(atom));
+            owner.subscribe(atom, |_| {});
+        }
+        let entries = scope.owned_entry_count(owner.id());
+        assert!(entries <= 64, "{entries} entries for two live resources");
+        assert_eq!(scope.live_node_count(), 2);
+
+        // Entries that are still live survive every sweep.
+        let live: Vec<_> = (0..100).map(|i| owner.atom(i)).collect();
+        owner.dispose();
+        assert_eq!(scope.live_node_count(), 0);
+        assert!(!scope.dispose(live[0]));
+    }
+);
+
+on_both_scopes!(
+    disposing_a_signal_releases_its_subscriptions,
+    disposing_a_sync_signal_releases_its_subscriptions,
+    |scope| {
+        use std::sync::Arc;
+
+        let capture = Arc::new(());
+        let held = Arc::clone(&capture);
+        let atom = scope.atom(1i32);
+        let sub = scope.subscribe(atom, move |_| {
+            let _ = &held;
+        });
+        assert!(scope.dispose(atom));
+        assert_eq!(Arc::strong_count(&capture), 1, "the listener was dropped");
+        assert_eq!(scope.live_node_count(), 0);
+
+        // The handle is inert now, even if its slots are in use again.
+        let reused = scope.atom(2i32);
+        let next = scope.subscribe(reused, |_| {});
+        drop(sub);
+        assert_eq!(scope.live_node_count(), 2);
+        drop(next);
+    }
+);
+
+on_both_scopes!(
+    disposing_a_subscription_node_releases_its_link,
+    disposing_a_sync_subscription_node_releases_its_link,
+    |scope| {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let unwatched = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let atom = scope.atom(1i32);
+        let count = Arc::clone(&unwatched);
+        let _hook = scope.on_unwatched(atom, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let sub = scope.subscribe(atom, |_| {});
+        let id = scope.inspect_graph()[0].subscribers[0];
+        assert!(scope.dispose_id(id));
+        assert!(!scope.dispose_id(id));
+        assert_eq!(scope.inspect_graph()[0].subscribers.len(), 0);
+        assert_eq!(unwatched.load(Ordering::SeqCst), 1);
+        drop(sub);
+        assert_eq!(unwatched.load(Ordering::SeqCst), 1);
+
+        // Disposing a queued subscription keeps the ones queued behind it.
+        let first = scope.subscribe(atom, |_| {});
+        let count = Arc::clone(&runs);
+        let _second = scope.subscribe(atom, move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        scope.batch(|| {
+            scope.set(atom, 2);
+            let id = scope.inspect_graph()[0].subscribers[0];
+            assert!(scope.dispose_id(id));
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(scope.live_node_count(), 2);
+        drop(first);
+    }
+);
+
 #[test]
 fn disposed_scope_releases_companion_state() {
     let scope = Scope::new();
