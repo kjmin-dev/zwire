@@ -6,10 +6,12 @@ import {
   createAtom,
   defaultScope,
   defineProp,
+  ensureAtomExt,
   isDraftStoreTarget,
   registerScopeCleanup,
   resolveDepNode,
   resolveScope,
+  valuesEqual,
   type DraftInterceptor,
   type LiftedWritableSignal,
 } from '../core/internal.ts';
@@ -125,49 +127,99 @@ const UNSET = /* @__PURE__ */ Symbol();
 const FOCUS_CACHE = /* @__PURE__ */ new WeakMap<WritableSignal<any>, FocusCacheRoot>();
 const MAX_FOCUS_CACHE = 256;
 
-interface IdleTimer {
-  id: ReturnType<typeof setTimeout>;
-  /** Used since the timer started: expire one more ttl later instead. */
-  hit: boolean;
+const MIN_PARKED_SWEEP = 64;
+
+/** An entry of a map with a ttl. */
+class IdleAtom<V> extends AtomNode<V> {
+  declare _init: V;
+  /** Used since the last sweep. */
+  declare _hit: boolean;
+  /** Version when the last watcher left. A value written since then outlives the ttl. */
+  declare _uv: number;
+
+  constructor(scope: ScopeImpl, init: V, options: AtomOptions<V>) {
+    super(scope, init, options);
+    this._init = init;
+    this._hit = false;
+    this._uv = -1;
+  }
 }
 
-function clearTimer<K, V>(m: AtomMapImpl<K, V>, key: K): void {
-  const tm = m._tm;
-  const t = tm?.get(key);
-  if (t === undefined) return;
-  clearTimeout(t.id);
-  tm!.delete(key);
-  if (tm!.size === 0) m._un!();
+function touch<K, V>(m: AtomMapImpl<K, V>, atom: AtomNode<V>): void {
+  const waiting = m._tm !== undefined;
+  (atom as IdleAtom<V>)._hit = waiting;
+  if (!waiting && (atom.flags & F_WATCHING) === 0) arm(m);
 }
 
-function touch<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
-  if ((atom.flags & F_WATCHING) !== 0) return;
-  const t = m._tm?.get(key);
-  if (t !== undefined) t.hit = true;
-  else startTimer(m, key, atom);
+/** One timer serves the whole map, so a key expires between one and two ttls after its last use. */
+function arm<K, V>(m: AtomMapImpl<K, V>): void {
+  // Disposing the scope unwatches its keys.
+  if (m._sc._disposed) return;
+  m._tm = sweepLater(new WeakRef(m), m._tl);
+  m._un ??= registerScopeCleanup(m._sc, () => m.clear());
 }
 
-function startTimer<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
-  clearTimer(m, key);
-  const tm = (m._tm ??= new Map());
-  // Only pending timers need the scope: a map without them is garbage once dropped.
-  if (tm.size === 0) m._un = registerScopeCleanup(m._sc, () => m.clear());
+// Apart from arm(), whose closure context would let the timer retain the map and its scope.
+function sweepLater(
+  ref: WeakRef<AtomMapImpl<any, any>>,
+  ms: number,
+): ReturnType<typeof setTimeout> {
   const id = setTimeout(() => {
-    clearTimer(m, key);
-    if (t.hit || atom._ext?.intents?.length) {
-      startTimer(m, key, atom);
-      return;
-    }
-    tryEvict(m, key, atom);
-    enforceMaxEntries(m, UNSET);
-  }, m._tl);
+    const m = ref.deref();
+    if (m !== undefined) sweepIdle(m);
+  }, ms);
   (id as { unref?: () => void }).unref?.();
-  const t: IdleTimer = { id, hit: false };
-  tm.set(key, t);
+  return id;
+}
+
+function disarm<K, V>(m: AtomMapImpl<K, V>): void {
+  clearTimeout(m._tm);
+  m._tm = undefined;
+  m._un?.();
+  m._un = undefined;
+}
+
+function sweepIdle<K, V>(m: AtomMapImpl<K, V>): void {
+  let waiting = false;
+  m._tm = undefined;
+  for (const [key, a] of m._m) {
+    const atom = a as IdleAtom<V>;
+    if (atom.flags & F_WATCHING) continue;
+    if (atom._hit || isPinnedAtom(atom)) {
+      atom._hit = false;
+      waiting = true;
+    } else if (
+      (m._ev === 'unwatched' && atom._uv === atom._version) ||
+      valuesEqual(m._eq, atom._val, atom._init)
+    ) {
+      park(m, key, atom);
+    }
+  }
+  if (waiting) arm(m);
+  else disarm(m);
+  enforceMaxEntries(m, UNSET);
+}
+
+/** Expires an entry, but keeps its atom the key's atom for as long as anything still uses it. */
+function park<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
+  evictEntry(m, key, atom);
+  const wk = (m._wk ??= new Map());
+  wk.set(key, new WeakRef(atom));
+  ensureAtomExt(atom).onValueChange = () => unpark(m, key, atom);
+  if (wk.size < m._wl) return;
+  for (const [k, ref] of wk) if (ref.deref() === undefined) wk.delete(k);
+  m._wl = Math.max(MIN_PARKED_SWEEP, wk.size * 2);
+}
+
+function unpark<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
+  if (m._wk === undefined || m._wk.get(key)?.deref() !== atom) return;
+  m._wk.delete(key);
+  m._m.set(key, atom);
+  touch(m, atom);
+  enforceMaxEntries(m, key);
 }
 
 function evictEntry<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
-  clearTimer(m, key);
   m._m.delete(key);
   m._in?.delete(key);
   if (m._la === atom) {
@@ -186,10 +238,7 @@ function isPinnedAtom<V>(atom: AtomNode<V>): boolean {
 function tryEvict<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
   if (m._m.get(key) !== atom || isPinnedAtom(atom)) return;
   if (m._ev === 'unchanged') {
-    const init = m._in!.get(key) as V;
-    const eq = m._eq;
-    const cur = atom._val;
-    if (!(eq !== undefined ? eq(cur, init) : Object.is(cur, init))) return;
+    if (!valuesEqual(m._eq, atom._val, m._in!.get(key) as V)) return;
   }
   evictEntry(m, key, atom);
 }
@@ -211,25 +260,23 @@ function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
   if (m._eq !== undefined) opts.equals = m._eq;
   const ev = m._ev;
   if (ev !== 'none' || m._mx > 0) {
-    if (ev === 'unchanged') (m._in ??= new Map()).set(key, init);
-    const onIdle = (): void => {
-      if (ev !== 'none') tryEvict(m, key, atom);
-      enforceMaxEntries(m, UNSET);
-    };
     if (m._tl > 0) {
-      opts.onWatched = () => {
-        if (m._m.get(key) === atom) clearTimer(m, key);
-      };
+      opts.onWatched = () => unpark(m, key, atom);
       opts.onUnwatched = () => {
         if (m._m.get(key) !== atom) return;
-        startTimer(m, key, atom);
+        (atom as IdleAtom<V>)._uv = atom._version;
+        touch(m, atom);
         enforceMaxEntries(m, UNSET);
       };
     } else {
-      opts.onUnwatched = onIdle;
+      if (ev === 'unchanged') (m._in ??= new Map()).set(key, init);
+      opts.onUnwatched = () => {
+        if (ev !== 'none') tryEvict(m, key, atom);
+        enforceMaxEntries(m, UNSET);
+      };
     }
   }
-  atom = createAtom(m._sc, init, opts);
+  atom = m._tl > 0 ? new IdleAtom(m._sc, init, opts) : createAtom(m._sc, init, opts);
   m._m.set(key, atom);
   enforceMaxEntries(m, key);
   return atom;
@@ -244,8 +291,11 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   declare _mx: number;
   declare _m: Map<K, AtomNode<V>>;
   declare _in: Map<K, V> | undefined;
-  declare _tm: Map<K, IdleTimer> | undefined;
-  /** Unregisters the scope cleanup held while timers are pending. */
+  declare _tm: ReturnType<typeof setTimeout> | undefined;
+  /** Expired atoms that may still be in use, and the size at which collected ones are swept. */
+  declare _wk: Map<K, WeakRef<AtomNode<V>>> | undefined;
+  declare _wl: number;
+  /** Unregisters the scope cleanup held while the timer is pending. */
   declare _un: Unsubscribe | undefined;
   declare _lk: K | typeof UNSET;
   declare _la: AtomNode<V> | undefined;
@@ -255,11 +305,15 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
     this._fn = fn;
     this._ev = opts?.eviction ?? 'unchanged';
     this._eq = opts?.equals;
-    this._tl = this._ev !== 'none' && opts?.ttl !== undefined && opts.ttl > 0 ? opts.ttl : 0;
+    // Nothing is ever watched in an SSR scope, and a request must not wait for a timer to be freed.
+    const ttl = this._ev === 'none' || sc.mode === 'ssr' ? 0 : (opts?.ttl ?? 0);
+    this._tl = ttl > 0 ? ttl : 0;
     this._mx = opts?.maxEntries ?? 0;
     this._m = new Map();
     this._in = undefined;
     this._tm = undefined;
+    this._wk = undefined;
+    this._wl = MIN_PARKED_SWEEP;
     this._un = undefined;
     this._lk = UNSET;
     this._la = undefined;
@@ -271,19 +325,21 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
 
   get(key: K): Atom<V> {
     if (this._la !== undefined && Object.is(this._lk, key)) {
-      if (this._tl > 0) touch(this, key, this._la);
+      if (this._tl > 0) touch(this, this._la);
       return this._la;
     }
     let atom = this._m.get(key);
     if (atom === undefined) {
-      atom = createMapEntry(this, key);
+      atom = this._wk?.get(key)?.deref();
+      if (atom !== undefined) unpark(this, key, atom);
+      else atom = createMapEntry(this, key);
     } else {
       if (this._mx > 0) {
         this._m.delete(key);
         this._m.set(key, atom);
       }
     }
-    if (this._tl > 0) touch(this, key, atom);
+    if (this._tl > 0) touch(this, atom);
     this._lk = key;
     this._la = atom;
     return atom;
@@ -308,17 +364,16 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   }
 
   delete(key: K): boolean {
+    this._wk?.delete(key);
     const atom = this._m.get(key);
-    if (atom === undefined) {
-      clearTimer(this, key);
-      return false;
-    }
+    if (atom === undefined) return false;
     evictEntry(this, key, atom);
     return true;
   }
 
   clear(): void {
-    if (this._tm !== undefined) for (const key of this._tm.keys()) clearTimer(this, key);
+    disarm(this);
+    this._wk = undefined;
     this._m.clear();
     this._in?.clear();
     this._lk = UNSET;
