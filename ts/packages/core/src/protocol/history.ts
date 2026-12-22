@@ -1,3 +1,4 @@
+import type { ScopeImpl } from '../core/internal.ts';
 import type { StatePatch } from './index.ts';
 
 export function remember(ids: Set<string>, txId: string, limit = 256): void {
@@ -19,4 +20,9 @@ export class TransactionHistory {
     for (const txId of new Set(fresh.map((p) => p.txId))) remember(this.received, txId, this.limit);
     return fresh;
   }
+}
+
+/** Whether the write or change at hand is neither hydration nor made by the session or bridge that keeps `history`. */
+export function isLocalWrite(sc: ScopeImpl, history: TransactionHistory): boolean {
+  return sc._origin !== true && sc._origin !== history;
 }

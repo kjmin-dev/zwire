@@ -334,12 +334,12 @@ export function registerKeyedSignal<T>(
     const val = hyd.get(key) as T;
     hyd.delete(key);
     if (hyd.size === 0) scope._hydrated = undefined;
-    const prevHyd = scope._hydrating;
-    scope._hydrating = true;
+    const prevOrigin = scope._origin;
+    scope._origin = true;
     try {
       writeSignalBase(scope, sig, val);
     } finally {
-      scope._hydrating = prevHyd;
+      scope._origin = prevOrigin;
     }
   }
   registerScopeKey(scope, key, sig);

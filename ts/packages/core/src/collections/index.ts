@@ -1216,31 +1216,43 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   declare _revision?: AtomNode<number>;
   declare _ksMap?: Map<K, WeakRef<AtomNode<number>>>;
   declare _ch?: Set<ChangeListener<T, K>>;
-  declare _cq?: (readonly [readonly CollectionChange<T, K>[], readonly ChangeListener<T, K>[]])[];
+  declare _cq?: (readonly [
+    changes: readonly CollectionChange<T, K>[],
+    listeners: readonly ChangeListener<T, K>[],
+    origin: ScopeImpl['_origin'],
+  ])[];
   private sizeView?: Computed<number>;
   private indexedSizeView?: Computed<number>;
 
   /** Delivers in commit order: a listener's own writes queue behind the change being delivered. */
   private _emit(changes: readonly CollectionChange<T, K>[]): void {
-    const entry = [changes, [...this._ch!]] as const;
+    const sc = this._sc;
+    const own = sc._origin;
+    const entry = [changes, [...this._ch!], own] as const;
     if (this._cq !== undefined) {
       this._cq.push(entry);
       return;
     }
-    for (const [batch, listeners] of (this._cq = [entry])) {
+    let failed: (() => never) | undefined;
+    for (const [batch, listeners, origin] of (this._cq = [entry])) {
+      sc._origin = origin;
       for (const listener of listeners) {
         if (!this._ch?.has(listener)) continue;
         try {
           listener(batch);
         } catch (err) {
-          // Surface at the flush, like effect errors: siblings and rollbacks must finish.
-          scheduleFlushHook(this._sc, () => {
+          const rethrow = (): never => {
             throw err;
-          });
+          };
+          // Surface at the flush, like effect errors: siblings and rollbacks must finish.
+          if (sc.mode === 'ssr') failed ??= rethrow;
+          else scheduleFlushHook(sc, rethrow);
         }
       }
     }
+    sc._origin = own;
     this._cq = undefined;
+    failed?.();
   }
 
   /** Emits inside the batch, before effects can commit follow-up writes. */
@@ -1556,8 +1568,11 @@ export function createTransactionalCollection<T, K = number>(
   function commitBase(write: () => void): void {
     runBatch(scope, () => {
       const ver = base._ver;
-      write();
-      if (base._ver !== ver) overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+      try {
+        write();
+      } finally {
+        if (base._ver !== ver) overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+      }
     });
   }
 

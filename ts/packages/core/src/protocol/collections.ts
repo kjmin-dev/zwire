@@ -1,4 +1,4 @@
-import { TransactionHistory, remember } from './history.ts';
+import { TransactionHistory, isLocalWrite, remember } from './history.ts';
 import {
   ScopeImpl,
   endBatch,
@@ -263,7 +263,6 @@ export function createCollectionSyncBridge(
 
   const pending = new Map<string, CollectionDelta[]>();
   const history = new TransactionHistory(opts.historySize);
-  let applyingRemote = false;
   let disposed = false;
 
   const reportPushError = (err: unknown, patches: readonly CollectionPatch[]): void => {
@@ -303,7 +302,7 @@ export function createCollectionSyncBridge(
   for (const [name, binding] of bindings) {
     if (binding.collection.subscribeChanges) {
       const unsub = binding.collection.subscribeChanges((changes) => {
-        if (disposed || applyingRemote || sc._hydrating) return;
+        if (disposed || !isLocalWrite(sc, history)) return;
         if (filter !== undefined && !filter(name)) return;
         let list = pending.get(name);
         if (!list) pending.set(name, (list = []));
@@ -325,8 +324,9 @@ export function createCollectionSyncBridge(
       for (const txId of new Set(fresh.map((p) => p.txId))) {
         remember(history.received, txId, history.limit);
       }
+      const prevOrigin = sc._origin;
       sc._batchDepth++;
-      applyingRemote = true;
+      sc._origin = history;
       try {
         for (let i = 0; i < fresh.length; i++) {
           const patch = fresh[i]!;
@@ -338,7 +338,7 @@ export function createCollectionSyncBridge(
         for (const p of fresh) history.received.delete(p.txId);
         throw err;
       } finally {
-        applyingRemote = false;
+        sc._origin = prevOrigin;
         endBatch(sc);
       }
     });

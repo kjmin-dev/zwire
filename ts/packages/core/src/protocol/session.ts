@@ -1,4 +1,4 @@
-import { TransactionHistory, remember } from './history.ts';
+import { TransactionHistory, isLocalWrite, remember } from './history.ts';
 import {
   applyCollectionPatchToBinding,
   materializeCollectionDeltas,
@@ -12,6 +12,7 @@ import {
   applyRemoteStatePatch,
   markTombstone,
   materializePendingPatches,
+  mergeFields,
   trackLocalWrites,
   type PendingOp,
 } from './patch_ops.ts';
@@ -190,8 +191,10 @@ export interface WireSessionOptions {
   role?: 'client' | 'server';
   peerId?: string;
   /**
-   * Identity of the sequence numbering. A server must use a new value whenever its `ReplayLog` does
-   * not continue the previous one, so that returning clients get a snapshot instead of a replay.
+   * On a server, names the log that sequence numbers count in, sent as `log:<sessionId>`. It must
+   * change whenever the `ReplayLog` does not continue the previous one, so that returning clients
+   * get a snapshot instead of a replay. On a client, it is a label sent to servers that do not name
+   * their log.
    */
   sessionId?: string;
   capabilities?: readonly WireCapability[];
@@ -229,6 +232,10 @@ export interface WireSessionHandle {
   ping(): void;
   sendSnapshot(): void;
   deleteKey(key: string): void;
+  /**
+   * Settles or reverts `layer` with the answer to a transaction that was sent by other means. The
+   * session does not know its contents, so an `ack` has to bring the committed values.
+   */
   bindOptimistic(
     txId: string,
     layer: OptimisticLayerLike,
@@ -251,11 +258,14 @@ interface NewerMark {
   /** Its LSN, or the last one applied before it arrived. */
   readonly seq: bigint;
   readonly local: boolean;
+  /** Committed by a transaction sent earlier, so it only counts if the LSNs say so. */
+  readonly early: boolean;
+  /** Current value of a field. */
   readonly value?: unknown;
 }
 
 interface NewerValues {
-  readonly whole?: NewerMark;
+  whole?: NewerMark;
   readonly fields: Map<string, NewerMark>;
 }
 
@@ -263,6 +273,7 @@ interface PendingOptimisticEntry {
   layer: OptimisticLayerLike;
   /** Confirmed as sent by a plain ack; emptied once the sequenced broadcast has been applied. */
   patches: readonly StatePatch[];
+  readonly keys: ReadonlySet<string>;
   readonly newer: Map<string, NewerValues>;
   /** Settled at this LSN, whose own frame may still arrive. */
   settledAt?: bigint;
@@ -273,6 +284,10 @@ interface PendingOptimisticEntry {
 }
 
 const isLocal = (mark: NewerMark): boolean => mark.local;
+
+/** Tells a `sessionId` that names a log from the label older peers give to a connection. */
+const LOG_PREFIX = 'log:';
+const isLogId = (id?: string): boolean => !!id?.startsWith(LOG_PREFIX);
 
 const DEFAULT_CAPABILITIES: readonly WireCapability[] = [
   'ack',
@@ -319,7 +334,7 @@ export function createWireSession(
   let lastAppliedSeq: bigint = opts?.initialSeq !== undefined ? toSeqBigInt(opts.initialSeq) : 0n;
   let lastRttMs: number | undefined;
   let resumeRequestedFor: bigint | undefined;
-  /** Log that `lastAppliedSeq` counts in, once the peer has named it. */
+  /** Log that `lastAppliedSeq` counts in, once the peer has named it. Our own label until then. */
   let logId = opts?.sessionId;
   /** Applied LSN that only an ack or nack has accounted for. */
   let ackedSeq: bigint | undefined;
@@ -329,7 +344,6 @@ export function createWireSession(
   /** The peer's log is not the one we followed, so no sequenced frame applies before a snapshot. */
   let awaitingSnapshot = false;
   let disposed = false;
-  let applyingRemote = false;
 
   const pending = new Map<string, PendingOp>();
   const pendingCollections = new Map<string, CollectionDelta[]>();
@@ -440,15 +454,15 @@ export function createWireSession(
 
   /** Runs `fn` as one inbound batch. Throws only if `fn` itself failed. */
   const transact = (fn: () => void, quiet = false): void => {
-    const prev = applyingRemote;
+    const prev = sc._origin;
     sc._batchDepth++;
-    applyingRemote = true;
+    sc._origin = history;
     try {
       fn();
     } finally {
-      applyingRemote = prev || quiet;
+      if (!quiet) sc._origin = prev;
       guard(() => endBatch(sc));
-      applyingRemote = prev;
+      sc._origin = prev;
     }
   };
 
@@ -482,51 +496,80 @@ export function createWireSession(
     }
   };
 
-  /** Records values newer than the in-flight transactions sent before `until`. */
+  /** Records written values as newer than the other in-flight transactions, if `by` one of them. */
   const supersede = (
     patches: readonly StatePatch[],
     seq = lastAppliedSeq,
     local = false,
-    until?: PendingOptimisticEntry,
+    by?: PendingOptimisticEntry,
   ): void => {
+    let sentLater = false;
     for (const entry of pendingOptimistic.values()) {
-      if (entry === until) return;
-      for (const { key, op, fields, deletes } of patches) {
-        if (!entry.patches.some((p) => p.key === key)) continue;
-        if (op !== 'fields') {
-          entry.newer.set(key, { whole: { seq, local }, fields: new Map() });
-          continue;
-        }
+      if (entry === by) {
+        sentLater = true;
+        continue;
+      }
+      for (const { key, op, value, fields, deletes } of patches) {
+        if (!entry.keys.has(key)) continue;
         let marks = entry.newer.get(key);
         if (!marks) entry.newer.set(key, (marks = { fields: new Map() }));
-        for (const f of deletes ?? []) marks.fields.set(f, { seq, local });
-        for (const f in fields) marks.fields.set(f, { seq, local, value: fields[f] });
+        const known = marks.fields;
+        const mark = (old?: NewerMark, current?: unknown): NewerMark => ({
+          seq,
+          local,
+          early: sentLater && old?.early !== false,
+          value: current,
+        });
+        if (op === 'fields') {
+          for (const f of deletes ?? []) known.set(f, mark(known.get(f)));
+          for (const f in fields) known.set(f, mark(known.get(f), fields[f]));
+          continue;
+        }
+        for (const [f, old] of known) {
+          if (by?.newer.get(key)?.fields.get(f)?.local) continue;
+          if (sentLater)
+            known.set(f, mark(old, (value as Record<string, unknown> | undefined)?.[f]));
+          else known.delete(f);
+        }
+        marks.whole = mark(marks.whole);
       }
     }
   };
 
-  /** Rebases what the authority confirmed for `entry` under the values that are newer. */
+  /** Leaves out of inbound `patches` what unsent writes, or marks of `entry`, are newer than. */
   const underNewer = (
     entry: PendingOptimisticEntry | undefined,
     patches: readonly StatePatch[],
     isNewer: (mark: NewerMark) => boolean,
   ): readonly StatePatch[] => {
-    if (!entry) return patches;
+    if (!entry && !pending.size) return patches;
     const out: StatePatch[] = [];
     for (const patch of patches) {
-      const marks = entry.newer.get(patch.key);
-      if (pending.has(patch.key) || (marks?.whole && isNewer(marks.whole))) continue;
-      out.push(patch);
+      const { key, op, value, origin, txId } = patch;
+      const marks = entry?.newer.get(key);
+      const unsent = pending.get(key);
+      if ((unsent && unsent.kind !== 'fields') || (marks?.whole && isNewer(marks.whole))) continue;
+      const over = new Map<string, unknown>();
+      for (const [f, mark] of marks?.fields ?? []) if (isNewer(mark)) over.set(f, mark.value);
+      for (const [f, v] of unsent?.fields ?? []) over.set(f, v);
+      for (const f of unsent?.deletes ?? []) over.set(f, undefined);
+      if (!over.size) {
+        out.push(patch);
+        continue;
+      }
       const fields: Record<string, unknown> = {};
+      if (op === 'fields') {
+        for (const f in patch.fields) if (!over.has(f)) defineProp(fields, f, patch.fields[f]);
+        const deletes = patch.deletes?.filter((f) => !over.has(f));
+        out.push({ key, op, fields, deletes, origin, txId });
+        continue;
+      }
       const deletes: string[] = [];
-      for (const [f, mark] of marks?.fields ?? []) {
-        if (!isNewer(mark)) continue;
-        if (mark.value === undefined) deletes.push(f);
-        else defineProp(fields, f, mark.value);
+      for (const [f, v] of over) {
+        if (v === undefined) deletes.push(f);
+        else defineProp(fields, f, v);
       }
-      if (deletes.length || Object.keys(fields).length) {
-        out.push({ key: patch.key, op: 'fields', fields, deletes, origin: 'remote', txId: '' });
-      }
+      out.push({ key, value: mergeFields(value, { fields, deletes }), origin, txId });
     }
     return out;
   };
@@ -553,13 +596,14 @@ export function createWireSession(
     const patches = accept(frame.patches, !!entry, seen);
     const cols = accept(frame.collections, !!entry, seen);
     transact(() => {
-      const apply = (): void => write(underNewer(entry, patches, isLocal), cols);
+      const written = underNewer(entry, patches, isLocal);
+      const apply = (): void => write(written, cols);
       if (entry?.layer.active) entry.layer.settle(apply);
       else apply();
       if (entry) entry.patches = [];
       rememberAll(patches);
       rememberAll(cols);
-      supersede(patches, seq, false, entry);
+      supersede(written, seq, false, entry);
       advance(seq);
     });
   };
@@ -633,7 +677,7 @@ export function createWireSession(
           patches = underNewer(
             entry,
             confirmed,
-            (mark) => mark.local || seq === undefined || mark.seq >= seq,
+            (mark) => mark.local || (seq === undefined ? !mark.early : mark.seq >= seq),
           ).concat(patches);
         }
         const apply = (): void => write(patches, cols);
@@ -647,7 +691,10 @@ export function createWireSession(
         if (ahead || seq === lastAppliedSeq + 1n) {
           // The frame at `seq`, if there is one, still brings whatever else was committed there.
           if (entry) entry.settledAt = seq;
-          if (!ahead) lastAppliedSeq = ackedSeq = seq!;
+          if (!ahead) {
+            lastAppliedSeq = ackedSeq = seq;
+            dropSettled(seq - 1n);
+          }
         } else {
           rememberAll(answer, true);
           rememberAll(cols, true);
@@ -655,6 +702,9 @@ export function createWireSession(
         }
       });
     } catch (err) {
+      // The transaction ends here, so its broadcast is no longer an echo.
+      pendingOptimistic.delete(frame.txId);
+      history.sent.delete(frame.txId);
       entry?.reject(err);
       throw err;
     }
@@ -703,7 +753,7 @@ export function createWireSession(
     pending,
     isSynced,
     useFieldDeltas,
-    () => !disposed && !applyingRemote && !sc._hydrating,
+    () => !disposed && isLocalWrite(sc, history),
     () => scheduleFlushHook(sc, flushPending),
   );
   const unsubInst = local.stop;
@@ -713,7 +763,7 @@ export function createWireSession(
     if (binding.collection.subscribeChanges) {
       colUnsubs.push(
         binding.collection.subscribeChanges((changes) => {
-          if (disposed || applyingRemote || sc._hydrating) return;
+          if (disposed || !isLocalWrite(sc, history)) return;
           if (!isSynced(name)) return;
           let list = pendingCollections.get(name);
           if (!list) pendingCollections.set(name, (list = []));
@@ -749,16 +799,17 @@ export function createWireSession(
       peerId,
       capabilities,
       seq,
-      sessionId: opts?.sessionId,
+      sessionId: ownLog,
       heartbeatMs: opts?.heartbeatMs,
       resumed,
     });
     return seq;
   };
 
-  /** Whether `sessionId` names a log other than ours; peers that omit it are taken at their word. */
+  const ownLog = opts?.sessionId && LOG_PREFIX + opts.sessionId;
+  /** Whether `sessionId` names a log other than ours; peers that name none are trusted. */
   const isForeignLog = (sessionId?: string): boolean =>
-    !!sessionId && !!opts?.sessionId && sessionId !== opts.sessionId;
+    !!ownLog && isLogId(sessionId) && sessionId !== ownLog;
 
   const handleFrame = (frame: WireFrame): void => {
     if (disposed || sc.disposed) return;
@@ -786,8 +837,9 @@ export function createWireSession(
         negotiated = negotiateCapabilities(localCapabilities, frame.capabilities);
         headSeq = toSeqBigInt(frame.seq);
         const { sessionId, resumed } = frame;
-        const moved = sessionId !== undefined && logId !== undefined && sessionId !== logId;
-        if (sessionId !== undefined) logId = sessionId;
+        const named = isLogId(sessionId);
+        const moved = named && isLogId(logId) && sessionId !== logId;
+        if (named) logId = sessionId;
         state = 'ready';
         if (moved || (resumed !== undefined && headSeq < helloSeq)) {
           forgetLog();
@@ -957,6 +1009,7 @@ export function createWireSession(
       pendingOptimistic.set(txId, {
         layer,
         patches,
+        keys: new Set(patches.map((p) => p.key)),
         newer: new Map(),
         resolve,
         reject,
