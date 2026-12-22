@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
-import { atom, createScope, disposeScope, type ReactiveScope } from '../packages/core/src/index.ts';
+import {
+  atom,
+  batch,
+  createScope,
+  disposeScope,
+  type ReactiveScope,
+} from '../packages/core/src/index.ts';
 import {
   StmConflictError,
   createDraft,
@@ -15,7 +21,11 @@ import {
   type ObjectStore,
 } from '../packages/core/src/store/index.ts';
 import { createAtomMap, focus, lens } from '../packages/core/src/optics/index.ts';
-import { createTransactionalCollection } from '../packages/core/src/collections/index.ts';
+import {
+  createQueryCollection,
+  createTransactionalCollection,
+  type CollectionChange,
+} from '../packages/core/src/collections/index.ts';
 
 interface Fields {
   a: number;
@@ -428,5 +438,208 @@ export function testSelectorHandles(): void {
     disposeScope(sc);
     src.set('x');
     assert.strictEqual(is('x').get(), true);
+  }
+}
+
+function applyChanges(
+  replica: Map<number, number>,
+  changes: readonly CollectionChange<Row, number>[],
+): void {
+  for (const c of changes) {
+    if (c.op === 'clear') replica.clear();
+    else if (c.op === 'delete') replica.delete(c.id);
+    else replica.set(c.item.id, c.item.v);
+  }
+}
+
+const KINDS = ['query', 'transactional'] as const;
+function changeSource(kind: (typeof KINDS)[number], sc: ReactiveScope, init: Row[] = []) {
+  return kind === 'transactional'
+    ? rowsOf(sc, init)
+    : createQueryCollection<Row>({
+        scope: sc,
+        getId: (r) => r.id,
+        compare: (x, y) => x.v - y.v,
+        initial: init,
+      });
+}
+
+const text = (changes: readonly CollectionChange<Row, number>[]) =>
+  changes
+    .map((c) =>
+      c.op === 'upsert' ? `${c.item.id}=${c.item.v}` : c.op === 'delete' ? `-${c.id}` : '*',
+    )
+    .join();
+
+export function testChangeFeedOrder(): void {
+  for (const kind of KINDS) {
+    for (const batched of [false, true]) {
+      const go = (sc: ReactiveScope, fn: () => void) => (batched ? batch(fn, sc) : fn());
+      const msg = `${kind} batched=${batched}`;
+
+      // Write-back from a view subscriber
+      {
+        const sc = createScope();
+        const c = changeSource(kind, sc);
+        const log: string[] = [];
+        c.subscribeChanges((ch) => log.push(text(ch)));
+        c.topK(1).subscribe((rows) => {
+          if (rows[0] && rows[0].v > 100) c.upsert({ id: 1, v: 100 });
+        });
+        go(sc, () => c.upsert({ id: 1, v: 500 }));
+        assert.deepStrictEqual(log, ['1=500', '1=100'], msg);
+        assert.strictEqual(c.get(1)?.v, 100, msg);
+      }
+
+      // Nested write-back from change subscribers, for listeners on both sides of the writers
+      {
+        const sc = createScope();
+        const c = changeSource(kind, sc, [{ id: 9, v: 9 }]);
+        const logs: string[][] = [[], [], []];
+        c.subscribeChanges((ch) => logs[0]!.push(text(ch)));
+        c.subscribeChanges((ch) => {
+          if (text(ch) === '1=500') c.upsert({ id: 1, v: 100 });
+          if (text(ch) === '*') c.upsertMany([{ id: 4, v: 4 }]);
+        });
+        c.subscribeChanges((ch) => logs[1]!.push(text(ch)));
+        c.subscribeChanges((ch) => {
+          if (text(ch) === '1=100') c.delete(1);
+          if (text(ch) === '-1') c.clear();
+        });
+        c.subscribeChanges((ch) => logs[2]!.push(text(ch)));
+        go(sc, () => c.upsert({ id: 1, v: 500 }));
+        for (const log of logs) {
+          assert.deepStrictEqual(log, ['1=500', '1=100', '-1', '*', '4=4'], msg);
+        }
+        assert.deepStrictEqual([c.size, c.get(4)?.v], [1, 4], msg);
+      }
+
+      // Throwing listener: siblings still run, state is committed, the error surfaces once
+      {
+        const sc = createScope();
+        const c = changeSource(kind, sc);
+        const log: string[] = [];
+        let views = 0;
+        c.subscribeChanges((ch) => {
+          if (text(ch) === '1=1') c.upsert({ id: 2, v: 2 });
+          throw new Error('listener');
+        });
+        c.subscribeChanges((ch) => log.push(text(ch)));
+        c.topK(5).subscribe(() => views++);
+        assert.throws(() => go(sc, () => c.upsert({ id: 1, v: 1 })), /listener/, msg);
+        assert.deepStrictEqual(log, ['1=1', '2=2'], msg);
+        assert.deepStrictEqual([c.size, c.topK(5).get().length, views > 0], [2, 2, true], msg);
+        assert.throws(() => c.delete(1), /listener/);
+        assert.deepStrictEqual(log, ['1=1', '2=2', '-1'], msg);
+      }
+
+      // Joining or leaving mid-delivery
+      {
+        const sc = createScope();
+        const c = changeSource(kind, sc);
+        const late: string[] = [];
+        const gone: string[] = [];
+        let stop: (() => void) | undefined;
+        c.subscribeChanges((ch) => {
+          if (text(ch) !== '1=1') return;
+          c.upsert({ id: 1, v: 2 });
+          c.subscribeChanges((x) => late.push(text(x)));
+          stop?.();
+          c.upsert({ id: 1, v: 3 });
+        });
+        stop = c.subscribeChanges((ch) => gone.push(text(ch)));
+        go(sc, () => c.upsert({ id: 1, v: 1 }));
+        assert.deepStrictEqual(late, ['1=3'], msg);
+        assert.deepStrictEqual(gone, [], msg);
+      }
+    }
+
+    // A throwing view subscriber no longer hides the committed change from the feed
+    {
+      const sc = createScope();
+      const c = changeSource(kind, sc);
+      const log: string[] = [];
+      c.subscribeChanges((ch) => log.push(text(ch)));
+      c.topK(1).subscribe(() => {
+        throw new Error('view');
+      });
+      assert.throws(() => c.upsert({ id: 1, v: 1 }), /view/);
+      assert.deepStrictEqual(log, ['1=1']);
+    }
+  }
+}
+
+export function testChangeFeedFuzz(): void {
+  for (let run = 0; run < 160; run++) {
+    const rnd = makeRng(run * 104729 + 5);
+    const sc = createScope();
+    const kind = KINDS[run % 2]!;
+    const c = changeSource(kind, sc, [{ id: 0, v: 0 }]);
+    const replicas = [0, 1, 2].map(() => new Map([[0, 0]]));
+    let fuel = 0;
+    const mutate = () => {
+      const id = rnd(8);
+      const v = rnd(50);
+      const how = rnd(12);
+      if (how < 5) c.upsert({ id, v });
+      else if (how < 7) c.delete(id);
+      else if (how < 9) c.update(id, (r) => ({ ...r, id: rnd(3) ? r.id : v % 8, v: r.v + 1 }));
+      else if (how < 11) c.upsertMany(Array.from({ length: rnd(4) }, () => ({ id: rnd(8), v })));
+      else c.clear();
+    };
+    const writeBack = () => {
+      for (let n = rnd(3); n > 0 && fuel > 0; n--) {
+        fuel--;
+        mutate();
+      }
+      if (rnd(12) === 0) throw new Error('fuzz-listener');
+    };
+    c.subscribeChanges((ch) => applyChanges(replicas[0]!, ch));
+    c.subscribeChanges(writeBack);
+    c.subscribeChanges((ch) => applyChanges(replicas[1]!, ch));
+    c.topK(3).subscribe(writeBack);
+    c.subscribeChanges(writeBack);
+    c.subscribeChanges((ch) => applyChanges(replicas[2]!, ch));
+    for (let step = 0; step < 40; step++) {
+      fuel = rnd(6);
+      try {
+        const how = rnd(kind === 'transactional' ? 4 : 2);
+        if (how === 0) mutate();
+        else if (how === 1) {
+          batch(() => {
+            for (let n = rnd(4); n >= 0; n--) mutate();
+          }, sc);
+        } else if (how === 2) {
+          const before = new Map(c.getRange(0, 100).map((r) => [r.id, r.v]));
+          fuel = 0;
+          assert.throws(() =>
+            createOptimisticLayer(sc).settle(() => {
+              mutate();
+              mutate();
+              throw new Error('fuzz-settle');
+            }),
+          );
+          assert.deepStrictEqual(new Map(c.getRange(0, 100).map((r) => [r.id, r.v])), before);
+        } else {
+          const d = createDraft(sc);
+          d.run(() => {
+            mutate();
+            mutate();
+          });
+          d.commit();
+        }
+      } catch (err) {
+        if (!/fuzz-listener/.test(String(err))) throw err;
+      }
+      const live = new Map(
+        c
+          .getRange(0, 100)
+          .map((r): [number, number] => [r.id, r.v])
+          .toSorted((x, y) => x[0] - y[0]),
+      );
+      for (const r of replicas) {
+        assert.deepStrictEqual(new Map([...r].toSorted((x, y) => x[0] - y[0])), live, `run ${run}`);
+      }
+    }
   }
 }

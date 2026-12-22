@@ -47,6 +47,7 @@ bids.upsert({ id: 99, price: 42, qty: 1 });
 
 - **`createQueryCollection`**: Adds reactive filtered/sliced range views (`range(offset, limit, { filter })`) on top of the sorted index.
 - **`createTransactionalCollection`**: Integrates with `@zwire/core/tx` optimistic layers and STM drafts so uncommitted mutations reflect cleanly in collection views.
+- **`subscribeChanges(listener)`**: Both report committed row changes in commit order, also when a listener or view subscriber writes back, so a replica that applies the feed always converges to the live collection.
 - **UI adapter hooks**: `@zwire/{react,vue,solid,svelte}/collections` expose `useCollectionTopK`, `useCollectionRange`, `useCollectionItem`, and `useCollectionSize`.
 
 ## Rust (`zwire-collections` & `zwire`)

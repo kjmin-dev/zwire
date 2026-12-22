@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { testCollectionQueries } from './collection_queries.test.ts';
 import {
+  testChangeFeedFuzz,
+  testChangeFeedOrder,
   testDraftStoreFuzz,
   testDraftStoreKeys,
   testSelectorHandles,
@@ -2268,6 +2270,8 @@ export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testDraftStoreKeys();
   testDraftStoreFuzz();
   testSelectorHandles();
+  testChangeFeedOrder();
+  testChangeFeedFuzz();
   testObjectAndCompatEdgeCases();
   testScopedStoreInteropDraftAndHydratable();
   testThrowingErrorReporterIsolation();

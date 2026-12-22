@@ -168,6 +168,7 @@ Queries apply the collection filter and optional per-window filter before counti
 `setFilter(predicate?)` and `setCompare(compare)` on a query collection rebuild its index and refresh live queries.
 `values()` and `[Symbol.iterator]()` traverse indexed rows in sorted order. Point lookups also include filtered rows.
 Transactional collections copy the row map per write and rebuild their sorted index on demand. Verified drafts detect a concurrent write to any row in that collection.
+`subscribeChanges(listener)` on a query or transactional collection reports committed row changes (`upsert`, `delete`, `clear`). Every listener receives them in commit order, so applying the feed to a copy taken at subscription time reproduces the collection. Changes are delivered before effects run. A write made by a listener is delivered after the change being handled, and an error thrown by a listener is rethrown when the batch flushes, after the other listeners have run.
 
 ---
 

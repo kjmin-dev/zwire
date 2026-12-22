@@ -1204,17 +1204,47 @@ export function createCollection<T, K = number>(
   return new CollectionImpl<T, K>(options);
 }
 
+type ChangeListener<T, K> = (changes: readonly CollectionChange<T, K>[]) => void;
+
 class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCollection<T, K> {
   declare _revision?: AtomNode<number>;
   declare _ksMap?: Map<K, WeakRef<AtomNode<number>>>;
-  declare _ch?: Set<(changes: readonly CollectionChange<T, K>[]) => void>;
+  declare _ch?: Set<ChangeListener<T, K>>;
+  declare _cq?: (readonly [readonly CollectionChange<T, K>[], readonly ChangeListener<T, K>[]])[];
   private sizeView?: Computed<number>;
   private indexedSizeView?: Computed<number>;
 
-  private _emitChanges(changes: readonly CollectionChange<T, K>[]): void {
-    const ch = this._ch;
-    if (ch === undefined || ch.size === 0 || changes.length === 0) return;
-    for (const listener of Array.from(ch)) listener(changes);
+  /** Delivers in commit order: a listener's own writes queue behind the change being delivered. */
+  private _emit(changes: readonly CollectionChange<T, K>[]): void {
+    const entry = [changes, [...this._ch!]] as const;
+    if (this._cq !== undefined) {
+      this._cq.push(entry);
+      return;
+    }
+    for (const [batch, listeners] of (this._cq = [entry])) {
+      for (const listener of listeners) {
+        if (!this._ch?.has(listener)) continue;
+        try {
+          listener(batch);
+        } catch (err) {
+          // Surface at the flush, like effect errors: siblings and rollbacks must finish.
+          scheduleFlushHook(this._sc, () => {
+            throw err;
+          });
+        }
+      }
+    }
+    this._cq = undefined;
+  }
+
+  /** Emits inside the batch, before effects can commit follow-up writes. */
+  private _track<R>(run: () => R, changes: () => readonly CollectionChange<T, K>[]): R {
+    return runBatch(this._sc, () => {
+      const ver = this._ver;
+      const out = run();
+      if (this._ver !== ver && this._ch !== undefined) this._emit(changes());
+      return out;
+    });
   }
 
   subscribeChanges(listener: (changes: readonly CollectionChange<T, K>[]) => void): Unsubscribe {
@@ -1227,75 +1257,65 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   }
 
   override upsert(item: T): void {
-    const ch = this._ch;
-    if (ch === undefined) {
-      super.upsert(item);
-      return;
-    }
-    const prevVer = this._ver;
-    super.upsert(item);
-    if (this._ver !== prevVer) this._emitChanges([{ op: 'upsert', item }]);
+    if (this._ch === undefined) super.upsert(item);
+    else
+      this._track(
+        () => super.upsert(item),
+        () => [{ op: 'upsert', item }],
+      );
   }
 
   override upsertMany(items: Iterable<T> | readonly T[]): void {
-    const ch = this._ch;
-    if (ch === undefined) {
-      super.upsertMany(items);
+    const arr = Array.isArray(items) ? (items as readonly T[]) : Array.from(items);
+    // A single row is routed through upsert(), which emits by itself.
+    if (this._ch === undefined || arr.length < 2) {
+      super.upsertMany(arr);
       return;
     }
-    const arr = Array.isArray(items) ? (items as readonly T[]) : Array.from(items);
-    if (arr.length === 0) return;
-    const prevVer = this._ver;
-    super.upsertMany(arr);
-    if (this._ver !== prevVer) {
-      const changes: CollectionChange<T, K>[] = [];
-      for (let i = 0; i < arr.length; i++) changes.push({ op: 'upsert', item: arr[i]! });
-      this._emitChanges(changes);
-    }
+    this._track(
+      () => super.upsertMany(arr),
+      () => arr.map((item) => ({ op: 'upsert', item })),
+    );
   }
 
   override update(id: K, patchOrUpdater: Partial<T> | ((prev: T) => T)): boolean {
-    const ch = this._ch;
-    if (ch === undefined) return super.update(id, patchOrUpdater);
-    const prevVer = this._ver;
-    let updatedItem: T | undefined;
-    const wrapped = (prev: T): T => {
-      const next =
-        typeof patchOrUpdater === 'function'
-          ? patchOrUpdater(prev)
-          : { ...prev, ...patchOrUpdater };
-      updatedItem = next;
-      return next;
-    };
-    const ok = super.update(id, wrapped);
-    if (ok && this._ver !== prevVer && updatedItem !== undefined) {
-      const nextId = this._gid(updatedItem);
-      if (Object.is(id, nextId)) {
-        this._emitChanges([{ op: 'upsert', item: updatedItem }]);
-      } else {
-        this._emitChanges([
-          { op: 'delete', id },
-          { op: 'upsert', item: updatedItem },
-        ]);
-      }
-    }
-    return ok;
+    if (this._ch === undefined) return super.update(id, patchOrUpdater);
+    let item!: T;
+    return this._track(
+      () =>
+        super.update(
+          id,
+          (prev) =>
+            (item =
+              typeof patchOrUpdater === 'function'
+                ? patchOrUpdater(prev)
+                : { ...prev, ...patchOrUpdater }),
+        ),
+      () =>
+        Object.is(id, this._gid(item))
+          ? [{ op: 'upsert', item }]
+          : [
+              { op: 'delete', id },
+              { op: 'upsert', item },
+            ],
+    );
   }
 
   override delete(id: K): boolean {
-    const removed = super.delete(id);
-    if (removed && this._ch !== undefined) {
-      this._emitChanges([{ op: 'delete', id }]);
-    }
-    return removed;
+    if (this._ch === undefined) return super.delete(id);
+    return this._track(
+      () => super.delete(id),
+      () => [{ op: 'delete', id }],
+    );
   }
 
   override clear(): void {
-    const had = this.size > 0;
-    super.clear();
-    if (had && this._ch !== undefined) {
-      this._emitChanges([{ op: 'clear' }]);
-    }
+    if (this._ch === undefined) super.clear();
+    else
+      this._track(
+        () => super.clear(),
+        () => [{ op: 'clear' }],
+      );
   }
 
   private _keyAtom(id: K): AtomNode<number> {
