@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
 
+pub use crate::panics::CallbackPanics;
 use crate::scope::{Scope, ScopeInner};
 use crate::types::{
     Computed, CoreError, ErrorSource, HookGuard, NodeId, TypedEqFn, UnwatchedCallback,

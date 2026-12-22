@@ -21,6 +21,7 @@ use crate::flags::{
     F_HAS_VALUE, F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED, F_UNWATCHED, F_USER_EFFECT,
     F_WATCHING,
 };
+use crate::panics::CallbackPanics;
 use crate::types::{
     CoreError, ErrorSource, GraphNodeInfo, GraphNodeKind, GraphNodeState, NodeId, OwnerId,
     ScopeMode, WatchOptions,
@@ -632,6 +633,8 @@ struct SyncAtomData {
 
 struct SyncComputedData {
     val: Option<SyncValSlot>,
+    /// Projection state that is ahead of `val` because `f` declined to publish it.
+    draft: Option<SyncVal>,
     eq: SyncEqFn,
     compute_fn: SyncComputeFn,
     deps: Option<u32>,
@@ -667,26 +670,6 @@ struct SyncHookEntry {
     watched: Vec<(u64, SyncWatchedCallback)>,
     unwatched: Vec<(u64, SyncUnwatchedCallback)>,
     cleanups: Vec<SyncCleanupFn>,
-}
-
-#[derive(Default)]
-struct CallbackPanics(Option<Box<dyn Any + Send>>);
-
-impl CallbackPanics {
-    fn run(&mut self, f: impl FnOnce()) {
-        if let Err(payload) = std::panic::catch_unwind(core::panic::AssertUnwindSafe(f))
-            && self.0.is_none()
-        {
-            self.0 = Some(payload);
-        }
-    }
-    fn finish(self) {
-        if !thread::panicking()
-            && let Some(payload) = self.0
-        {
-            std::panic::resume_unwind(payload);
-        }
-    }
 }
 
 struct ThreadBatch {
@@ -1440,6 +1423,8 @@ pub struct SyncEvalContext<'a> {
     frame: Option<&'a EvalFrame<'a>>,
     overlay: Option<&'a dyn Fn(NodeId) -> Result<SyncVal, CoreError>>,
     recorded: Option<&'a RefCell<Vec<(NodeId, u64)>>>,
+    /// Verdict of a projection, which overrides the equality check.
+    publish: Cell<Option<bool>>,
 }
 
 impl fmt::Debug for SyncEvalContext<'_> {
@@ -1547,6 +1532,7 @@ impl SyncEvalContext<'_> {
             frame: self.frame,
             overlay: self.overlay,
             recorded: None,
+            publish: Cell::new(None),
         };
         f(&ucx)
     }
@@ -1836,34 +1822,30 @@ impl SyncScope {
     /// Creates a thread-safe mutable-draft projection signal.
     ///
     /// `f` mutates a persistent draft in place and returns `true` if the value changed.
-    /// During `SyncDraft` overlay evaluations, `f` runs against a detached clone so speculative
-    /// reads never corrupt the live projection state.
+    /// `f` runs unlocked on a copy of the last committed draft. The copy is kept only if every
+    /// input is still current afterwards, so `f` can run again when evaluations overlap or a
+    /// dependency changes meanwhile. `SyncDraft` overlay evaluations always discard their copy.
     pub fn projection<T: Clone + Send + Sync + 'static>(
         &self,
         initial: T,
         f: impl Fn(&SyncEvalContext<'_>, &mut T) -> bool + Send + Sync + 'static,
     ) -> SyncComputed<T> {
-        let draft = Arc::new(Mutex::new(initial));
-        let last_changed = Arc::new(AtomicBool::new(false));
-        let eq_changed = Arc::clone(&last_changed);
-        self.computed_with(
-            move |cx, _| {
-                if cx.overlay.is_some() {
-                    let mut tmp = draft
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    let _ = f(cx, &mut tmp);
-                    return tmp;
-                }
-                let mut state = draft
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Every attempt works on a copy of the last committed state, which the engine replaces
+        // only together with the node, so a superseded attempt leaves no trace.
+        self.create_computed_inner(
+            Arc::new(move |cx, prev| {
+                let mut state = prev
+                    .and_then(|p| p.downcast_ref::<T>())
+                    .unwrap_or(&initial)
+                    .clone();
                 let changed = f(cx, &mut state);
-                last_changed.store(changed, Ordering::Release);
-                state.clone()
-            },
-            SyncComputedOptions::new().equals(move |_, _| !eq_changed.load(Ordering::Acquire)),
+                cx.publish.set(Some(changed));
+                SyncValSlot::from_value(state)
+            }),
+            ptr_only_sync_eq(),
+            None,
+            None,
+            None,
         )
     }
 
@@ -2067,6 +2049,7 @@ impl SyncScope {
             subs_tail: None,
             kind: SyncNodeKind::Computed(SyncComputedData {
                 val: None,
+                draft: None,
                 eq,
                 compute_fn,
                 deps: None,
@@ -3574,16 +3557,23 @@ impl SyncScope {
 
         let mut retries = 0usize;
         loop {
-            let (pf_flags, start_ver, start_epoch, compute_fn, prev_val, eq) = {
+            let (pf_flags, start_ver, start_epoch, compute_fn, prev_val, prev_draft, eq) = {
                 let inner = self.read_lock();
                 let node = inner.node(id).ok_or(CoreError::Disposed)?;
                 match &node.kind {
+                    // An overlapping evaluation already committed the current inputs.
+                    SyncNodeKind::Computed(SyncComputedData { val: Some(val), .. })
+                        if parent_frame.is_none() && (node.flags & F_CHECK_MASK) == 0 =>
+                    {
+                        return Ok((val.clone(), node.version));
+                    }
                     SyncNodeKind::Computed(c) => (
                         node.flags,
                         node.version,
                         inner.write_epoch,
                         Arc::clone(&c.compute_fn),
                         c.val.clone(),
+                        c.draft.clone(),
                         c.eq.clone(),
                     ),
                     _ => return Err(CoreError::Disposed),
@@ -3612,6 +3602,7 @@ impl SyncScope {
                 frame: Some(&this_frame),
                 overlay: None,
                 recorded: Some(&recorded),
+                publish: Cell::new(None),
             };
 
             // Mark dirty + error if compute_fn or PartialEq unwinds so downstream subscribers
@@ -3623,15 +3614,22 @@ impl SyncScope {
             });
 
             // Run compute closure strictly with ZERO lock held
-            let prev_any: Option<&dyn Any> = prev_val.as_ref().map(SyncValSlot::as_any);
+            let prev_any: Option<&dyn Any> = match &prev_draft {
+                Some(draft) => Some(&**draft),
+                None => prev_val.as_ref().map(SyncValSlot::as_any),
+            };
             let next_val = compute_fn(&cx, prev_any);
+            let verdict = cx.publish.get();
             let deps = recorded.into_inner();
 
             let changed = (pf_flags & F_HAS_VALUE) == 0
-                || match &prev_val {
-                    Some(pv) => !sync_slots_equal(&eq, pv, &next_val),
-                    None => true,
+                || match (&prev_val, verdict) {
+                    (Some(_), Some(publish)) => publish,
+                    (Some(pv), None) => !sync_slots_equal(&eq, pv, &next_val),
+                    (None, _) => true,
                 };
+            // Declared before the guard so a value the commit discards is dropped unlocked.
+            let mut discarded = None;
             let _ = DropGuard::dismiss(error_guard);
 
             let mut pending_hooks = Vec::new();
@@ -3642,9 +3640,18 @@ impl SyncScope {
                 // Optimistic concurrency check: retry if another thread already updated this node
                 // OR if any recorded dependency (including transitive unwatched dependencies when
                 // a concurrent atom write occurred) mutated or became dirty/pending during eval.
-                let current_ver = inner.node(id).ok_or(CoreError::Disposed)?.version;
+                let node = inner.node(id).ok_or(CoreError::Disposed)?;
+                let current_ver = node.version;
+                let same_draft = match (&node.kind, &prev_draft) {
+                    (SyncNodeKind::Computed(c), Some(prev)) => {
+                        c.draft.as_ref().is_some_and(|d| Arc::ptr_eq(d, prev))
+                    }
+                    (SyncNodeKind::Computed(c), None) => c.draft.is_none(),
+                    _ => return Err(CoreError::Disposed),
+                };
                 let epoch_changed = inner.write_epoch != snap.epoch();
                 let stale = current_ver != start_ver
+                    || !same_draft
                     || !inner.all_deps_transitively_valid(&deps, epoch_changed);
                 if stale {
                     if parent_frame.is_some() {
@@ -3691,14 +3698,25 @@ impl SyncScope {
                                     n.version += 1;
                                     if let SyncNodeKind::Computed(c) = &mut n.kind {
                                         c.val = Some(next_val.clone());
+                                        c.draft = None;
                                     }
                                     (next_val, n.version, n.subs_head)
                                 } else {
-                                    let kept = match &n.kind {
+                                    let kept = match &mut n.kind {
                                         SyncNodeKind::Computed(c) => {
-                                            c.val.clone().unwrap_or(next_val)
+                                            if verdict.is_some() {
+                                                c.draft = Some(next_val.to_sync_val());
+                                            }
+                                            c.val.clone()
                                         }
-                                        _ => next_val,
+                                        _ => None,
+                                    };
+                                    let kept = match kept {
+                                        Some(kept) => {
+                                            discarded = Some(next_val);
+                                            kept
+                                        }
+                                        None => next_val,
                                     };
                                     (kept, n.version, None)
                                 }
@@ -3735,6 +3753,7 @@ impl SyncScope {
                 }
             };
 
+            drop(discarded);
             if !pending_hooks.is_empty() {
                 self.fire_pending_hooks(pending_hooks);
             }
@@ -3787,6 +3806,7 @@ impl SyncScope {
             return Ok(hit);
         }
 
+        let mut attempts = 0usize;
         loop {
             let (is_dirty, start_epoch, deps_snapshot) = {
                 let inner = self.read_lock();
@@ -3840,7 +3860,8 @@ impl SyncScope {
                 }
             };
 
-            if is_dirty {
+            // Writers can invalidate every validation pass, so fall back to the bounded recompute.
+            if is_dirty || attempts >= MAX_COMPUTE_RETRIES {
                 let res = self.update_computed(root, frame)?;
                 snapshot.insert(root, res.0.clone(), res.1);
                 return Ok(res);
@@ -3932,6 +3953,11 @@ impl SyncScope {
                 let res = self.update_computed(root, frame)?;
                 snapshot.insert(root, res.0.clone(), res.1);
                 return Ok(res);
+            }
+
+            attempts += 1;
+            if attempts >= 4 {
+                thread::yield_now();
             }
 
             // Re-validate atomically under the write lock before clearing `F_PENDING` so we never

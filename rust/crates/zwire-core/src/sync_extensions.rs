@@ -528,7 +528,13 @@ impl SyncScope {
                     drop(inner);
                     return read(id);
                 }
-                SyncNodeKind::Computed(node) => (Arc::clone(&node.compute_fn), node.val.clone()),
+                SyncNodeKind::Computed(node) => (
+                    Arc::clone(&node.compute_fn),
+                    match &node.draft {
+                        Some(draft) => Some(SyncValSlot::from_sync_val(Arc::clone(draft))),
+                        None => node.val.clone(),
+                    },
+                ),
                 SyncNodeKind::Effect(_) => return Err(CoreError::TypeMismatch),
             }
         };
@@ -544,6 +550,7 @@ impl SyncScope {
             frame: None,
             recorded: None,
             overlay: Some(&next),
+            publish: Cell::new(None),
         };
         let prev_any = previous.as_ref().map(SyncValSlot::as_any);
         let val = compute(&cx, prev_any).to_sync_val();

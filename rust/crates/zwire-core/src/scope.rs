@@ -1583,6 +1583,8 @@ impl Scope {
         let draft = RefCell::new(initial);
         let last_changed = Rc::new(core::cell::Cell::new(false));
         let eq_changed = Rc::clone(&last_changed);
+        // Set while `f` runs: a panic can leave mutations in the draft that no value reflects.
+        let unpublished = core::cell::Cell::new(false);
         let weak_sc = self.downgrade();
         self.computed_with(
             move |cx, _| {
@@ -1595,7 +1597,9 @@ impl Scope {
                     return tmp;
                 }
                 let mut state = draft.borrow_mut();
-                let changed = f(cx, &mut state);
+                let recovering = unpublished.replace(true);
+                let changed = f(cx, &mut state) || recovering;
+                unpublished.set(false);
                 last_changed.set(changed);
                 state.clone()
             },
