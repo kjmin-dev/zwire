@@ -197,7 +197,7 @@ Import factories from `@zwire/core/protocol/transports` and pass their result to
 
 | Factory | Connection and persistence behavior |
 | --- | --- |
-| `createLocalStorageAdapter({ key, version, onError })` | Loads a snapshot synchronously and merges committed writes by key. |
+| `createLocalStorageAdapter({ key, version, onError })` | Loads a snapshot synchronously and merges committed writes by key, and field deltas by field. |
 | `createIndexedDbAdapter({ database, key, version, onError })` | Atomically merges writes in read/write transactions. Local writes during the initial read take precedence for their keys. |
 | `createBroadcastChannelAdapter({ name })` | Exchanges JSON patch batches between tabs and suppresses recent transaction echoes and replays. |
 | `createWebSocketAdapter({ url })` | Receives JSON text frames. A push succeeds when the socket accepts the frame. |

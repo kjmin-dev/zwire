@@ -1,4 +1,5 @@
 import type { StatePatch, SyncAdapter } from '../index.ts';
+import { mergeFields } from '../patch_ops.ts';
 import { decodePatches, encode, report, type ErrorReporter } from './wire.ts';
 
 export interface PersistenceOptions {
@@ -46,6 +47,25 @@ function load(raw: unknown, version: number, options: PersistenceOptions): State
   return patches;
 }
 
+/** Folds a field delta into what is stored, which may itself be a delta over an unseen record. */
+function foldFields(stored: StatePatch | undefined, patch: StatePatch): StatePatch {
+  const { key, origin, txId } = patch;
+  if (stored && stored.op !== 'fields') {
+    return { key, value: mergeFields(stored.value, patch), origin, txId };
+  }
+  const fields = mergeFields(stored?.fields, patch);
+  const deletes = new Set([...(stored?.deletes ?? []), ...(patch.deletes ?? [])]);
+  for (const field of Object.keys(patch.fields ?? {})) deletes.delete(field);
+  return {
+    key,
+    op: 'fields',
+    ...(Object.keys(fields).length ? { fields } : {}),
+    ...(deletes.size ? { deletes: [...deletes].toSorted() } : {}),
+    origin,
+    txId,
+  };
+}
+
 function merge(
   raw: unknown,
   version: number,
@@ -54,48 +74,12 @@ function merge(
 ): string {
   const values = new Map(load(raw, version, options).map((p) => [p.key, p]));
   for (const patch of patches) {
-    if (patch.op === 'delete') {
-      values.delete(patch.key);
-    } else if (patch.op === 'fields') {
-      const existing = values.get(patch.key);
-      if (
-        existing &&
-        (existing.op === undefined || existing.op === 'set') &&
-        existing.value !== null &&
-        typeof existing.value === 'object' &&
-        !Array.isArray(existing.value)
-      ) {
-        const nextObj: Record<string, unknown> = {
-          ...(existing.value as Record<string, unknown>),
-        };
-        if (patch.deletes) {
-          for (const dk of patch.deletes) delete nextObj[dk];
-        }
-        if (patch.fields) {
-          for (const fk of Object.keys(patch.fields)) {
-            if (fk === '__proto__') {
-              Object.defineProperty(nextObj, fk, {
-                value: patch.fields[fk],
-                enumerable: true,
-                writable: true,
-                configurable: true,
-              });
-            } else {
-              nextObj[fk] = patch.fields[fk];
-            }
-          }
-        }
-        values.set(patch.key, {
-          key: patch.key,
-          value: nextObj,
-          origin: patch.origin,
-          txId: patch.txId,
-        });
-      } else {
-        values.set(patch.key, patch);
-      }
-    } else {
-      values.set(patch.key, patch);
+    if (patch.op === 'delete') values.delete(patch.key);
+    else {
+      values.set(
+        patch.key,
+        patch.op === 'fields' ? foldFields(values.get(patch.key), patch) : patch,
+      );
     }
   }
   return encode({ version, patches: [...values.values()] });
@@ -163,7 +147,8 @@ const STORE = 'snapshots';
 export function createIndexedDbAdapter(options: IndexedDbOptions): SyncAdapter {
   const version = options.version ?? 1;
   let connection: Promise<IDBDatabase> | undefined;
-  let waiting: Set<string> | undefined;
+  /** Writes made before the initial snapshot was read, folded by key. */
+  let waiting: Map<string, StatePatch> | undefined;
   let subscribed = false;
 
   function database(): Promise<IDBDatabase> {
@@ -220,7 +205,7 @@ export function createIndexedDbAdapter(options: IndexedDbOptions): SyncAdapter {
     subscribe(listener) {
       if (subscribed) throw new Error('IndexedDB adapter already subscribed');
       subscribed = true;
-      const touched = new Set<string>();
+      const touched = new Map<string, StatePatch>();
       waiting = touched;
       let active = true;
       async function restore(): Promise<void> {
@@ -228,7 +213,12 @@ export function createIndexedDbAdapter(options: IndexedDbOptions): SyncAdapter {
           const snapshot = await transact();
           if (!active) return;
           waiting = undefined;
-          const fresh = snapshot.filter(({ key }) => !touched.has(key));
+          const fresh = snapshot.flatMap((p) => {
+            const local = touched.get(p.key);
+            if (!local) return [p];
+            // Only some fields were written since, so the stored ones are still missing.
+            return local.op === 'fields' ? [{ ...foldFields(p, local), txId: p.txId }] : [];
+          });
           if (fresh.length) listener(fresh);
         } catch (error) {
           if (active) {
@@ -253,7 +243,9 @@ export function createIndexedDbAdapter(options: IndexedDbOptions): SyncAdapter {
     },
     async push(patches) {
       if (!subscribed) throw new Error('IndexedDB adapter is detached');
-      for (const { key } of patches) waiting?.add(key);
+      for (const p of patches) {
+        waiting?.set(p.key, p.op === 'fields' ? foldFields(waiting.get(p.key), p) : p);
+      }
       try {
         // Freeze caller-owned mutable values before yielding to the database.
         await transact(decodePatches(JSON.parse(encode(patches))));

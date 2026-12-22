@@ -70,53 +70,52 @@ pub(crate) fn sync_encode_committed(
     Some((codec.encode)(val))
 }
 
-pub(crate) fn apply_remote_sync_state_patches(
+pub(crate) fn apply_remote_sync_state_patches<'a>(
     sc: &SyncScope,
-    batch: &[StatePatch],
+    batch: impl IntoIterator<Item = &'a StatePatch>,
     on_delete: Option<&Arc<dyn Fn(&str) + Send + Sync>>,
 ) {
-    let mut sets: Vec<(String, WireValue)> = Vec::new();
+    // One value per key: atoms are published together, and later patches build on earlier ones.
+    let mut sets: BTreeMap<String, WireValue> = BTreeMap::new();
     let mut deletes: Vec<String> = Vec::new();
     let reg = registry(sc);
     for patch in batch {
         match patch.op {
-            PatchOp::Set => sets.push((patch.key.clone(), patch.value.clone())),
+            PatchOp::Set => {
+                sets.insert(patch.key.clone(), patch.value.clone());
+            }
             PatchOp::Delete => {
+                sets.remove(&patch.key);
                 sync_delete_keyed(sc, &patch.key);
                 deletes.push(patch.key.clone());
             }
             PatchOp::Fields => {
-                let merged = {
-                    let mut r = lock(&reg);
-                    r.tombstones.remove(&patch.key);
-                    let mut map = if let Some(id) = sc.keyed_atom(&patch.key)
-                        && let Some(codec) = r.codecs.get(&id).copied()
-                        && let Ok(snap) = sc.atom_snapshot(id)
-                    {
-                        match (codec.encode)(snap.committed()) {
-                            WireValue::Object(m) => m,
-                            _ => BTreeMap::new(),
-                        }
-                    } else {
-                        match r.pending.get(&patch.key) {
-                            Some(WireValue::Object(m)) => m.clone(),
-                            _ => BTreeMap::new(),
-                        }
-                    };
-                    for dk in &patch.deletes {
-                        map.remove(dk);
-                    }
-                    for (fk, fv) in &patch.fields {
-                        map.insert(fk.clone(), fv.clone());
-                    }
-                    WireValue::Object(map)
+                let base = sets.remove(&patch.key).or_else(|| {
+                    let target = sc.keyed_atom(&patch.key).and_then(|id| {
+                        let codec = lock(&reg).codecs.get(&id).copied()?;
+                        Some((codec, sc.atom_snapshot(id).ok()?))
+                    });
+                    target.map_or_else(
+                        || lock(&reg).pending.get(&patch.key).cloned(),
+                        |(codec, snap)| Some((codec.encode)(snap.committed())),
+                    )
+                });
+                let mut map = match base {
+                    Some(WireValue::Object(m)) => m,
+                    _ => BTreeMap::new(),
                 };
-                sets.push((patch.key.clone(), merged));
+                for dk in &patch.deletes {
+                    map.remove(dk);
+                }
+                for (fk, fv) in &patch.fields {
+                    map.insert(fk.clone(), fv.clone());
+                }
+                sets.insert(patch.key.clone(), WireValue::Object(map));
             }
         }
     }
     if !sets.is_empty() {
-        sync_hydrate_ordered(sc, sets);
+        sync_hydrate(sc, sets);
     }
     if let Some(cb) = on_delete {
         for key in deletes {

@@ -8,7 +8,7 @@
 
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -16,6 +16,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::hash::BuildHasher;
+use core::mem::DropGuard;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::hash::RandomState;
@@ -28,10 +29,13 @@ use crate::collection::{
     CollectionPatch, CollectionWireDelta, SyncCollectionBridgeTarget, coalesce_collection_deltas,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
-use crate::session::{HeartbeatStatus, ReplayLog, ReplayResult, WireSessionRole, WireSessionState};
+use crate::session::{HeartbeatStatus, ReplayLog, WireSessionRole, WireSessionState};
+use crate::session_state::{
+    Delivery, HeldPanic, Position, SessionState, is_foreign_log, replay_after,
+};
 use crate::sync_bridge::{
-    MAX_SENT_TX_IDS, PatchOrigin, PendingLocalPatch, StatePatch, accept_transactions,
-    diff_object_into_pending, materialize_pending_patches,
+    PatchOp, PatchOrigin, PendingLocalPatch, StatePatch, diff_object_into_pending,
+    materialize_pending_patches,
 };
 use crate::threaded::{
     apply_remote_sync_state_patches, sync_dehydrate, sync_delete_keyed, sync_encode_committed,
@@ -44,7 +48,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Thread-safe settlement hooks linking an in-flight `txId` to a `SyncOptimisticLayer`.
 pub trait SyncOptimisticSettlement: Send + Sync + 'static {
-    /// Called on `ack` to atomically settle the optimistic layer with authoritative server updates.
+    /// Called on `ack` to settle the optimistic layer. `apply_server` commits the confirmed values
+    /// and any authoritative server updates; call it even if the `ack` carried none.
     fn settle_with(&mut self, apply_server: &mut dyn FnMut());
     /// Called on `nack` to revert the optimistic layer.
     fn revert(&mut self);
@@ -182,7 +187,9 @@ impl SyncWireSessionOptions {
         self
     }
 
-    /// Sets an optional logical session identifier.
+    /// Names the log that sequence numbers count in. A server must use a new value whenever its
+    /// [`ReplayLog`] does not continue the previous one, so that returning clients get a snapshot
+    /// instead of a replay.
     pub fn session_id(mut self, id: impl Into<String>) -> Self {
         self.session_id = Some(id.into());
         self
@@ -272,19 +279,7 @@ impl SyncWireSessionOptions {
     }
 }
 
-struct SyncSessionShared {
-    state: WireSessionState,
-    negotiated: Vec<WireCapability>,
-    last_applied_seq: u64,
-    resume_requested_for: Option<u64>,
-    gap_buffer: BTreeMap<u64, WireFrame>,
-    pending_settlements: BTreeMap<String, Box<dyn SyncOptimisticSettlement>>,
-    sent_tx_ids: VecDeque<String>,
-    received_tx_ids: VecDeque<String>,
-    last_ping_sent_ms: Option<u64>,
-    last_pong_ms: Option<u64>,
-    last_rtt_ms: Option<u64>,
-}
+type SyncSessionShared = SessionState<dyn SyncOptimisticSettlement>;
 
 #[derive(Default)]
 struct SyncSessionPending {
@@ -292,12 +287,22 @@ struct SyncSessionPending {
     collections: HashMap<ThreadId, BTreeMap<String, Vec<CollectionWireDelta>>>,
 }
 
+impl SyncSessionPending {
+    /// Keys written locally, on any thread, whose patches are not sent yet.
+    fn keys(&self) -> BTreeSet<String> {
+        self.states
+            .values()
+            .flat_map(BTreeMap::keys)
+            .cloned()
+            .collect()
+    }
+}
+
 /// Active thread-safe Wire Protocol v5 session handle (automatically disposes on `Drop`).
 #[must_use = "dropping a SyncWireSession immediately disposes it; keep the handle alive"]
 pub struct SyncWireSession {
     scope: SyncScope,
     peer_id: String,
-    session_id: Option<String>,
     local_capabilities: Vec<WireCapability>,
     filter: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     collections: Arc<BTreeMap<String, Arc<dyn SyncCollectionBridgeTarget>>>,
@@ -373,19 +378,15 @@ impl SyncWireSession {
         if self.disposed.load(Ordering::Acquire) {
             return;
         }
-        let seq_arg = {
-            let mut st = lock(&self.shared);
-            st.state = WireSessionState::Handshaking;
-            after_seq.or_else(|| (st.last_applied_seq > 0).then_some(st.last_applied_seq))
-        };
+        let (after_seq, session_id) = lock(&self.shared).begin_handshake(after_seq);
         let mut caps = self.local_capabilities.clone();
         caps.sort();
         caps.dedup();
         let frame = WireFrame::Hello {
             peer_id: self.peer_id.clone(),
             capabilities: caps,
-            after_seq: seq_arg,
-            session_id: self.session_id.clone(),
+            after_seq,
+            session_id,
         };
         self.adapter.send(&frame);
     }
@@ -395,17 +396,7 @@ impl SyncWireSession {
         if self.disposed.load(Ordering::Acquire) {
             return;
         }
-        let target = {
-            let mut st = lock(&self.shared);
-            let target = after_seq.unwrap_or(st.last_applied_seq);
-            st.state = WireSessionState::Resuming;
-            st.resume_requested_for = Some(target);
-            target
-        };
-        let frame = WireFrame::Resume {
-            after_seq: target,
-            session_id: self.session_id.clone(),
-        };
+        let frame = lock(&self.shared).begin_resume(after_seq);
         self.adapter.send(&frame);
     }
 
@@ -502,6 +493,9 @@ impl SyncWireSession {
 
     /// Binds a [`SyncOptimisticSettlement`] handler to `tx_id` so incoming `ack`/`nack` settles
     /// or reverts the corresponding optimistic layer.
+    ///
+    /// The session does not know what was sent under `tx_id`, so only [`Self::send_optimistic`]
+    /// lets an `ack` without patches commit the confirmed values.
     pub fn bind_settlement(
         &self,
         tx_id: impl Into<String>,
@@ -510,9 +504,8 @@ impl SyncWireSession {
         if self.disposed.load(Ordering::Acquire) {
             return;
         }
-        lock(&self.shared)
-            .pending_settlements
-            .insert(tx_id.into(), Box::new(handler));
+        let replaced = lock(&self.shared).track(tx_id.into(), Vec::new(), Box::new(handler));
+        drop(replaced);
     }
 
     /// Sends an explicit optimistic `patch` frame with `requires_ack: true` and binds its
@@ -530,15 +523,8 @@ impl SyncWireSession {
         if self.disposed.load(Ordering::Acquire) {
             return tx_id;
         }
-        {
-            let mut st = lock(&self.shared);
-            if st.sent_tx_ids.len() >= MAX_SENT_TX_IDS {
-                st.sent_tx_ids.pop_front();
-            }
-            st.sent_tx_ids.push_back(tx_id.clone());
-            st.pending_settlements
-                .insert(tx_id.clone(), Box::new(handler));
-        }
+        let replaced = lock(&self.shared).track(tx_id.clone(), patches.clone(), Box::new(handler));
+        drop(replaced);
         let frame = WireFrame::Patch {
             tx_id: tx_id.clone(),
             seq: None,
@@ -646,12 +632,8 @@ impl SyncWireSession {
         if self.disposed.swap(true, Ordering::AcqRel) {
             return;
         }
-        {
-            let mut st = lock(&self.shared);
-            st.state = WireSessionState::Closed;
-            st.gap_buffer.clear();
-            st.pending_settlements.clear();
-        }
+        let closed = lock(&self.shared).close();
+        drop(closed);
         {
             let mut p = lock(&self.pending);
             p.states.clear();
@@ -709,19 +691,10 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             Arc::new(move || format!("{p}:{}", seq.fetch_add(1, Ordering::Relaxed)))
         });
 
-    let shared = Arc::new(Mutex::new(SyncSessionShared {
-        state: WireSessionState::Idle,
-        negotiated: Vec::new(),
-        last_applied_seq: options.initial_seq,
-        resume_requested_for: None,
-        gap_buffer: BTreeMap::new(),
-        pending_settlements: BTreeMap::new(),
-        sent_tx_ids: VecDeque::new(),
-        received_tx_ids: VecDeque::new(),
-        last_ping_sent_ms: None,
-        last_pong_ms: None,
-        last_rtt_ms: None,
-    }));
+    let shared = Arc::new(Mutex::new(SyncSessionShared::new(
+        options.initial_seq,
+        session_id.clone(),
+    )));
     let pending = Arc::new(Mutex::new(SyncSessionPending::default()));
     let disposed = Arc::new(AtomicBool::new(false));
     let applying_remote = Arc::new(AtomicBool::new(false));
@@ -784,13 +757,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             if patches.is_empty() && col_patches.is_empty() {
                 return;
             }
-            {
-                let mut st = lock(&shared);
-                if st.sent_tx_ids.len() >= MAX_SENT_TX_IDS {
-                    st.sent_tx_ids.pop_front();
-                }
-                st.sent_tx_ids.push_back(tx_id.clone());
-            }
+            lock(&shared).sent_local(&tx_id, &patches);
             let frame = replay_log.as_ref().map_or_else(
                 || WireFrame::Patch {
                     tx_id: tx_id.clone(),
@@ -932,121 +899,140 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
         })
     };
 
-    let apply_payloads: Arc<dyn Fn(&SyncScope, &[StatePatch], &[CollectionPatch]) + Send + Sync> = {
-        let shared = Arc::clone(&shared);
+    // Writes one delivery and returns the deleted keys.
+    let write = {
         let applying_remote = Arc::clone(&applying_remote);
         let filter = filter.clone();
-        let on_delete = on_delete.clone();
         let collections = Arc::clone(&collections);
-        Arc::new(
-            move |sc: &SyncScope, patches: &[StatePatch], col_patches: &[CollectionPatch]| {
-                let accepted_state = if patches.is_empty() {
-                    BTreeSet::new()
-                } else {
-                    let mut st = lock(&shared);
-                    let SyncSessionShared {
-                        sent_tx_ids,
-                        received_tx_ids,
-                        ..
-                    } = &mut *st;
-                    accept_transactions(received_tx_ids, sent_tx_ids, patches)
-                };
-                let accepted_cols: BTreeSet<String> = if col_patches.is_empty() {
-                    BTreeSet::new()
-                } else {
-                    let mut st = lock(&shared);
-                    let mut acc = BTreeSet::new();
-                    for cp in col_patches {
-                        if !st.sent_tx_ids.contains(&cp.tx_id)
-                            && !st.received_tx_ids.contains(&cp.tx_id)
-                            && acc.insert(cp.tx_id.clone())
-                        {
-                            if st.received_tx_ids.len() >= MAX_SENT_TX_IDS {
-                                st.received_tx_ids.pop_front();
-                            }
-                            st.received_tx_ids.push_back(cp.tx_id.clone());
-                        }
-                    }
-                    acc
-                };
-                if accepted_state.is_empty() && accepted_cols.is_empty() {
-                    return;
-                }
-                let state_batch: Vec<StatePatch> = patches
+        move |sc: &SyncScope, delivery: &Delivery<'_, dyn SyncOptimisticSettlement>| {
+            let prev = applying_remote.swap(true, Ordering::AcqRel);
+            let _guard = DropGuard::new(prev, |p| applying_remote.store(p, Ordering::Release));
+            let synced = |key: &str| filter.as_ref().is_none_or(|f| f(key));
+            let state = || {
+                delivery
+                    .patches
                     .iter()
-                    .filter(|p| {
-                        accepted_state.contains(&p.tx_id)
-                            && filter.as_ref().is_none_or(|f| f(&p.key))
-                    })
-                    .cloned()
-                    .collect();
-                let prev = applying_remote.swap(true, Ordering::AcqRel);
-                let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                    sc.batch(|| {
-                        if !state_batch.is_empty() {
-                            apply_remote_sync_state_patches(sc, &state_batch, on_delete.as_ref());
-                        }
-                        for cp in col_patches {
-                            if !accepted_cols.contains(&cp.tx_id) {
-                                continue;
-                            }
-                            if let Some(f) = &filter
-                                && !f(&cp.collection)
-                            {
-                                continue;
-                            }
-                            if let Some(target) = collections.get(&cp.collection)
-                                && let Err(err) = target.apply_patch(cp)
-                            {
-                                sc.report_extension_error(
-                                    &format!(
-                                        "zwire-protocol: sync collection patch error for '{}': {err}",
-                                        cp.collection
-                                    ),
-                                    ErrorSource::Effect,
-                                );
-                            }
-                        }
-                    });
-                }));
-                applying_remote.store(prev, Ordering::Release);
-                if let Err(payload) = res {
-                    std::panic::resume_unwind(payload);
-                }
-            },
-        )
-    };
-
-    let drain_gap_buffer: Arc<dyn Fn(&SyncScope) + Send + Sync> = {
-        let shared = Arc::clone(&shared);
-        let apply_payloads = Arc::clone(&apply_payloads);
-        Arc::new(move |sc: &SyncScope| {
-            loop {
-                let next_frame = {
-                    let mut st = lock(&shared);
-                    let next_seq = st.last_applied_seq.saturating_add(1);
-                    st.gap_buffer.remove(&next_seq)
-                };
-                let Some(WireFrame::Patch {
-                    seq,
-                    patches,
-                    collections,
-                    ..
-                }) = next_frame
-                else {
-                    break;
-                };
-                apply_payloads(sc, &patches, &collections);
-                if let Some(s) = seq {
-                    let mut st = lock(&shared);
-                    st.last_applied_seq = s;
-                    st.resume_requested_for = None;
-                    if st.gap_buffer.is_empty() && st.state == WireSessionState::Resuming {
-                        st.state = WireSessionState::Ready;
-                    }
+                    .map(|p| &**p)
+                    .filter(|p| synced(&p.key))
+            };
+            apply_remote_sync_state_patches(sc, state(), None);
+            for cp in delivery
+                .collections
+                .iter()
+                .filter(|c| synced(&c.collection))
+            {
+                if let Some(target) = collections.get(&cp.collection)
+                    && let Err(err) = target.apply_patch(cp)
+                {
+                    sc.report_extension_error(
+                        &format!(
+                            "zwire-protocol: sync collection patch error for '{}': {err}",
+                            cp.collection
+                        ),
+                        ErrorSource::Effect,
+                    );
                 }
             }
-        })
+            state()
+                .filter(|p| p.op == PatchOp::Delete)
+                .map(|p| p.key.clone())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Writes one delivery as a batch, settling or reverting its layer. `commit` records it once it
+    // is written and before observers run; if writing panics, nothing is recorded.
+    let transact =
+        move |sc: &SyncScope,
+              held: &mut HeldPanic,
+              mut delivery: Delivery<'_, dyn SyncOptimisticSettlement>,
+              confirms: bool,
+              commit: &dyn Fn(&Delivery<'_, dyn SyncOptimisticSettlement>)| {
+            let settlement = delivery.settlement.take();
+            let mut callbacks = HeldPanic::default();
+            let mut committed = false;
+            held.guard(|| {
+                sc.batch(|| {
+                    let mut deleted = None;
+                    match settlement {
+                        Some(mut layer) if confirms => {
+                            layer.settle_with(&mut || deleted = Some(write(sc, &delivery)));
+                        }
+                        Some(mut layer) => layer.revert(),
+                        None => {}
+                    }
+                    let deleted = deleted.unwrap_or_else(|| write(sc, &delivery));
+                    commit(&delivery);
+                    committed = true;
+                    if let Some(cb) = &on_delete {
+                        for key in &deleted {
+                            callbacks.guard(|| cb(key));
+                        }
+                    }
+                });
+            });
+            held.absorb(callbacks);
+            if !committed {
+                core::mem::take(held).release();
+            }
+        };
+
+    let apply_patch = {
+        let shared = Arc::clone(&shared);
+        let pending = Arc::clone(&pending);
+        let transact = transact.clone();
+        move |sc: &SyncScope, held: &mut HeldPanic, frame: &WireFrame| {
+            let WireFrame::Patch {
+                tx_id,
+                seq,
+                patches,
+                collections,
+                ..
+            } = frame
+            else {
+                return;
+            };
+            let keys = lock(&pending).keys();
+            let plan = lock(&shared)
+                .plan_patch(tx_id, *seq, patches, collections, &|key| keys.contains(key));
+            if plan.is_empty() && plan.settlement.is_none() {
+                lock(&shared).commit_patch(tx_id, *seq, patches, &plan);
+                return;
+            }
+            transact(sc, held, plan, true, &|plan| {
+                lock(&shared).commit_patch(tx_id, *seq, patches, plan);
+            });
+        }
+    };
+
+    let drain_gap = {
+        let shared = Arc::clone(&shared);
+        let apply_patch = apply_patch.clone();
+        move |sc: &SyncScope, held: &mut HeldPanic| {
+            loop {
+                let next = lock(&shared).next_buffered();
+                let Some(frame) = next else { break };
+                apply_patch(sc, held, &frame);
+            }
+        }
+    };
+
+    let recover_gap = {
+        let shared = Arc::clone(&shared);
+        let adapter = Arc::clone(&adapter);
+        move |held: &mut HeldPanic, seq: u64| {
+            let (gap, frame) = {
+                let mut st = lock(&shared);
+                let gap = st.open_gap();
+                (gap, gap.resume.map(|after| st.resume_frame(after)))
+            };
+            if let Some(cb) = &on_gap {
+                held.guard(|| cb(gap.expected, seq));
+            }
+            if let Some(frame) = frame {
+                adapter.send(&frame);
+            }
+        }
     };
 
     let remote_cleanup = {
@@ -1058,13 +1044,12 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
         let replay_log = replay_log.clone();
         let local_caps = local_capabilities.clone();
         let local_peer = peer_id.clone();
-        let local_session_id = session_id.clone();
+        let local_session_id = session_id;
         let filter = filter.clone();
         let collections = Arc::clone(&collections);
         let applying_remote = Arc::clone(&applying_remote);
+        let pending = Arc::clone(&pending);
         let send_snapshot_inner = Arc::clone(&send_snapshot_inner);
-        let apply_payloads = Arc::clone(&apply_payloads);
-        let drain_gap_buffer = Arc::clone(&drain_gap_buffer);
 
         sub_adapter.subscribe(Arc::new(move |frame: &WireFrame| {
             if disposed.load(Ordering::Acquire) {
@@ -1073,127 +1058,82 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             let Some(sc) = weak_sc.upgrade() else {
                 return;
             };
+            let mut held = HeldPanic::default();
+            let send_welcome = |capabilities: Vec<WireCapability>, resumed: Option<bool>| {
+                let seq = replay_log.as_ref().map_or_else(
+                    || lock(&shared).last_applied_seq,
+                    |log| lock(log).head_seq(),
+                );
+                adapter.send(&WireFrame::Welcome {
+                    peer_id: local_peer.clone(),
+                    capabilities,
+                    seq,
+                    session_id: local_session_id.clone(),
+                    heartbeat_ms,
+                    resumed,
+                });
+            };
             match frame {
                 WireFrame::Hello {
                     capabilities,
                     after_seq,
+                    session_id: theirs,
                     ..
                 } => {
                     let negotiated = negotiate_capabilities(&local_caps, capabilities);
-                    let head_seq = replay_log.as_ref().map_or_else(
-                        || lock(&shared).last_applied_seq,
-                        |log| lock(log).head_seq(),
-                    );
-                    let mut resumed = None;
-                    let mut replay_frames = Vec::new();
-                    let mut need_snapshot = false;
-                    if let (Some(req_seq), Some(log)) = (after_seq, &replay_log) {
-                        let replay_res = lock(log).since(*req_seq);
-                        match replay_res {
-                            ReplayResult::Patches(frames) => {
-                                resumed = Some(true);
-                                replay_frames = frames;
-                            }
-                            ReplayResult::Expired { .. } => {
-                                resumed = Some(false);
-                                need_snapshot = true;
-                            }
+                    let foreign = is_foreign_log(theirs.as_ref(), local_session_id.as_ref());
+                    let replay = after_seq.and_then(|after| {
+                        if foreign {
+                            return Some(None);
                         }
-                    }
+                        let log = lock(replay_log.as_ref()?);
+                        Some(replay_after(&log, after))
+                    });
                     {
                         let mut st = lock(&shared);
                         st.negotiated.clone_from(&negotiated);
                         st.state = WireSessionState::Ready;
                     }
-                    adapter.send(&WireFrame::Welcome {
-                        peer_id: local_peer.clone(),
-                        capabilities: negotiated,
-                        seq: head_seq,
-                        session_id: local_session_id.clone(),
-                        heartbeat_ms,
-                        resumed,
-                    });
-                    for rf in &replay_frames {
-                        adapter.send(rf);
-                    }
-                    if need_snapshot {
-                        send_snapshot_inner(&sc);
+                    send_welcome(negotiated, replay.as_ref().map(Option::is_some));
+                    match replay {
+                        Some(Some(frames)) => {
+                            for frame in &frames {
+                                adapter.send(frame);
+                            }
+                        }
+                        Some(None) => send_snapshot_inner(&sc),
+                        None => {}
                     }
                 }
 
                 WireFrame::Welcome {
                     capabilities,
                     seq,
+                    session_id: theirs,
                     resumed,
                     ..
                 } => {
                     let negotiated = negotiate_capabilities(&local_caps, capabilities);
-                    let mut st = lock(&shared);
-                    st.negotiated = negotiated;
-                    if *resumed != Some(true) && st.last_applied_seq == 0 && *seq > 0 {
-                        st.last_applied_seq = *seq;
+                    let resume =
+                        lock(&shared).on_welcome(negotiated, *seq, theirs.as_deref(), *resumed);
+                    if let Some(frame) = resume {
+                        adapter.send(&frame);
                     }
-                    st.state = WireSessionState::Ready;
                 }
 
-                WireFrame::Patch {
-                    seq,
-                    patches,
-                    collections,
-                    ..
-                } => {
-                    let Some(s) = *seq else {
-                        apply_payloads(&sc, patches, collections);
-                        return;
-                    };
-                    let (action, expected) = {
-                        let mut st = lock(&shared);
-                        if s <= st.last_applied_seq {
-                            (0u8, st.last_applied_seq)
-                        } else if s == st.last_applied_seq.saturating_add(1) {
-                            (1u8, st.last_applied_seq)
-                        } else {
-                            let expected = st.last_applied_seq.saturating_add(1);
-                            if st.gap_buffer.len() < max_gap_buffer {
-                                st.gap_buffer.insert(s, frame.clone());
-                            }
-                            st.state = WireSessionState::Resuming;
-                            let should_request = st.resume_requested_for != Some(st.last_applied_seq);
-                            if should_request {
-                                st.resume_requested_for = Some(st.last_applied_seq);
-                            }
-                            (if should_request { 2u8 } else { 3u8 }, expected)
+                WireFrame::Patch { seq: None, .. } => apply_patch(&sc, &mut held, frame),
+
+                WireFrame::Patch { seq: Some(seq), .. } => {
+                    let position = lock(&shared).place(*seq);
+                    match position {
+                        Position::Duplicate => {}
+                        Position::Next => {
+                            apply_patch(&sc, &mut held, frame);
+                            drain_gap(&sc, &mut held);
                         }
-                    };
-                    match action {
-                        0 => {}
-                        1 => {
-                            apply_payloads(&sc, patches, collections);
-                            {
-                                let mut st = lock(&shared);
-                                st.last_applied_seq = s;
-                                st.resume_requested_for = None;
-                                if st.gap_buffer.is_empty() && st.state == WireSessionState::Resuming
-                                {
-                                    st.state = WireSessionState::Ready;
-                                }
-                            }
-                            drain_gap_buffer(&sc);
-                        }
-                        2 => {
-                            if let Some(cb) = &on_gap {
-                                cb(expected, s);
-                            }
-                            let after = expected.saturating_sub(1);
-                            adapter.send(&WireFrame::Resume {
-                                after_seq: after,
-                                session_id: local_session_id.clone(),
-                            });
-                        }
-                        _ => {
-                            if let Some(cb) = &on_gap {
-                                cb(expected, s);
-                            }
+                        Position::Gap => {
+                            lock(&shared).buffer(*seq, frame, max_gap_buffer);
+                            recover_gap(&mut held, *seq);
                         }
                     }
                 }
@@ -1203,8 +1143,11 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     state,
                     collections: snap_cols,
                 } => {
-                    let prev = applying_remote.swap(true, Ordering::AcqRel);
-                    let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                    let mut committed = false;
+                    held.guard(|| {
+                        let prev = applying_remote.swap(true, Ordering::AcqRel);
+                        let _guard =
+                            DropGuard::new(prev, |p| applying_remote.store(p, Ordering::Release));
                         sc.batch(|| {
                             let mut filtered = state.clone();
                             if let Some(f) = &filter {
@@ -1228,33 +1171,41 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                                     );
                                 }
                             }
+                            lock(&shared).commit_snapshot(*seq, state.keys());
+                            committed = true;
                         });
-                    }));
-                    applying_remote.store(prev, Ordering::Release);
-                    if let Err(payload) = res {
-                        std::panic::resume_unwind(payload);
+                    });
+                    if committed {
+                        drain_gap(&sc, &mut held);
                     }
-                    {
-                        let mut st = lock(&shared);
-                        st.last_applied_seq = *seq;
-                        st.gap_buffer.retain(|k, _| *k > *seq);
-                        st.resume_requested_for = None;
-                        st.state = WireSessionState::Ready;
-                    }
-                    drain_gap_buffer(&sc);
                 }
 
-                WireFrame::Resume { after_seq, .. } => {
-                    let replay = replay_log
-                        .as_ref()
-                        .map(|log| lock(log).since(*after_seq));
-                    match replay {
-                        Some(ReplayResult::Patches(frames)) => {
-                            for rf in &frames {
-                                adapter.send(rf);
-                            }
+                WireFrame::Resume {
+                    after_seq,
+                    session_id: theirs,
+                } => {
+                    let foreign = is_foreign_log(theirs.as_ref(), local_session_id.as_ref());
+                    let replay = if foreign {
+                        None
+                    } else {
+                        replay_log
+                            .as_ref()
+                            .and_then(|log| replay_after(&lock(log), *after_seq))
+                    };
+                    if let Some(frames) = replay {
+                        for frame in &frames {
+                            adapter.send(frame);
                         }
-                        _ => send_snapshot_inner(&sc),
+                    } else {
+                        if foreign {
+                            // A snapshot cannot name its log, so introduce the new one first.
+                            let mut caps = lock(&shared).negotiated.clone();
+                            if caps.is_empty() {
+                                caps = negotiate_capabilities(&local_caps, &local_caps);
+                            }
+                            send_welcome(caps, Some(false));
+                        }
+                        send_snapshot_inner(&sc);
                     }
                 }
 
@@ -1262,104 +1213,35 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     tx_id,
                     seq,
                     patches,
-                    collections: ack_cols,
-                } => {
-                    let (settlement, gap_info) = {
-                        let mut st = lock(&shared);
-                        let mut gap: Option<(u64, u64, Option<u64>)> = None;
-                        if let Some(s) = *seq {
-                            let last = st.last_applied_seq;
-                            if s == last.saturating_add(1) {
-                                st.last_applied_seq = s;
-                            } else if s > last.saturating_add(1) {
-                                st.state = WireSessionState::Resuming;
-                                let req = if st.resume_requested_for == Some(last) {
-                                    None
-                                } else {
-                                    st.resume_requested_for = Some(last);
-                                    Some(last)
-                                };
-                                gap = Some((last.saturating_add(1), s, req));
-                            }
-                        }
-                        (st.pending_settlements.remove(tx_id), gap)
-                    };
-                    let p_slice = patches.as_deref().unwrap_or(&[]);
-                    let c_slice = ack_cols.as_deref().unwrap_or(&[]);
-                    if let Some(mut handler) = settlement {
-                        sc.batch(|| {
-                            let mut apply_fn = || {
-                                if !p_slice.is_empty() || !c_slice.is_empty() {
-                                    apply_payloads(&sc, p_slice, c_slice);
-                                }
-                            };
-                            handler.settle_with(&mut apply_fn);
-                        });
-                    } else if !p_slice.is_empty() || !c_slice.is_empty() {
-                        apply_payloads(&sc, p_slice, c_slice);
-                    }
-                    if let Some((expected, received, maybe_req)) = gap_info {
-                        if let Some(cb) = &on_gap {
-                            cb(expected, received);
-                        }
-                        if let Some(after_seq) = maybe_req {
-                            adapter.send(&WireFrame::Resume {
-                                after_seq,
-                                session_id: local_session_id.clone(),
-                            });
-                        }
-                    } else {
-                        drain_gap_buffer(&sc);
-                    }
+                    collections,
                 }
-
-                WireFrame::Nack {
+                | WireFrame::Nack {
                     tx_id,
                     seq,
                     patches,
-                    collections: nack_cols,
+                    collections,
                     ..
                 } => {
-                    let (settlement, gap_info) = {
+                    let confirms = matches!(frame, WireFrame::Ack { .. });
+                    let keys = lock(&pending).keys();
+                    let (ahead, plan) = {
                         let mut st = lock(&shared);
-                        let mut gap: Option<(u64, u64, Option<u64>)> = None;
-                        if let Some(s) = *seq {
-                            let last = st.last_applied_seq;
-                            if s == last.saturating_add(1) {
-                                st.last_applied_seq = s;
-                            } else if s > last.saturating_add(1) {
-                                st.state = WireSessionState::Resuming;
-                                let req = if st.resume_requested_for == Some(last) {
-                                    None
-                                } else {
-                                    st.resume_requested_for = Some(last);
-                                    Some(last)
-                                };
-                                gap = Some((last.saturating_add(1), s, req));
-                            }
-                        }
-                        (st.pending_settlements.remove(tx_id), gap)
+                        let plan = st.plan_answer(
+                            confirms,
+                            tx_id,
+                            *seq,
+                            patches.as_deref().unwrap_or(&[]),
+                            collections.as_deref().unwrap_or(&[]),
+                            &|key| keys.contains(key),
+                        );
+                        (st.is_ahead(*seq), plan)
                     };
-                    if let Some(mut handler) = settlement {
-                        handler.revert();
-                    }
-                    let p_slice = patches.as_deref().unwrap_or(&[]);
-                    let c_slice = nack_cols.as_deref().unwrap_or(&[]);
-                    if !p_slice.is_empty() || !c_slice.is_empty() {
-                        apply_payloads(&sc, p_slice, c_slice);
-                    }
-                    if let Some((expected, received, maybe_req)) = gap_info {
-                        if let Some(cb) = &on_gap {
-                            cb(expected, received);
-                        }
-                        if let Some(after_seq) = maybe_req {
-                            adapter.send(&WireFrame::Resume {
-                                after_seq,
-                                session_id: local_session_id.clone(),
-                            });
-                        }
-                    } else {
-                        drain_gap_buffer(&sc);
+                    transact(&sc, &mut held, plan, confirms, &|plan| {
+                        lock(&shared).commit_answer(tx_id, *seq, plan);
+                    });
+                    match seq {
+                        Some(seq) if ahead => recover_gap(&mut held, *seq),
+                        _ => drain_gap(&sc, &mut held),
                     }
                 }
 
@@ -1381,9 +1263,19 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     }
                 }
 
-                WireFrame::Error { code, message, .. } => {
+                WireFrame::Error {
+                    code, message, seq, ..
+                } => {
+                    // No snapshot will come. Follow the live stream; refetching is up to the
+                    // application.
+                    if *code == WireErrorCode::ResumeExpired {
+                        let follows = lock(&shared).on_resume_expired(*seq);
+                        if follows {
+                            drain_gap(&sc, &mut held);
+                        }
+                    }
                     if let Some(cb) = &on_protocol_error {
-                        cb(frame);
+                        held.guard(|| cb(frame));
                     } else {
                         sc.report_extension_error(
                             &format!("zwire-protocol: sync wire error [{code}]: {message}"),
@@ -1392,13 +1284,13 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     }
                 }
             }
+            held.release();
         }))
     };
 
     let session = SyncWireSession {
         scope: scope.clone(),
         peer_id,
-        session_id,
         local_capabilities,
         filter,
         collections,

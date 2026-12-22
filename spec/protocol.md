@@ -108,7 +108,7 @@ A `HydratedState` payload is a JSON object mapping string keys to committed wire
 ### Behavioral Invariants
 
 1. **Coalesced per-batch outbound emission:** Multiple local writes to the same key within one `batch()` coalesce into a single `StatePatch` containing the latest committed value, flushed once at batch completion via the scope's flush hook.
-2. **Echo suppression:** Every outbound batch records its `txId` in a bounded ring buffer (at least 64 recent IDs; default 256 in TypeScript, configurable via `historySize`). Incoming patches whose `txId` matches a recently sent local `txId` MUST be ignored to prevent infinite sync loops. In bidirectional deployments, each peer MUST namespace its `txId` generator (e.g. `srv_<seq>`, `cli_<seq>`, or UUIDs) to prevent accidental ID collisions across peers.
+2. **Echo suppression:** Every outbound batch records its `txId` in a bounded ring buffer (at least 64 recent IDs; default 256 in TypeScript, configurable via `historySize`). Incoming patches whose `txId` matches a recently sent local `txId` MUST be ignored to prevent infinite sync loops. In bidirectional deployments, each peer MUST namespace its `txId` generator (e.g. `srv_<seq>`, `cli_<seq>`, or UUIDs) to prevent accidental ID collisions across peers. In Wire Protocol v5, frames that answer a transaction, and the sequenced broadcast of a transaction that is still in flight, are not echoes (Section 5.5).
 3. **Remote rebase:** Applying a remote patch writes to the signal's committed base value, automatically rebasing any active optimistic layers (`OptimisticLayer`) in creation order.
 4. **Unregistered remote keys:** Remote patches targeting keys not yet registered in the scope are buffered in the scope's hydration buffer so lazily initialized signals observe the latest remote state upon registration.
 5. **Inbound replay window:** A delivery contains complete transactions. All patches carrying a fresh ID within that delivery apply in wire order. Record its distinct incoming IDs in first-seen order, retaining the latest 64 independently of outbound IDs. A later delivery bearing a remembered ID is ignored, even if the value has changed since the original delivery. `origin` is relative to the sender and does not identify an echo. Senders must use a new ID for every independent transaction and reuse the original ID and contents on retry.
@@ -137,12 +137,12 @@ Capability negotiation computes the deterministic lexicographically sorted set i
 
 | `type` | Required Fields | Optional Fields | Semantics |
 | :--- | :--- | :--- | :--- |
-| `"hello"` | `v`, `type`, `peerId`, `capabilities` | `afterSeq`, `sessionId` | Initiates handshake and optional immediate resume from `afterSeq` |
-| `"welcome"` | `v`, `type`, `peerId`, `capabilities`, `seq` | `sessionId`, `heartbeatMs`, `resumed` | Confirms negotiated capabilities and authoritative head LSN `seq` |
+| `"hello"` | `v`, `type`, `peerId`, `capabilities` | `afterSeq`, `sessionId` | Initiates handshake and optional immediate resume from `afterSeq` in the log `sessionId` |
+| `"welcome"` | `v`, `type`, `peerId`, `capabilities`, `seq` | `sessionId`, `heartbeatMs`, `resumed` | Confirms negotiated capabilities and authoritative head LSN `seq`, names the log it counts in (`sessionId`), and says whether frames (`resumed: true`) or a `snapshot` (`false`) follow |
 | `"patch"` | `v`, `type`, `txId` | `seq`, `patches`, `collections`, `requiresAck` | Incremental `StatePatch[]` and/or `CollectionPatch[]` batch with optional monotonic LSN `seq` |
 | `"snapshot"` | `v`, `type`, `seq`, `state` | `collections` | Full committed `HydratedState` (+ optional collection row snapshots) resync at LSN `seq` |
-| `"resume"` | `v`, `type`, `afterSeq` | `sessionId` | Requests replay of all sequenced frames with `seq > afterSeq` |
-| `"ack"` | `v`, `type`, `txId` | `seq`, `patches`, `collections` | Confirms `txId`, atomically settling bound `OptimisticLayer` (with optional authoritative `patches`/`collections`) |
+| `"resume"` | `v`, `type`, `afterSeq` | `sessionId` | Requests replay of all frames of the log `sessionId` with `seq > afterSeq` |
+| `"ack"` | `v`, `type`, `txId` | `seq`, `patches`, `collections` | Confirms that `txId` was committed, at LSN `seq` if present, atomically settling bound `OptimisticLayer` (with optional authoritative `patches`/`collections`) |
 | `"nack"` | `v`, `type`, `txId`, `code` | `reason`, `seq`, `retryable`, `patches`, `collections` | Rejects `txId`, reverting bound `OptimisticLayer` and applying optional corrective `patches`/`collections` |
 | `"ping"` | `v`, `type` | `ts`, `seq` | Heartbeat probe; receiver MUST reply with `pong` echoing `ts` |
 | `"pong"` | `v`, `type` | `ts`, `seq` | Heartbeat response echoing `ping.ts` for RTT measurement |
@@ -155,16 +155,30 @@ Capability negotiation computes the deterministic lexicographically sorted set i
 ### 5.4 Sequencing, Gap Detection & Resume Semantics
 
 1. **Monotonic LSN (`seq`):** Authoritative emitters assign strictly increasing `seq` (`1, 2, 3, ...`, lossless full `u64` range including values `> 2^53 - 1` via `BigInt` in TypeScript) to each sequenced `patch` frame and retain recent frames in a bounded `ReplayLog`.
-2. **Duplicate suppression:** Receivers track `lastAppliedSeq`. Any inbound sequenced `patch` with `seq <= lastAppliedSeq` MUST be ignored idempotently.
+2. **Duplicate suppression:** Receivers track `lastAppliedSeq`. Any inbound sequenced `patch` with `seq <= lastAppliedSeq` MUST be ignored idempotently, except that an `ack` or `nack` which advanced `lastAppliedSeq` leaves room for the `patch` of the same `seq` (Section 5.5). The LSN identifies a sequenced frame, so the replay window of Section 4 does not apply to it, unless an `ack` or `nack` without an LSN of its own already delivered the same `txId`.
 3. **Contiguous apply:** When `seq === lastAppliedSeq + 1`, the receiver applies the batch atomically, advances `lastAppliedSeq = seq`, and immediately drains any buffered contiguous frames (`seq + 1`, `seq + 2`, ...).
 4. **Gap detection & `resume(afterSeq)`:** When `seq > lastAppliedSeq + 1` on a sequenced `patch`, `ack`, or `nack`, the receiver buffers out-of-order `patch` frames (bounded by `maxGapBuffer`), transitions to `resuming`, and emits a deduplicated `{ "v": 5, "type": "resume", "afterSeq": lastAppliedSeq }`.
-5. **Replay or `snapshot` fallback:** On receiving `resume(afterSeq)`, the sender replays all frames with `seq > afterSeq` from its `ReplayLog`. If `afterSeq` has been evicted from the retention window, the sender emits a `snapshot` frame at its current head `seq` (or an `error` frame with `code: "RESUME_EXPIRED"`, `recoverable: true`). Applying `snapshot` resets `lastAppliedSeq = snapshot.seq`, discards buffered frames `<= snapshot.seq`, and drains any contiguous buffered frames `> snapshot.seq`.
+5. **Replay or `snapshot` fallback:** On receiving `resume(afterSeq)`, the sender replays all frames with `seq > afterSeq` from its `ReplayLog`. If `afterSeq` has been evicted from the retention window, is ahead of the sender's head, or belongs to another log, the sender emits a `snapshot` frame at its current head `seq` (or, if it cannot, an `error` frame with `code: "RESUME_EXPIRED"`, `recoverable: true`, and `seq` set to that head). Applying `snapshot` resets `lastAppliedSeq = snapshot.seq`, even to a lower number, discards buffered frames `<= snapshot.seq`, and drains any contiguous buffered frames `> snapshot.seq`. If the number went down, the receiver also forgets its other buffered frames and the transaction IDs it has received. On `RESUME_EXPIRED` it continues from `error.seq` in the same way, and the application has to refetch the state it missed.
+6. **Log identity (`sessionId`):** An LSN only has a meaning within one log. `welcome.sessionId` names the sender's log. A server MUST use a new value whenever its log does not continue the previous one, including a restored log that lost frames which were already sent, and MUST keep the value while it does. A receiver sends the last value it learned with every `hello` and `resume`. When both sides name a log and the names differ, `afterSeq` is meaningless and the sender recovers the receiver by `snapshot`, answering `hello` with `resumed: false` and preceding the reply to `resume` with such a `welcome`, because a `snapshot` cannot name its log. A peer that omits `sessionId` is taken at its word: only an `afterSeq` ahead of the head reveals that its log is gone, and a new log that has already caught up goes unnoticed.
+7. **Changing logs:** A `welcome` that names another log, or whose `seq` is below the `afterSeq` that was sent, ends the old numbering: the receiver sets `lastAppliedSeq = 0` and forgets its buffered frames and received transaction IDs. With `resumed: false` it MUST NOT apply sequenced frames until the `snapshot` arrives, since their numbers may continue its old position by accident. If it has to ask again, it resumes after `18446744073709551615`, which is ahead of every log. With any other `resumed`, the peer predates log identity and is asked for its whole log with `resume(0)`. In-flight optimistic layers stay active and rebase onto the recovered state.
+8. **Observer failures:** A frame is applied once its writes are committed. An exception from a subscriber, effect, or session callback that runs afterwards MUST be reported but MUST NOT keep `lastAppliedSeq` from advancing, buffered frames from draining, or a transaction from settling. A frame whose writes themselves failed MUST NOT advance `lastAppliedSeq` and is requested again.
 
 ### 5.5 ACK/NACK Optimistic Settlement
 
-1. Clients may bind an in-flight `txId` to an active `OptimisticLayer`.
-2. On receiving `ack { txId, seq?, patches? }`, the session atomically settles the bound layer (`layer.settle(...)`), applying any authoritative `ack.patches` inside the same zero-flicker batch while suppressing outbound echo.
-3. On receiving `nack { txId, code, reason?, patches?, collections? }`, the session reverts the bound layer (`layer.revert()`), then applies any corrective `nack.patches` and `nack.collections`.
+A client may bind an in-flight `txId` to an active `OptimisticLayer`. The committed base does not contain the change until the authority confirms it.
+
+1. **Answers are not echoes:** `patches` and `collections` of an `ack` or `nack` are authoritative and apply whatever their `txId`, including the one the client sent. Only the inbound replay window (Section 4) suppresses them. Applying them, and settling, MUST NOT produce outbound patches.
+2. **`ack`:** The session settles the layer and, in the same zero-flicker batch, commits what the client sent for `txId`, then `ack.patches` and `ack.collections` on top. An `ack` without `patches` therefore means *committed exactly as sent*. An authority that committed something else MUST say so in `ack.patches`, or broadcast it before the `ack`.
+3. **Newer values win over what was sent:** Of the values the client sent, those that became outdated after sending are not committed, per key, or per field for `op: "fields"`. A value is newer if it is:
+   - a local write, which the authority receives after the transaction. It also outlives `ack.patches`, `nack.patches`, and the transaction's own broadcast;
+   - an inbound value of a `patch` or `snapshot`, unless `ack.seq` is above the LSN it arrived at. Without `ack.seq` every value received since sending counts as newer;
+   - a value confirmed for a transaction sent later. An answer never outdates transactions sent after the one it answers.
+4. **`ack.seq`:** The LSN at which `txId` was committed, not merely the current head. Answers that may overtake `patch` frames, such as the answer to a transaction that arrives before the `hello` of its connection, MUST carry it. If values for the same keys can be written concurrently, the authority SHOULD send `seq` or `patches`, because a client cannot tell whether a value it received before a bare `ack` was committed before or after its own.
+   - `seq === lastAppliedSeq + 1` advances `lastAppliedSeq`. The `patch` with the same `seq`, if it still arrives, applies, since other changes may have been committed with the transaction.
+   - A higher `seq` settles the layer at once and triggers gap recovery. The missing frames apply underneath, and the frame at `seq` restores the confirmed values.
+5. **Broadcast before `ack`:** A *sequenced* `patch` whose `txId` is still in flight is the commit itself. It applies and settles the layer, so that losing the `ack` loses nothing. The later `ack` only completes the transaction. An *unsequenced* patch with that `txId` may come from a relay and is suppressed as an echo.
+6. **`nack`:** The session reverts the layer, then applies corrective `nack.patches` and `nack.collections`, in one batch. What was sent is not committed.
+7. **Disconnect before the answer:** The transaction stays in flight, and its layer stays active across resume and snapshot recovery. The client MAY send the same `txId` and contents again, and an authority that already decided it MUST repeat its answer, with current `patches` or the original `seq`, without applying it twice.
 
 ---
 
@@ -175,7 +189,7 @@ Any change to:
 - STM `Draft` (`committed` vs `effective` reads, read-set conflict detection, and per-key commits that leave untouched keys alone),
 - Deterministic collection ordering, tie-breaking, filtered range windows, and Top-K boundary pruning,
 - Inbound replay, outbound echo suppression, and stable transaction IDs across retries,
-- Wire Protocol v5 envelope framing, capability negotiation, LSN gap/resume, ACK/NACK settlement, or
+- Wire Protocol v5 envelope framing, capability negotiation, LSN gap/resume, log identity, ACK/NACK settlement (`wireSessionCases`), or
 - Wire JSON formatting (`HydratedState`, `StatePatch`, `WireFrame`, `i64`/`u64` boundaries, escaping)
 
 MUST update [`conformance.json`](./conformance.json), synchronize the packaged Rust test copy via `mise run sync:spec`, and pass both the TypeScript (`ts/tests/conformance.test.ts`) and Rust (`rust/crates/zwire/tests/conformance.rs`) conformance suites.
