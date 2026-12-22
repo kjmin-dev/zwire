@@ -22,10 +22,12 @@ use core::marker::PhantomData;
 use std::sync::{PoisonError, RwLock};
 
 use zwire_collections::{AcceptAll, ItemFilter, KeyedCollection, TopKViewId};
+use zwire_core::internal::CallbackPanics;
 use zwire_core::{SyncAtom, SyncCleanupFn, SyncComputed, SyncScope, SyncSignal, WeakSyncScope};
 
 use crate::CollectionChange;
 use crate::change_feed::{Changes, Source, SyncChangeFeed};
+use crate::key_revisions::{SyncKeyRevisions, SyncTouched};
 use crate::owned::SyncOwned;
 use crate::sync_reactive_collection::{SharedChanges, expand_shared};
 use crate::sync_top_k::{DirtyView, TopKView};
@@ -56,6 +58,7 @@ where
 {
     scope: WeakSyncScope,
     state: RwLock<SyncPureState<T, K, S>>,
+    keys: Arc<SyncKeyRevisions<K>>,
     feed: Arc<SyncChangeFeed<CollectionChange<T, K>, SharedChanges<T, K>>>,
 }
 
@@ -198,6 +201,7 @@ where
                     cached_top_k: BTreeMap::new(),
                     revision: None,
                 }),
+                keys: SyncKeyRevisions::new(false),
                 feed: SyncChangeFeed::new(),
             }),
             _marker: PhantomData,
@@ -360,12 +364,12 @@ where
         })
     }
 
-    /// Reactive per-key row signal (`Option<T>`).
+    /// Reactive per-key row signal (`Option<T>`). Only writes to this key wake it.
     pub fn get_signal(&self, id: K) -> SyncComputed<Option<T>> {
-        let rev = self.rev_atom();
+        let rev = self.inner.keys.of(&self.scope, &id);
         let inner = Arc::clone(&self.inner);
         self.scope.computed(move |cx| {
-            let _ = cx.get(rev);
+            let _ = cx.get(rev.atom());
             inner
                 .state
                 .read()
@@ -376,12 +380,12 @@ where
         })
     }
 
-    /// Reactive per-key membership signal.
+    /// Reactive per-key membership signal. Only writes to this key wake it.
     pub fn has_signal(&self, id: K) -> SyncComputed<bool> {
-        let rev = self.rev_atom();
+        let rev = self.inner.keys.of(&self.scope, &id);
         let inner = Arc::clone(&self.inner);
         self.scope.computed(move |cx| {
-            let _ = cx.get(rev);
+            let _ = cx.get(rev.atom());
             inner
                 .state
                 .read()
@@ -457,10 +461,11 @@ where
     /// Inserts or replaces an item and incrementally updates any affected watched Top-K signals.
     pub fn upsert(&self, item: T) {
         let row = Arc::new(item);
-        let displaced = self.mutate(|index, changes| {
+        let displaced = self.mutate(|index, changes, touched| {
             if let Some(changes) = changes {
                 changes.push(CollectionChange::Upsert(Arc::clone(&row)));
             }
+            touched.row(|| (self.id)(&row));
             Some(index.replace(row))
         });
         drop(displaced);
@@ -475,7 +480,7 @@ where
         if batch.is_empty() {
             return;
         }
-        let displaced = self.mutate(|index, changes| {
+        let displaced = self.mutate(|index, changes, touched| {
             if let Some(changes) = changes {
                 *changes = Changes::Many(
                     batch
@@ -484,6 +489,9 @@ where
                         .map(CollectionChange::Upsert)
                         .collect(),
                 );
+            }
+            for row in &batch {
+                touched.row(|| (self.id)(row));
             }
             Some(index.replace_many(batch))
         });
@@ -497,10 +505,11 @@ where
             return false;
         };
         let next = Arc::new(f(&original));
-        let migrates = (self.id)(&next) != *id;
+        let next_id = (self.id)(&next);
+        let migrates = next_id != *id;
         // Rows that leave the index, or never enter it, are dropped after the lock is released.
         let row = Arc::clone(&next);
-        let displaced = self.mutate(|index, changes| {
+        let displaced = self.mutate(|index, changes, touched| {
             if !index.get(id).is_some_and(|cur| Arc::ptr_eq(cur, &original)) {
                 return None;
             }
@@ -510,7 +519,13 @@ where
                 }
                 changes.push(CollectionChange::Upsert(Arc::clone(&next)));
             }
-            let migrated = if migrates { index.delete(id) } else { None };
+            touched.row(|| id.clone());
+            let migrated = if migrates {
+                touched.row(|| next_id);
+                index.delete(id)
+            } else {
+                None
+            };
             Some((migrated, index.replace(row)))
         });
         displaced.is_some()
@@ -518,24 +533,26 @@ where
 
     /// Deletes an item by key, returning the removed `Arc<T>` payload if present.
     pub fn delete(&self, id: &K) -> Option<Arc<T>> {
-        self.mutate(|index, changes| {
+        self.mutate(|index, changes, touched| {
             let removed = index.delete(id)?;
             if let Some(changes) = changes {
                 changes.push(CollectionChange::Delete(id.clone()));
             }
+            touched.row(|| id.clone());
             Some(removed)
         })
     }
 
     /// Removes all items from the collection.
     pub fn clear(&self) {
-        let removed = self.mutate(|index, changes| {
+        let removed = self.mutate(|index, changes, touched| {
             if index.is_empty() {
                 return None;
             }
             if let Some(changes) = changes {
                 changes.push(CollectionChange::Clear);
             }
+            touched.all();
             Some(index.take_all())
         });
         drop(removed);
@@ -676,33 +693,59 @@ where
     /// the queue after the lock is released.
     ///
     /// `mutate` records row changes only if it is given a buffer, and returns every row it
-    /// removes so that the caller drops them unlocked.
+    /// removes so that the caller drops them unlocked. It reports the keys of the rows it changes.
     fn mutate<R>(
         &self,
-        mutate: impl FnOnce(&mut SyncPureIndex<T, K, S>, Option<&mut SharedChanges<T, K>>) -> Option<R>,
+        mutate: impl FnOnce(
+            &mut SyncPureIndex<T, K, S>,
+            Option<&mut SharedChanges<T, K>>,
+            &mut SyncTouched<'_, K>,
+        ) -> Option<R>,
     ) -> Option<R> {
         let feed = &self.inner.feed;
-        let (out, dirty, rev_update) = {
+        let (out, dirty, rev_update, keys) = {
             let mut state = self
                 .inner
                 .state
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             let mut changes = feed.is_active().then(Changes::default);
-            let out = mutate(&mut state.index, changes.as_mut())?;
+            let mut touched = self.inner.keys.commit();
+            let out = mutate(&mut state.index, changes.as_mut(), &mut touched)?;
             if let Some(changes) = changes {
                 feed.push(Source::current(), changes);
             }
             let rev_update = state.revision.map(|atom| (atom, state.index.version()));
-            (out, collect_dirty_watched(&mut state), rev_update)
+            let keys = touched.finish(state.index.version());
+            (out, collect_dirty_watched(&mut state), rev_update, keys)
         };
         let publish = || {
-            for (view, version, rows) in dirty {
-                view.publish(&self.scope, version, rows, false);
+            let views = || {
+                for (view, version, rows) in dirty {
+                    view.publish(&self.scope, version, rows, false);
+                }
+            };
+            let revision = || {
+                if let Some((atom, ver)) = rev_update {
+                    self.scope.set(atom, ver);
+                }
+            };
+            if keys.is_empty() {
+                views();
+                revision();
+                return;
             }
-            if let Some((atom, ver)) = rev_update {
-                self.scope.set(atom, ver);
-            }
+            // A later write only repairs the signals of its own keys, so a panicking effect must
+            // not keep these from being told.
+            let mut panics = CallbackPanics::default();
+            panics.run(views);
+            panics.run(|| {
+                self.scope.batch(|| {
+                    revision();
+                    keys.publish(&self.scope);
+                });
+            });
+            panics.finish();
         };
         feed.deliver_after(publish, expand_shared);
         Some(out)

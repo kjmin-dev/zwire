@@ -106,3 +106,216 @@ impl Touched {
         }
     }
 }
+
+#[cfg(feature = "sync")]
+mod sync_keys {
+    use alloc::collections::BTreeMap;
+    use alloc::sync::{Arc, Weak};
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use zwire_core::internal::{CallbackPanics, sync_publish_external_versioned};
+    use zwire_core::{SyncAtom, SyncScope};
+
+    use crate::owned::SyncOwned;
+
+    /// Thread-safe counterpart of [`super::KeyRevision`].
+    pub(crate) struct SyncKeyRevision<K: 'static> {
+        atom: SyncOwned<SyncAtom<u64>>,
+        id: K,
+        state: Arc<RevisionState>,
+        listed: Weak<SyncKeyRevisions<K>>,
+        /// Known where the revision is made, so that the collection types need no `K: Ord`.
+        unlist: fn(&Self),
+    }
+
+    #[derive(Default)]
+    struct RevisionState {
+        /// Revision of the last commit that touched the row, stored under the index lock.
+        committed: AtomicU64,
+        /// Highest revision in the atom, advanced only together with the write.
+        published: AtomicU64,
+    }
+
+    impl RevisionState {
+        fn publish(&self, scope: &SyncScope, atom: SyncAtom<u64>, quiet: bool) {
+            let rev = self.committed.load(Ordering::SeqCst);
+            if self.published.load(Ordering::Acquire) < rev {
+                sync_publish_external_versioned(scope, atom, &self.published, rev, rev, quiet);
+            }
+        }
+    }
+
+    impl<K: 'static> SyncKeyRevision<K> {
+        pub(crate) const fn atom(&self) -> SyncAtom<u64> {
+            self.atom.handle()
+        }
+    }
+
+    impl<K: 'static> Drop for SyncKeyRevision<K> {
+        fn drop(&mut self) {
+            (self.unlist)(self);
+        }
+    }
+
+    fn unlist<K: Ord + 'static>(revision: &SyncKeyRevision<K>) {
+        let Some(keys) = revision.listed.upgrade() else {
+            return;
+        };
+        let mut listed = keys.lock();
+        // Another thread may have listed a successor since the last reference went away.
+        let removed = if listed
+            .get(&revision.id)
+            .is_some_and(|(atom, _)| *atom == revision.atom())
+        {
+            listed.remove_entry(&revision.id)
+        } else {
+            None
+        };
+        keys.len.store(listed.len(), Ordering::SeqCst);
+        drop(listed);
+        drop(removed);
+    }
+
+    type Listed<K> = BTreeMap<K, (SyncAtom<u64>, Weak<SyncKeyRevision<K>>)>;
+
+    /// The revisions a commit has to move. Its lock may be taken while holding the index lock, and
+    /// nothing else is locked under it.
+    pub(crate) struct SyncKeyRevisions<K: 'static> {
+        listed: Mutex<Listed<K>>,
+        /// Size of `listed`. A commit reads it under the index lock: if it misses an entry, the
+        /// signal that made the entry reads the index after the commit.
+        len: AtomicUsize,
+        /// Whether unwatched signals look for commits that are not published yet.
+        polled: bool,
+    }
+
+    impl<K: Ord + Clone + Send + Sync + 'static> SyncKeyRevisions<K> {
+        pub(crate) fn new(polled: bool) -> Arc<Self> {
+            Arc::new(Self {
+                listed: Mutex::new(BTreeMap::new()),
+                len: AtomicUsize::new(0),
+                polled,
+            })
+        }
+
+        pub(crate) fn of(self: &Arc<Self>, scope: &SyncScope, id: &K) -> Arc<SyncKeyRevision<K>> {
+            if let Some(revision) = self.find(id) {
+                return revision;
+            }
+            let atom = scope.atom(0u64);
+            let state = Arc::new(RevisionState::default());
+            if self.polled {
+                let (state, scope) = (Arc::clone(&state), scope.downgrade());
+                let source = scope.upgrade();
+                let poll = move || {
+                    if let Some(scope) = scope.upgrade() {
+                        state.publish(&scope, atom, true);
+                    }
+                };
+                if let Some(source) = source {
+                    source.set_external_poller(atom, poll);
+                }
+            }
+            let candidate = Arc::new(SyncKeyRevision {
+                atom: SyncOwned::new(scope, atom),
+                id: id.clone(),
+                state,
+                listed: Arc::downgrade(self),
+                unlist: unlist::<K>,
+            });
+            let entry = (atom, Arc::downgrade(&candidate));
+            let mut listed = self.lock();
+            // Another thread may have been faster. The candidate then goes away unlocked.
+            if let Some(revision) = listed.get(id).and_then(|(_, revision)| revision.upgrade()) {
+                drop(listed);
+                return revision;
+            }
+            let previous = listed.insert(id.clone(), entry);
+            self.len.store(listed.len(), Ordering::SeqCst);
+            drop(listed);
+            drop(previous);
+            candidate
+        }
+
+        fn find(&self, id: &K) -> Option<Arc<SyncKeyRevision<K>>> {
+            self.lock()
+                .get(id)
+                .and_then(|(_, revision)| revision.upgrade())
+        }
+
+        /// Whether commits have to report the keys they touch.
+        pub(crate) fn is_empty(&self) -> bool {
+            self.len.load(Ordering::SeqCst) == 0
+        }
+
+        /// Starts to collect what a commit touches. Call under the index lock.
+        pub(crate) const fn commit(&self) -> SyncTouched<'_, K> {
+            SyncTouched {
+                keys: self,
+                revisions: Vec::new(),
+            }
+        }
+    }
+
+    impl<K: 'static> SyncKeyRevisions<K> {
+        fn lock(&self) -> MutexGuard<'_, Listed<K>> {
+            self.listed.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    /// Revisions of the rows that a commit touches.
+    pub(crate) struct SyncTouched<'a, K: 'static> {
+        keys: &'a SyncKeyRevisions<K>,
+        revisions: Vec<Arc<SyncKeyRevision<K>>>,
+    }
+
+    impl<K: Ord + Clone + Send + Sync + 'static> SyncTouched<'_, K> {
+        pub(crate) fn row(&mut self, id: impl FnOnce() -> K) {
+            if !self.keys.is_empty() {
+                let id = id();
+                self.revisions.extend(self.keys.find(&id));
+            }
+        }
+
+        pub(crate) fn all(&mut self) {
+            if !self.keys.is_empty() {
+                let listed = self.keys.lock();
+                let live = listed
+                    .values()
+                    .filter_map(|(_, revision)| revision.upgrade());
+                self.revisions.extend(live);
+            }
+        }
+
+        /// Marks the revisions as committed. Call under the index lock, and publish the result
+        /// after releasing it.
+        pub(crate) fn finish(self, rev: u64) -> SyncUnpublished<K> {
+            for revision in &self.revisions {
+                revision.state.committed.store(rev, Ordering::SeqCst);
+            }
+            SyncUnpublished(self.revisions)
+        }
+    }
+
+    /// Revisions of committed rows whose signals do not know yet.
+    pub(crate) struct SyncUnpublished<K: 'static>(Vec<Arc<SyncKeyRevision<K>>>);
+
+    impl<K: 'static> SyncUnpublished<K> {
+        pub(crate) const fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        pub(crate) fn publish(self, scope: &SyncScope) {
+            // Commit observers run in here and may panic.
+            let mut panics = CallbackPanics::default();
+            for revision in self.0 {
+                panics.run(|| revision.state.publish(scope, revision.atom(), false));
+            }
+            panics.finish();
+        }
+    }
+}
+#[cfg(feature = "sync")]
+pub(crate) use sync_keys::{SyncKeyRevisions, SyncTouched};
