@@ -4,10 +4,9 @@ use alloc::rc::{Rc, Weak};
 use core::cell::RefCell;
 use core::fmt;
 
-use zwire_core::internal::alloc_token;
 use zwire_core::{Atom, CleanupFn, Computed, EvalContext, Scope, Signal};
 
-use crate::change_feed::{ChangeFeed, LOCAL};
+use crate::change_feed::{ChangeFeed, Changes};
 
 /// Per-key change emitted by [`MapStore::subscribe_changes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +100,7 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
                 values: BTreeMap::new(),
                 fields: BTreeMap::new(),
             })),
-            feed: ChangeFeed::new(),
+            feed: ChangeFeed::new(scope),
         }
     }
 
@@ -116,7 +115,7 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
                 values,
                 fields: BTreeMap::new(),
             })),
-            feed: ChangeFeed::new(),
+            feed: ChangeFeed::new(scope),
         }
     }
 
@@ -170,12 +169,10 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
         &self,
         listener: impl Fn(&MapStoreChange<K, V>) + 'static,
     ) -> CleanupFn {
-        let token = alloc_token(&self.scope);
-        self.feed.subscribe(
-            token,
-            LOCAL,
-            Rc::new(move |changes: &[MapStoreChange<K, V>]| changes.iter().for_each(&listener)),
-        )
+        self.feed
+            .subscribe(&self.scope, move |changes: &[MapStoreChange<K, V>]| {
+                changes.iter().for_each(&listener);
+            })
     }
 
     fn publish(
@@ -186,7 +183,7 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
         change: MapStoreChange<K, V>,
     ) {
         if self.feed.is_active() {
-            self.feed.push(alloc::vec![change]);
+            self.feed.push(Changes::One(change));
         }
         self.feed.deliver_after(|| {
             self.scope.batch(|| {
@@ -285,7 +282,7 @@ mod sync_store {
     use zwire_core::internal::sync_publish_external_versioned;
 
     use super::MapStoreChange;
-    use crate::change_feed::{LOCAL, SyncChangeFeed};
+    use crate::change_feed::{Changes, Source, SyncChangeFeed};
 
     /// Lazy per-key atom. `published` is the store revision whose value the atom holds, so a
     /// slower writer can never overwrite a newer value.
@@ -525,10 +522,9 @@ mod sync_store {
             &self,
             listener: impl Fn(&MapStoreChange<K, V>) + Send + Sync + 'static,
         ) -> SyncCleanupFn {
-            let token = self.scope.extension_token();
             let listener =
                 move |changes: &[MapStoreChange<K, V>]| changes.iter().for_each(&listener);
-            self.feed.subscribe(token, LOCAL, Arc::new(listener))
+            self.feed.subscribe(&self.scope, listener)
         }
 
         /// Captures the signal updates of a write and queues its change. Runs under the lock.
@@ -549,7 +545,7 @@ mod sync_store {
                     Some(value) => MapStoreChange::Set(key, value.clone()),
                     None => MapStoreChange::Delete(key),
                 };
-                self.feed.push(LOCAL, change);
+                self.feed.push(Source::current(), change);
             }
             Update {
                 rev: inner.rev,
@@ -561,7 +557,7 @@ mod sync_store {
 
         fn deliver(&self, update: Update<V>) {
             self.feed
-                .deliver_after(|| self.publish(update), |change| alloc::vec![change]);
+                .deliver_after(|| self.publish(update), Changes::One);
         }
 
         /// Inserts or updates `key` with `value`, notifying only subscribers of `key` and length.

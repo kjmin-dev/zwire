@@ -8,17 +8,18 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::hash::BuildHasher;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::collections::HashMap;
 use std::hash::RandomState;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
+use zwire_core::internal::{SyncOutbox, change_writer, with_sync_change_origin};
 use zwire_core::{ErrorSource, SyncCleanupFn, SyncScope};
 
 use crate::collection::{
-    CollectionPatch, CollectionWireDelta, SyncCollectionBridgeTarget, coalesce_collection_deltas,
+    CollectionPatch, CollectionWireDelta, SyncCollectionBridgeTarget, local_patches,
 };
-use crate::sync_bridge::{MAX_SENT_TX_IDS, PatchOrigin};
+use crate::sync_bridge::MAX_SENT_TX_IDS;
+use crate::threaded::ApplyingThreads;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -87,11 +88,60 @@ impl SyncCollectionSyncBridgeOptions {
     }
 }
 
+/// Changes of one or more collections, by collection.
+pub(crate) type DeltaBatch = BTreeMap<String, Vec<CollectionWireDelta>>;
+
+/// Collection changes that are not sent yet, in commit order.
+///
+/// Each one waits for the end of its writer's batch. Sending it earlier than that is only
+/// necessary if a later change has to go out: patches never overtake each other, since the
+/// receiver would keep the outcome of the wrong one.
 #[derive(Default)]
-struct OutgoingState {
-    pending: HashMap<ThreadId, BTreeMap<String, Vec<CollectionWireDelta>>>,
-    ready: VecDeque<Vec<CollectionPatch>>,
-    pushing: bool,
+pub(crate) struct UnsentDeltas(VecDeque<(ThreadId, String, Vec<CollectionWireDelta>)>);
+
+impl UnsentDeltas {
+    pub(crate) fn push(&mut self, writer: ThreadId, name: &str, deltas: &[CollectionWireDelta]) {
+        if let Some((last, last_name, queued)) = self.0.back_mut()
+            && *last == writer
+            && last_name == name
+        {
+            queued.extend_from_slice(deltas);
+        } else {
+            self.0.push_back((writer, name.to_owned(), deltas.to_vec()));
+        }
+    }
+
+    /// Takes the changes of `writer`, and those of other threads that precede one of them.
+    pub(crate) fn take(&mut self, writer: ThreadId) -> DeltaBatch {
+        let end = self.0.iter().rposition(|(thread, ..)| *thread == writer);
+        let mut batch = DeltaBatch::new();
+        for (_, name, deltas) in self.0.drain(..end.map_or(0, |last| last + 1)) {
+            batch.entry(name).or_default().extend(deltas);
+        }
+        batch
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.iter().map(|(.., deltas)| deltas.len()).sum()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Runs `flush` for what `writer` wrote, once that thread's batch ends.
+pub(crate) fn flush_after_batch(
+    scope: &SyncScope,
+    token: u64,
+    writer: ThreadId,
+    flush: &Arc<dyn Fn(ThreadId) + Send + Sync>,
+) {
+    let deferred = Arc::clone(flush);
+    let hook = Arc::new(move || deferred(writer));
+    if scope.after_batch_of(writer, token, hook).is_some() {
+        flush(writer);
+    }
 }
 
 #[derive(Default)]
@@ -104,8 +154,8 @@ struct HistoryState {
 #[must_use = "dropping a SyncCollectionSyncBridge immediately disposes it; keep the handle alive"]
 pub struct SyncCollectionSyncBridge {
     disposed: Arc<AtomicBool>,
-    outgoing: Arc<Mutex<OutgoingState>>,
-    flush_fn: Arc<dyn Fn() + Send + Sync>,
+    unsent: Arc<Mutex<UnsentDeltas>>,
+    flush_fn: Arc<dyn Fn(ThreadId) + Send + Sync>,
     local_cleanups: Vec<SyncCleanupFn>,
     remote_cleanup: Option<SyncCleanupFn>,
 }
@@ -122,18 +172,14 @@ impl fmt::Debug for SyncCollectionSyncBridge {
 impl SyncCollectionSyncBridge {
     /// Total number of queued collection delta operations awaiting flush across all threads.
     pub fn pending_count(&self) -> usize {
-        lock(&self.outgoing)
-            .pending
-            .values()
-            .flat_map(BTreeMap::values)
-            .map(Vec::len)
-            .sum()
+        lock(&self.unsent).len()
     }
 
-    /// Immediately flushes all pending collection deltas queued by the current thread.
+    /// Immediately flushes the pending collection deltas written by the current thread, and any
+    /// that other threads committed before them.
     pub fn flush(&self) {
         if !self.disposed.load(Ordering::Acquire) {
-            (self.flush_fn)();
+            (self.flush_fn)(thread::current().id());
         }
     }
 
@@ -142,7 +188,7 @@ impl SyncCollectionSyncBridge {
         if self.disposed.swap(true, Ordering::AcqRel) {
             return;
         }
-        lock(&self.outgoing).pending.clear();
+        lock(&self.unsent).clear();
         for cleanup in self.local_cleanups.drain(..) {
             cleanup();
         }
@@ -176,99 +222,46 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
             Arc::new(move || format!("rssc_{prefix:016x}_{}", seq.fetch_add(1, Ordering::Relaxed)))
         });
 
-    let outgoing = Arc::new(Mutex::new(OutgoingState::default()));
+    let unsent = Arc::new(Mutex::new(UnsentDeltas::default()));
     let history = Arc::new(Mutex::new(HistoryState::default()));
-    let applying_remote = Arc::new(AtomicBool::new(false));
+    let applying_remote = Arc::new(ApplyingThreads::default());
     let disposed = Arc::new(AtomicBool::new(false));
     let token = scope.extension_token();
+    let origin = Arc::as_ptr(&disposed).addr();
 
-    let flush_fn: Arc<dyn Fn() + Send + Sync> = {
+    let flush_fn: Arc<dyn Fn(ThreadId) + Send + Sync> = {
         let disposed = Arc::clone(&disposed);
-        let outgoing = Arc::clone(&outgoing);
+        let unsent = Arc::clone(&unsent);
         let history = Arc::clone(&history);
         let adapter = Arc::clone(&adapter);
-        let mk_tx_id = Arc::clone(&mk_tx_id);
-        Arc::new(move || {
-            if disposed.load(Ordering::Acquire) {
-                return;
-            }
+        let outbox = SyncOutbox::default();
+        Arc::new(move |writer| {
             {
-                let mut out = lock(&outgoing);
-                let Some(entries) = out.pending.remove(&thread::current().id()) else {
+                let mut unsent = lock(&unsent);
+                let batch = unsent.take(writer);
+                if batch.is_empty() {
                     return;
-                };
-                let tx_id = mk_tx_id();
-                let mut patches = Vec::new();
-                for (name, deltas) in entries {
-                    for delta in coalesce_collection_deltas(&deltas) {
-                        match delta {
-                            CollectionWireDelta::Upsert { item, .. } => {
-                                patches.push(CollectionPatch::upsert(
-                                    name.clone(),
-                                    item,
-                                    PatchOrigin::Local,
-                                    tx_id.clone(),
-                                ));
-                            }
-                            CollectionWireDelta::Delete(id) => {
-                                patches.push(CollectionPatch::delete(
-                                    name.clone(),
-                                    id,
-                                    PatchOrigin::Local,
-                                    tx_id.clone(),
-                                ));
-                            }
-                            CollectionWireDelta::Clear => {
-                                patches.push(CollectionPatch::clear(
-                                    name.clone(),
-                                    PatchOrigin::Local,
-                                    tx_id.clone(),
-                                ));
-                            }
-                        }
-                    }
                 }
+                outbox.push(batch);
+            }
+            outbox.drain(|batch| {
+                if disposed.load(Ordering::Acquire) {
+                    return;
+                }
+                let tx_id = mk_tx_id();
+                let patches = local_patches(batch, &tx_id);
                 if patches.is_empty() {
                     return;
-                }
-                out.ready.push_back(patches);
-                if out.pushing {
-                    return;
-                }
-                out.pushing = true;
-            }
-
-            let mut first_panic = None;
-            loop {
-                let next = {
-                    let mut out = lock(&outgoing);
-                    let next = out.ready.pop_front();
-                    if next.is_none() {
-                        out.pushing = false;
-                    }
-                    next
-                };
-                let Some(batch) = next else { break };
-                if disposed.load(Ordering::Acquire) {
-                    continue;
                 }
                 {
                     let mut h = lock(&history);
                     if h.sent.len() >= history_limit {
                         h.sent.pop_front();
                     }
-                    h.sent.push_back(batch[0].tx_id.clone());
+                    h.sent.push_back(tx_id);
                 }
-                if let Err(payload) =
-                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| adapter.push(&batch)))
-                    && first_panic.is_none()
-                {
-                    first_panic = Some(payload);
-                }
-            }
-            if let Some(payload) = first_panic {
-                std::panic::resume_unwind(payload);
-            }
+                adapter.push(&patches);
+            });
         })
     };
 
@@ -278,36 +271,30 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
         let disposed = Arc::clone(&disposed);
         let applying_remote = Arc::clone(&applying_remote);
         let filter = filter.clone();
-        let outgoing = Arc::clone(&outgoing);
+        let unsent = Arc::clone(&unsent);
         let flush_fn = Arc::clone(&flush_fn);
         let col_name = name.clone();
-        let cleanup =
-            target.subscribe_changes(Arc::new(move |deltas: &[CollectionWireDelta]| {
-                if disposed.load(Ordering::Acquire)
-                    || applying_remote.load(Ordering::Acquire)
-                    || deltas.is_empty()
-                {
-                    return;
-                }
-                let Some(sc) = weak_sc.upgrade() else {
-                    return;
-                };
-                if let Some(f) = &filter
-                    && !f(&col_name)
-                {
-                    return;
-                }
-                {
-                    let mut out = lock(&outgoing);
-                    out.pending
-                        .entry(thread::current().id())
-                        .or_default()
-                        .entry(col_name.clone())
-                        .or_default()
-                        .extend_from_slice(deltas);
-                }
-                sc.after_batch(token, Arc::clone(&flush_fn));
-            }));
+        let tracks_origin = target.tracks_origin();
+        let listener = Arc::new(move |deltas: &[CollectionWireDelta]| {
+            if disposed.load(Ordering::Acquire)
+                || (!tracks_origin && applying_remote.is_current())
+                || deltas.is_empty()
+            {
+                return;
+            }
+            let Some(sc) = weak_sc.upgrade() else {
+                return;
+            };
+            if let Some(f) = &filter
+                && !f(&col_name)
+            {
+                return;
+            }
+            let writer = change_writer();
+            lock(&unsent).push(writer, &col_name, deltas);
+            flush_after_batch(&sc, token, writer, &flush_fn);
+        });
+        let cleanup = with_sync_change_origin(origin, || target.subscribe_changes(listener));
         local_cleanups.push(cleanup);
     }
 
@@ -344,8 +331,8 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
             if accepted.is_empty() {
                 return;
             }
-            let prev = applying_remote.swap(true, Ordering::AcqRel);
             let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                let _applying = applying_remote.enter();
                 sc.batch(|| {
                     for patch in patches {
                         if !accepted.contains(&patch.tx_id) {
@@ -357,7 +344,8 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
                             continue;
                         }
                         if let Some(target) = targets.get(&patch.collection)
-                            && let Err(err) = target.apply_patch(patch)
+                            && let Err(err) =
+                                with_sync_change_origin(origin, || target.apply_patch(patch))
                         {
                             sc.report_extension_error(
                                 &format!(
@@ -370,7 +358,6 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
                     }
                 });
             }));
-            applying_remote.store(prev, Ordering::Release);
             if let Err(payload) = res {
                 lock(&history).received.retain(|id| !accepted.contains(id));
                 std::panic::resume_unwind(payload);
@@ -380,7 +367,7 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
 
     SyncCollectionSyncBridge {
         disposed,
-        outgoing,
+        unsent,
         flush_fn,
         local_cleanups,
         remote_cleanup: Some(remote_cleanup),

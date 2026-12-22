@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use crate::collection::CollectionPatch;
 use crate::frame::{WireCapability, WireFrame};
 use crate::session::{ReplayLog, ReplayResult, WireSessionState};
-use crate::sync_bridge::{MAX_SENT_TX_IDS, PatchOp, PatchOrigin, StatePatch};
+use crate::sync_bridge::{MAX_SENT_TX_IDS, PatchOp, PatchOrigin, PendingLocalPatch, StatePatch};
 use crate::wire::WireValue;
 
 /// A value that reached a key, or one of its fields, after an in-flight transaction was sent.
@@ -18,6 +18,8 @@ struct NewerMark {
     /// Its LSN, or the last one applied before it arrived.
     seq: u64,
     local: bool,
+    /// Committed by a transaction sent earlier, so it only counts if the LSNs say so.
+    early: bool,
     /// Current value of the field, or `None` if it was deleted.
     value: Option<WireValue>,
 }
@@ -34,6 +36,7 @@ struct InFlight<S: ?Sized> {
     settlement: Option<Box<S>>,
     /// Confirmed as sent by a plain ack; emptied once the sequenced broadcast has been applied.
     patches: Vec<StatePatch>,
+    keys: BTreeSet<String>,
     newer: BTreeMap<String, NewerValues>,
     /// Settled at this LSN, whose own frame may still arrive.
     settled_at: Option<u64>,
@@ -77,7 +80,7 @@ pub(crate) struct SessionState<S: ?Sized> {
     pub(crate) last_applied_seq: u64,
     resume_requested_for: Option<u64>,
     gap_buffer: BTreeMap<u64, WireFrame>,
-    /// Log that `last_applied_seq` counts in, once the peer has named it.
+    /// Log that `last_applied_seq` counts in, once the peer has named it. Our own label until then.
     log_id: Option<String>,
     /// Applied LSN that only an ack or nack has accounted for.
     acked_seq: Option<u64>,
@@ -111,43 +114,80 @@ fn contains(ids: &VecDeque<String>, id: &str) -> bool {
     ids.iter().any(|known| known == id)
 }
 
-/// Rebases confirmed `patches` under the values that are newer.
+/// Local writes of one key that are not sent yet: some fields (`None` if deleted), or all of it.
+pub(crate) enum Unsent {
+    Whole,
+    Fields(BTreeMap<String, Option<WireValue>>),
+}
+
+/// Copies what `pending` holds, so that it can be read under another borrow or lock.
+pub(crate) fn unsent<'p>(
+    pending: impl IntoIterator<Item = (&'p String, &'p PendingLocalPatch)>,
+) -> BTreeMap<String, Unsent> {
+    let mut out = BTreeMap::new();
+    for (key, patch) in pending {
+        let PendingLocalPatch::Fields { fields, deletes } = patch else {
+            out.insert(key.clone(), Unsent::Whole);
+            continue;
+        };
+        let entry = out
+            .entry(key.clone())
+            .or_insert_with(|| Unsent::Fields(BTreeMap::new()));
+        if let Unsent::Fields(known) = entry {
+            known.extend(fields.iter().map(|(f, v)| (f.clone(), Some(v.clone()))));
+            known.extend(deletes.iter().map(|f| (f.clone(), None)));
+        }
+    }
+    out
+}
+
+/// Leaves out of `patches` what is unsent, or `newer` according to `is_newer`.
 fn under_newer<'a>(
-    newer: &BTreeMap<String, NewerValues>,
+    newer: Option<&BTreeMap<String, NewerValues>>,
     patches: impl IntoIterator<Item = Cow<'a, StatePatch>>,
-    is_pending: &dyn Fn(&str) -> bool,
+    unsent: &BTreeMap<String, Unsent>,
     is_newer: impl Fn(&NewerMark) -> bool,
 ) -> Vec<Cow<'a, StatePatch>> {
     let mut out = Vec::new();
-    for patch in patches {
-        let marks = newer.get(&patch.key);
-        if is_pending(&patch.key) || marks.and_then(|m| m.whole.as_ref()).is_some_and(&is_newer) {
+    for mut patch in patches {
+        let marks = newer.and_then(|n| n.get(&patch.key));
+        if marks.and_then(|m| m.whole.as_ref()).is_some_and(&is_newer) {
             continue;
         }
-        let mut fields = BTreeMap::new();
-        let mut deletes = Vec::new();
-        for (field, mark) in marks.into_iter().flat_map(|m| &m.fields) {
-            if !is_newer(mark) {
-                continue;
+        let mut over: BTreeMap<&String, Option<&WireValue>> = marks
+            .into_iter()
+            .flat_map(|m| &m.fields)
+            .filter(|(_, mark)| is_newer(mark))
+            .map(|(f, mark)| (f, mark.value.as_ref()))
+            .collect();
+        match unsent.get(&patch.key) {
+            Some(Unsent::Whole) => continue,
+            Some(Unsent::Fields(fields)) => {
+                over.extend(fields.iter().map(|(f, v)| (f, v.as_ref())));
             }
-            match &mark.value {
-                Some(value) => {
-                    fields.insert(field.clone(), value.clone());
+            None => {}
+        }
+        if !over.is_empty() {
+            let patch = patch.to_mut();
+            if patch.op == PatchOp::Fields {
+                patch.fields.retain(|f, _| !over.contains_key(f));
+                patch.deletes.retain(|f| !over.contains_key(f));
+            } else {
+                patch.op = PatchOp::Set;
+                let mut object = match core::mem::replace(&mut patch.value, WireValue::Null) {
+                    WireValue::Object(object) => object,
+                    _ => BTreeMap::new(),
+                };
+                for (field, value) in over {
+                    match value {
+                        Some(value) => object.insert(field.clone(), value.clone()),
+                        None => object.remove(field),
+                    };
                 }
-                None => deletes.push(field.clone()),
+                patch.value = WireValue::Object(object);
             }
         }
-        let key = patch.key.clone();
         out.push(patch);
-        if !fields.is_empty() || !deletes.is_empty() {
-            out.push(Cow::Owned(StatePatch::fields(
-                key,
-                fields,
-                deletes,
-                PatchOrigin::Remote,
-                "",
-            )));
-        }
     }
     out
 }
@@ -233,8 +273,10 @@ impl<S: ?Sized> SessionState<S> {
     ) -> Option<WireFrame> {
         self.negotiated = negotiated;
         self.head_seq = Some(seq);
-        let moved = session_id.is_some_and(|id| self.log_id.as_deref().is_some_and(|l| l != id));
-        if let Some(id) = session_id {
+        let known = self.log_id.as_deref().filter(|id| is_log(id));
+        let named = session_id.filter(|id| is_log(id));
+        let moved = named.is_some_and(|id| known.is_some_and(|known| known != id));
+        if let Some(id) = named {
             self.log_id = Some(id.to_owned());
         }
         self.state = WireSessionState::Ready;
@@ -285,7 +327,8 @@ impl<S: ?Sized> SessionState<S> {
     ) {
         self.continue_from(seq);
         for key in keys {
-            self.mark_whole(key, seq, false, None);
+            let gone = StatePatch::delete(key, PatchOrigin::Remote, "");
+            self.supersede([&gone], seq, false, None);
         }
     }
 
@@ -382,6 +425,7 @@ impl<S: ?Sized> SessionState<S> {
             InFlight {
                 order: self.next_order,
                 settlement: Some(settlement),
+                keys: patches.iter().map(|p| p.key.clone()).collect(),
                 patches,
                 newer: BTreeMap::new(),
                 settled_at: None,
@@ -389,56 +433,60 @@ impl<S: ?Sized> SessionState<S> {
         )
     }
 
-    fn mark_whole(&mut self, key: &str, seq: u64, local: bool, before: Option<u64>) {
-        for tx in self.sent_before(before, key) {
-            tx.newer.insert(
-                key.to_owned(),
-                NewerValues {
-                    whole: Some(NewerMark {
-                        seq,
-                        local,
-                        value: None,
-                    }),
-                    fields: BTreeMap::new(),
-                },
-            );
-        }
-    }
-
-    fn sent_before(
+    /// Records written values as newer than the other in-flight transactions, if `by` one of them.
+    fn supersede<'p>(
         &mut self,
-        before: Option<u64>,
-        key: &str,
-    ) -> impl Iterator<Item = &mut InFlight<S>> {
-        self.in_flight.values_mut().filter(move |tx| {
-            before.is_none_or(|order| tx.order < order) && tx.patches.iter().any(|p| p.key == key)
-        })
-    }
-
-    /// Records values newer than the in-flight transactions sent `before` a given one.
-    fn supersede(&mut self, patches: &[StatePatch], seq: u64, local: bool, before: Option<u64>) {
+        patches: impl IntoIterator<Item = &'p StatePatch>,
+        seq: u64,
+        local: bool,
+        by: Option<u64>,
+    ) {
         if self.in_flight.is_empty() {
             return;
         }
         for patch in patches {
-            if patch.op != PatchOp::Fields {
-                self.mark_whole(&patch.key, seq, local, before);
-                continue;
-            }
-            for tx in self.sent_before(before, &patch.key) {
-                let marks = tx.newer.entry(patch.key.clone()).or_default();
-                let deleted = patch.deletes.iter().map(|f| (f, None));
-                for (field, value) in deleted.chain(patch.fields.iter().map(|(f, v)| (f, Some(v))))
-                {
-                    marks.fields.insert(
-                        field.clone(),
-                        NewerMark {
-                            seq,
-                            local,
-                            value: value.cloned(),
-                        },
-                    );
+            // Local writes that outlived a transaction which replaced the value.
+            let kept: BTreeSet<String> = self
+                .in_flight
+                .values()
+                .find(|tx| Some(tx.order) == by)
+                .filter(|_| patch.op != PatchOp::Fields)
+                .and_then(|tx| tx.newer.get(&patch.key))
+                .into_iter()
+                .flat_map(|marks| &marks.fields)
+                .filter(|(_, mark)| mark.local)
+                .map(|(field, _)| field.clone())
+                .collect();
+            for tx in self.in_flight.values_mut() {
+                if Some(tx.order) == by || !tx.keys.contains(&patch.key) {
+                    continue;
                 }
+                let sent_later = by.is_some_and(|order| tx.order > order);
+                let mark = |old: Option<&NewerMark>, value: Option<&WireValue>| NewerMark {
+                    seq,
+                    local,
+                    early: sent_later && old.is_none_or(|old| old.early),
+                    value: value.cloned(),
+                };
+                let marks = tx.newer.entry(patch.key.clone()).or_default();
+                if patch.op == PatchOp::Fields {
+                    let deleted = patch.deletes.iter().map(|f| (f, None));
+                    let changed = patch.fields.iter().map(|(f, v)| (f, Some(v)));
+                    for (field, value) in deleted.chain(changed) {
+                        let new = mark(marks.fields.get(field), value);
+                        marks.fields.insert(field.clone(), new);
+                    }
+                    continue;
+                }
+                let object = patch.value.as_object();
+                marks.fields.retain(|field, old| {
+                    if kept.contains(field) {
+                        return true;
+                    }
+                    *old = mark(Some(old), object.and_then(|o| o.get(field)));
+                    sent_later
+                });
+                marks.whole = Some(mark(marks.whole.as_ref(), None));
             }
         }
     }
@@ -451,7 +499,7 @@ impl<S: ?Sized> SessionState<S> {
         seq: Option<u64>,
         patches: &'a [StatePatch],
         collections: &'a [CollectionPatch],
-        is_pending: &dyn Fn(&str) -> bool,
+        unsent: &BTreeMap<String, Unsent>,
     ) -> Delivery<'a, S> {
         // The LSN already identifies a sequenced frame, and a restarted peer may repeat its ids.
         // Only what an ack or nack delivered ahead of the broadcast is a replay.
@@ -478,10 +526,9 @@ impl<S: ?Sized> SessionState<S> {
             .filter(|p| accepted.contains(&*p.tx_id))
             .map(Cow::Borrowed);
         Delivery {
-            patches: match &entry {
-                Some(tx) => under_newer(&tx.newer, state, is_pending, |mark| mark.local),
-                None => state.collect(),
-            },
+            patches: under_newer(entry.as_ref().map(|tx| &tx.newer), state, unsent, |mark| {
+                mark.local
+            }),
             collections: collections
                 .iter()
                 .filter(|c| accepted.contains(&*c.tx_id))
@@ -493,13 +540,7 @@ impl<S: ?Sized> SessionState<S> {
     }
 
     /// Records a `patch` whose writes succeeded.
-    pub(crate) fn commit_patch(
-        &mut self,
-        tx_id: &str,
-        seq: Option<u64>,
-        patches: &[StatePatch],
-        plan: &Delivery<'_, S>,
-    ) {
+    pub(crate) fn commit_patch(&mut self, tx_id: &str, seq: Option<u64>, plan: &Delivery<'_, S>) {
         for id in &plan.accepted {
             remember(&mut self.received_tx_ids, id);
         }
@@ -508,23 +549,10 @@ impl<S: ?Sized> SessionState<S> {
         {
             tx.patches.clear();
         }
-        self.supersede_accepted(patches, seq, plan);
+        let at = seq.unwrap_or(self.last_applied_seq);
+        self.supersede(plan.patches.iter().map(|p| &**p), at, false, plan.order);
         if let Some(seq) = seq {
             self.advance(seq);
-        }
-    }
-
-    fn supersede_accepted(
-        &mut self,
-        patches: &[StatePatch],
-        seq: Option<u64>,
-        plan: &Delivery<'_, S>,
-    ) {
-        let at = seq.unwrap_or(self.last_applied_seq);
-        for patch in patches {
-            if plan.accepted.contains(&*patch.tx_id) {
-                self.supersede(core::slice::from_ref(patch), at, false, plan.order);
-            }
         }
     }
 
@@ -542,7 +570,7 @@ impl<S: ?Sized> SessionState<S> {
         seq: Option<u64>,
         patches: &'a [StatePatch],
         collections: &'a [CollectionPatch],
-        is_pending: &dyn Fn(&str) -> bool,
+        unsent: &BTreeMap<String, Unsent>,
     ) -> Delivery<'a, S> {
         let accepted: BTreeSet<&str> = patches
             .iter()
@@ -555,28 +583,21 @@ impl<S: ?Sized> SessionState<S> {
             .filter(|p| accepted.contains(&*p.tx_id))
             .map(Cow::Borrowed);
         let mut entry = self.in_flight.get_mut(tx_id);
-        let mut out = Vec::new();
-        match &entry {
-            Some(tx) => {
-                if confirms {
-                    let as_sent = tx.patches.iter().filter(|sent| {
-                        !patches
-                            .iter()
-                            .any(|p| p.key == sent.key && p.op != PatchOp::Fields)
-                    });
-                    out = under_newer(
-                        &tx.newer,
-                        as_sent.map(|p| Cow::Owned(p.clone())),
-                        is_pending,
-                        |mark| mark.local || seq.is_none_or(|s| mark.seq >= s),
-                    );
-                }
-                out.extend(under_newer(&tx.newer, payload, is_pending, |mark| {
-                    mark.local
-                }));
-            }
-            None => out.extend(payload),
-        }
+        let newer = entry.as_ref().map(|tx| &tx.newer);
+        let as_sent = entry
+            .iter()
+            .filter(|_| confirms)
+            .flat_map(|tx| &tx.patches)
+            .filter(|sent| {
+                !patches
+                    .iter()
+                    .any(|p| p.key == sent.key && p.op != PatchOp::Fields)
+            })
+            .map(|p| Cow::Owned(p.clone()));
+        let mut out = under_newer(newer, as_sent, unsent, |mark| {
+            mark.local || seq.map_or(!mark.early, |s| mark.seq >= s)
+        });
+        out.extend(under_newer(newer, payload, unsent, |mark| mark.local));
         Delivery {
             patches: out,
             collections: collections
@@ -589,12 +610,17 @@ impl<S: ?Sized> SessionState<S> {
         }
     }
 
+    /// Ends a transaction whose answer could not be written, so that its broadcast is no longer an
+    /// echo.
+    pub(crate) fn abandon(&mut self, tx_id: &str) {
+        self.in_flight.remove(tx_id);
+        self.sent_tx_ids.retain(|id| id != tx_id);
+    }
+
     /// Records an answer whose writes succeeded.
     pub(crate) fn commit_answer(&mut self, tx_id: &str, seq: Option<u64>, plan: &Delivery<'_, S>) {
         let at = seq.unwrap_or(self.last_applied_seq);
-        for patch in &plan.patches {
-            self.supersede(core::slice::from_ref(&**patch), at, false, plan.order);
-        }
+        self.supersede(plan.patches.iter().map(|p| &**p), at, false, plan.order);
         match seq {
             Some(s) if self.awaiting_snapshot || s > self.last_applied_seq => {
                 // The frame at `s`, if there is one, still brings whatever else was committed there.
@@ -604,6 +630,8 @@ impl<S: ?Sized> SessionState<S> {
                 if !self.is_ahead(seq) {
                     self.last_applied_seq = s;
                     self.acked_seq = Some(s);
+                    self.in_flight
+                        .retain(|_, tx| tx.settled_at.is_none_or(|at| at >= s));
                 }
             }
             _ => {
@@ -617,9 +645,23 @@ impl<S: ?Sized> SessionState<S> {
     }
 }
 
-/// Whether two peers name different logs. A peer that omits the identity is taken at its word.
+/// Tells a `sessionId` that names a log from the label older peers give to a connection.
+const LOG_PREFIX: &str = "log:";
+
+/// The name a session gives to its own log on the wire.
+pub(crate) fn log_name(session_id: &str) -> String {
+    let mut name = String::from(LOG_PREFIX);
+    name.push_str(session_id);
+    name
+}
+
+fn is_log(id: &str) -> bool {
+    id.starts_with(LOG_PREFIX)
+}
+
+/// Whether a peer follows a log other than `ours`. One that does not name a log is trusted.
 pub(crate) fn is_foreign_log(theirs: Option<&String>, ours: Option<&String>) -> bool {
-    matches!((theirs, ours), (Some(a), Some(b)) if a != b)
+    matches!((theirs, ours), (Some(a), Some(b)) if is_log(a) && a != b)
 }
 
 /// Frames that bring a peer at `after_seq` up to date, or `None` if only a snapshot can.
@@ -674,5 +716,36 @@ impl HeldPanic {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use super::*;
+
+    #[test]
+    fn answers_release_their_transactions_without_a_broadcast() {
+        let none = BTreeMap::new();
+        let mut state = SessionState::<()>::new(0, None);
+        for seq in 1..=50 {
+            let tx_id = format!("cli:{seq}");
+            let sent = StatePatch::set("x", WireValue::Int(1), PatchOrigin::Local, &*tx_id);
+            drop(state.track(tx_id.clone(), vec![sent], Box::new(())));
+            let plan = state.plan_answer(true, &tx_id, Some(seq), &[], &[], &none);
+            state.commit_answer(&tx_id, Some(seq), &plan);
+            assert_eq!(state.last_applied_seq, seq);
+            assert!(
+                state.in_flight.len() <= 1,
+                "only the last one may be broadcast"
+            );
+        }
+
+        let sent = StatePatch::set("x", WireValue::Int(1), PatchOrigin::Local, "cli:51");
+        drop(state.track("cli:51".to_owned(), vec![sent], Box::new(())));
+        state.abandon("cli:51");
+        assert!(!state.in_flight.contains_key("cli:51"));
+        assert!(!contains(&state.sent_tx_ids, "cli:51"));
     }
 }

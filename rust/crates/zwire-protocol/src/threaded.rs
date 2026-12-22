@@ -16,6 +16,7 @@ use alloc::{
 use core::{
     fmt,
     hash::BuildHasher,
+    mem::DropGuard,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::{
@@ -68,6 +69,28 @@ pub(crate) fn sync_encode_committed(
     let reg = registry(scope);
     let codec = lock(&reg).codecs.get(&id).copied()?;
     Some((codec.encode)(val))
+}
+
+/// Threads that are writing inbound changes right now. Other threads may write local ones meanwhile.
+#[derive(Default)]
+pub(crate) struct ApplyingThreads(Mutex<Vec<ThreadId>>);
+
+impl ApplyingThreads {
+    /// Counts the current thread in until the guard is dropped.
+    pub(crate) fn enter(&self) -> impl Drop {
+        lock(&self.0).push(thread::current().id());
+        DropGuard::new((), |()| {
+            let mut threads = lock(&self.0);
+            let id = thread::current().id();
+            if let Some(at) = threads.iter().position(|t| *t == id) {
+                threads.swap_remove(at);
+            }
+        })
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        lock(&self.0).contains(&thread::current().id())
+    }
 }
 
 pub(crate) fn apply_remote_sync_state_patches<'a>(

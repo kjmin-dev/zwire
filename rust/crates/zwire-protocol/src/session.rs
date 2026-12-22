@@ -16,16 +16,16 @@ use core::mem::DropGuard;
 
 use zwire_core::internal::{
     ScopeInstrumentation, alloc_token, find_atom_key, is_hydrating, register_instrumentation,
-    remove_flush_hook, report_error, schedule_flush_hook,
+    remove_flush_hook, report_error, schedule_flush_hook, with_change_origin,
 };
 use zwire_core::{Atom, CleanupFn, ErrorSource, HookGuard, NodeId, Scope};
 
 use crate::collection::{
-    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, coalesce_collection_deltas,
+    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, local_patches,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
 use crate::session_state::{
-    Delivery, HeldPanic, Position, SessionState, is_foreign_log, replay_after,
+    Delivery, HeldPanic, Position, SessionState, is_foreign_log, log_name, replay_after, unsent,
 };
 use crate::ssr::{WireRegistry, dehydrate, delete_keyed, hydrate};
 use crate::sync_bridge::{
@@ -337,9 +337,10 @@ impl WireSessionOptions {
         self
     }
 
-    /// Names the log that sequence numbers count in. A server must use a new value whenever its
-    /// [`ReplayLog`] does not continue the previous one, so that returning clients get a snapshot
-    /// instead of a replay.
+    /// On a server, names the log that sequence numbers count in, sent as `log:<id>`. It must
+    /// change whenever the [`ReplayLog`] does not continue the previous one, so that returning
+    /// clients get a snapshot instead of a replay. On a client, it is a label sent to servers that
+    /// do not name their log.
     pub fn session_id(mut self, id: impl Into<String>) -> Self {
         self.session_id = Some(id.into());
         self
@@ -849,7 +850,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let field_deltas_override = options.field_deltas;
     let on_delete = options.on_delete;
     let local_capabilities = options.capabilities;
-    let session_id = options.session_id;
+    let own_log = options.session_id.as_deref().map(log_name);
     let replay_log = options.replay_log;
     let max_gap_buffer = options.max_gap_buffer;
     let heartbeat_ms = options.heartbeat_ms;
@@ -870,7 +871,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
 
     let shared = Rc::new(RefCell::new(SessionShared::new(
         options.initial_seq,
-        session_id.clone(),
+        options.session_id,
     )));
 
     let pending: Rc<RefCell<BTreeMap<String, PendingLocalPatch>>> =
@@ -882,6 +883,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let settling: Rc<RefCell<BTreeSet<String>>> = Rc::new(RefCell::new(BTreeSet::new()));
     let disposed = Rc::new(Cell::new(false));
     let flush_token = alloc_token(scope);
+    let origin = Rc::as_ptr(&disposed).addr();
 
     let flush_fn: Rc<dyn Fn()> = {
         let disposed = Rc::clone(&disposed);
@@ -901,36 +903,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             let col_entries = core::mem::take(&mut *pending_collections.borrow_mut());
             let tx_id = mk_tx_id();
             let patches = materialize_pending_patches(entries, &tx_id);
-            let mut col_patches = Vec::new();
-            for (name, deltas) in col_entries {
-                for delta in coalesce_collection_deltas(&deltas) {
-                    match delta {
-                        CollectionWireDelta::Upsert { item, .. } => {
-                            col_patches.push(CollectionPatch::upsert(
-                                name.clone(),
-                                item,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Delete(id) => {
-                            col_patches.push(CollectionPatch::delete(
-                                name.clone(),
-                                id,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Clear => {
-                            col_patches.push(CollectionPatch::clear(
-                                name.clone(),
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
+            let col_patches = local_patches(col_entries, &tx_id);
             if patches.is_empty() && col_patches.is_empty() {
                 return;
             }
@@ -1056,30 +1029,32 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         let pending_collections = Rc::clone(&pending_collections);
         let flush_fn = Rc::clone(&flush_fn);
         let col_name = name.clone();
-        col_cleanups.push(target.subscribe_changes(Rc::new(
-            move |deltas: &[CollectionWireDelta]| {
-                if disposed.get() || applying_remote.get() || deltas.is_empty() {
-                    return;
-                }
-                let Some(sc) = weak_sc.upgrade() else {
-                    return;
-                };
-                if is_hydrating(&sc) {
-                    return;
-                }
-                if let Some(f) = &filter
-                    && !f(&col_name)
-                {
-                    return;
-                }
-                pending_collections
-                    .borrow_mut()
-                    .entry(col_name.clone())
-                    .or_default()
-                    .extend_from_slice(deltas);
-                schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
-            },
-        )));
+        let tracks_origin = target.tracks_origin();
+        let listener = Rc::new(move |deltas: &[CollectionWireDelta]| {
+            if disposed.get() || (!tracks_origin && applying_remote.get()) || deltas.is_empty() {
+                return;
+            }
+            let Some(sc) = weak_sc.upgrade() else {
+                return;
+            };
+            if is_hydrating(&sc) {
+                return;
+            }
+            if let Some(f) = &filter
+                && !f(&col_name)
+            {
+                return;
+            }
+            pending_collections
+                .borrow_mut()
+                .entry(col_name.clone())
+                .or_default()
+                .extend_from_slice(deltas);
+            schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
+        });
+        col_cleanups.push(with_change_origin(scope, origin, || {
+            target.subscribe_changes(listener)
+        }));
     }
 
     // Writes one delivery and returns the deleted keys.
@@ -1104,7 +1079,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                 .filter(|c| synced(&c.collection))
             {
                 if let Some(target) = collections.get(&cp.collection)
-                    && let Err(err) = target.apply_patch(cp)
+                    && let Err(err) = with_change_origin(sc, origin, || target.apply_patch(cp))
                 {
                     report_error(
                         sc,
@@ -1121,13 +1096,13 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     };
 
     // Writes one delivery as a batch, settling or reverting its layer. `commit` records it once it
-    // is written and before observers run; if writing panics, nothing is recorded.
+    // is written and before observers run, and gets nothing if writing panicked.
     let transact =
         move |sc: &Scope,
               held: &mut HeldPanic,
               mut delivery: Delivery<'_, dyn OptimisticSettlement>,
               confirms: bool,
-              commit: &dyn Fn(&Delivery<'_, dyn OptimisticSettlement>)| {
+              commit: &dyn Fn(Option<&Delivery<'_, dyn OptimisticSettlement>>)| {
             let settlement = delivery.settlement.take();
             let mut callbacks = HeldPanic::default();
             let mut committed = false;
@@ -1147,7 +1122,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                         None => {}
                     }
                     let deleted = deleted.unwrap_or_else(|| write(sc, &delivery));
-                    commit(&delivery);
+                    commit(Some(&delivery));
                     committed = true;
                     if let Some(cb) = &on_delete {
                         for key in &deleted {
@@ -1158,6 +1133,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             });
             held.absorb(callbacks);
             if !committed {
+                commit(None);
                 core::mem::take(held).release();
             }
         };
@@ -1190,20 +1166,19 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                 else {
                     return;
                 };
+                let unsent = unsent(&*pending.borrow());
                 let plan =
                     shared
                         .borrow_mut()
-                        .plan_patch(tx_id, *seq, patches, collections, &|key| {
-                            pending.borrow().contains_key(key)
-                        });
+                        .plan_patch(tx_id, *seq, patches, collections, &unsent);
                 if plan.is_empty() && plan.settlement.is_none() {
-                    shared
-                        .borrow_mut()
-                        .commit_patch(tx_id, *seq, patches, &plan);
+                    shared.borrow_mut().commit_patch(tx_id, *seq, &plan);
                     return;
                 }
                 transact(sc, held, plan, true, &|plan| {
-                    shared.borrow_mut().commit_patch(tx_id, *seq, patches, plan);
+                    if let Some(plan) = plan {
+                        shared.borrow_mut().commit_patch(tx_id, *seq, plan);
+                    }
                 });
             }
         };
@@ -1289,7 +1264,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     peer_id: peer_id.clone(),
                     capabilities,
                     seq,
-                    session_id: session_id.clone(),
+                    session_id: own_log.clone(),
                     heartbeat_ms,
                     resumed,
                 });
@@ -1302,7 +1277,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     ..
                 } => {
                     let negotiated = negotiate_capabilities(&local_caps, capabilities);
-                    let foreign = is_foreign_log(theirs.as_ref(), session_id.as_ref());
+                    let foreign = is_foreign_log(theirs.as_ref(), own_log.as_ref());
                     let replay = after_seq.and_then(|after| {
                         if foreign {
                             return Some(None);
@@ -1377,7 +1352,9 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                                     continue;
                                 }
                                 if let Some(target) = collections.get(name)
-                                    && let Err(err) = target.replace_snapshot(rows)
+                                    && let Err(err) = with_change_origin(&sc, origin, || {
+                                        target.replace_snapshot(rows)
+                                    })
                                 {
                                     report_error(
                                         &sc,
@@ -1400,7 +1377,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     after_seq,
                     session_id: theirs,
                 } => {
-                    let foreign = is_foreign_log(theirs.as_ref(), session_id.as_ref());
+                    let foreign = is_foreign_log(theirs.as_ref(), own_log.as_ref());
                     let replay = if foreign {
                         None
                     } else {
@@ -1438,6 +1415,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     ..
                 } => {
                     let confirms = matches!(frame, WireFrame::Ack { .. });
+                    let unsent = unsent(&*pending.borrow());
                     let (ahead, plan) = {
                         let mut st = shared.borrow_mut();
                         let plan = st.plan_answer(
@@ -1446,12 +1424,16 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                             *seq,
                             patches.as_deref().unwrap_or(&[]),
                             collections.as_deref().unwrap_or(&[]),
-                            &|key| pending.borrow().contains_key(key),
+                            &unsent,
                         );
                         (st.is_ahead(*seq), plan)
                     };
                     transact(&sc, &mut held, plan, confirms, &|plan| {
-                        shared.borrow_mut().commit_answer(tx_id, *seq, plan);
+                        let mut st = shared.borrow_mut();
+                        match plan {
+                            Some(plan) => st.commit_answer(tx_id, *seq, plan),
+                            None => st.abandon(tx_id),
+                        }
                     });
                     match seq {
                         Some(seq) if ahead => recover_gap(&mut held, *seq),

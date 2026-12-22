@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   atom,
   batch,
+  computed,
   createScope,
   disposeScope,
   type ReactiveScope,
@@ -669,6 +670,28 @@ export function testChangeFeedOrder(): void {
         assert.deepStrictEqual([c.size, c.topK(5).get().length, views > 0], [2, 2, true], msg);
         assert.throws(() => c.delete(1), /listener/);
         assert.deepStrictEqual(log, ['1=1', '2=2', '-1'], msg);
+      }
+
+      // An SSR scope never flushes, so there the write itself reports it
+      {
+        const sc = createScope({ mode: 'ssr' });
+        const c = changeSource(kind, sc);
+        const log: string[] = [];
+        c.subscribeChanges((ch) => {
+          if (text(ch) === '1=1') c.upsert({ id: 2, v: 2 });
+          throw new Error(text(ch));
+        });
+        c.subscribeChanges((ch) => log.push(text(ch)));
+        // A transactional collection tracks its plain reads
+        const view =
+          kind === 'transactional' ? computed(() => c.size, { scope: sc }) : c.sizeSignal;
+        const count = (): number => view.get();
+        assert.equal(count(), 0);
+        assert.throws(() => go(sc, () => c.upsert({ id: 1, v: 1 })), /1=1/, msg);
+        assert.deepStrictEqual(log, ['1=1', '2=2'], msg);
+        assert.deepStrictEqual([c.size, count()], [2, 2], msg);
+        assert.throws(() => c.delete(1), /-1/);
+        assert.deepStrictEqual([c.size, count()], [1, 1], msg);
       }
 
       // Joining or leaving mid-delivery

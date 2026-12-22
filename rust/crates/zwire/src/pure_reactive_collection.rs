@@ -12,7 +12,7 @@ use zwire_core::internal::{
 use zwire_core::{Atom, CleanupFn, Computed, NodeId, Scope};
 
 use crate::CollectionChange;
-use crate::change_feed::{ChangeFeed, LOCAL};
+use crate::change_feed::{ChangeFeed, Changes};
 use crate::owned::Owned;
 
 type BoxedIdFn<T, K> = Box<dyn Fn(&T) -> K>;
@@ -129,7 +129,7 @@ where
             views: Rc::new(RefCell::new(Vec::new())),
             cached_top_k: RefCell::new(BTreeMap::new()),
             revision: OnceCell::new(),
-            feed: ChangeFeed::new(),
+            feed: ChangeFeed::new(scope),
             flush_token,
             flush_scheduled: Rc::new(Cell::new(false)),
         }
@@ -165,8 +165,7 @@ where
         &self,
         listener: impl Fn(&[CollectionChange<T, K>]) + 'static,
     ) -> CleanupFn {
-        let token = alloc_token(&self.scope);
-        self.feed.subscribe(token, LOCAL, Rc::new(listener))
+        self.feed.subscribe(&self.scope, listener)
     }
 
     /// Total number of stored items (including items excluded by the filter).
@@ -218,7 +217,9 @@ where
             .is_active()
             .then(|| CollectionChange::Upsert(item.clone()));
         let displaced = self.inner.borrow_mut().replace(item);
-        self.feed.push(change.into_iter().collect());
+        if let Some(change) = change {
+            self.feed.push(Changes::One(change));
+        }
         drop(displaced);
         self.publish();
     }
@@ -230,7 +231,7 @@ where
         };
         let next = f(&prev);
         let next_id = (self.id)(&next);
-        let mut changes = Vec::new();
+        let mut changes = Changes::default();
         if self.feed.is_active() {
             if &next_id != id {
                 changes.push(CollectionChange::Delete(id.clone()));
@@ -257,9 +258,15 @@ where
         if batch.is_empty() {
             return;
         }
-        let mut changes = Vec::new();
+        let mut changes = Changes::default();
         if self.feed.is_active() {
-            changes.extend(batch.iter().cloned().map(CollectionChange::Upsert));
+            changes = Changes::Many(
+                batch
+                    .iter()
+                    .cloned()
+                    .map(CollectionChange::Upsert)
+                    .collect(),
+            );
         }
         let displaced = self.inner.borrow_mut().replace_many(batch);
         self.feed.push(changes);
@@ -272,7 +279,7 @@ where
         let removed = self.inner.borrow_mut().delete(id)?;
         if self.feed.is_active() {
             self.feed
-                .push(alloc::vec![CollectionChange::Delete(id.clone())]);
+                .push(Changes::One(CollectionChange::Delete(id.clone())));
         }
         self.publish();
         Some(removed)
@@ -288,7 +295,7 @@ where
             col.take_all()
         };
         if self.feed.is_active() {
-            self.feed.push(alloc::vec![CollectionChange::Clear]);
+            self.feed.push(Changes::One(CollectionChange::Clear));
         }
         drop(removed);
         self.publish();
@@ -637,8 +644,6 @@ where
 }
 
 #[cfg(feature = "protocol")]
-use crate::change_feed::origin_of;
-#[cfg(feature = "protocol")]
 impl<T, K, S, IdFn, SkFn, Flt> zwire_protocol::CollectionBridgeTarget
     for PureReactiveCollection<T, K, S, IdFn, SkFn, Flt>
 where
@@ -649,11 +654,15 @@ where
     SkFn: Fn(&T) -> S + 'static,
     Flt: ItemFilter<T> + 'static,
 {
+    fn tracks_origin(&self) -> bool {
+        true
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,
     ) -> Result<(), zwire_protocol::WireError> {
-        self.feed.with_origin(origin_of(self), || match patch.op {
+        match patch.op {
             zwire_protocol::CollectionPatchOp::Upsert => {
                 let wire = patch
                     .item
@@ -675,7 +684,7 @@ where
                 self.clear();
                 Ok(())
             }
-        })
+        }
     }
 
     fn subscribe_changes(
@@ -683,11 +692,8 @@ where
         listener: Rc<dyn Fn(&[zwire_protocol::CollectionWireDelta])>,
     ) -> CleanupFn {
         let get_id = Rc::clone(&self.id);
-        let token = alloc_token(&self.scope);
-        self.feed.subscribe(
-            token,
-            origin_of(self),
-            Rc::new(move |changes: &[CollectionChange<T, K>]| {
+        self.feed
+            .subscribe(&self.scope, move |changes: &[CollectionChange<T, K>]| {
                 let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
                     .iter()
                     .map(|c| match c {
@@ -704,8 +710,7 @@ where
                     })
                     .collect();
                 listener(&wire_deltas);
-            }),
-        )
+            })
     }
 
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
@@ -723,10 +728,8 @@ where
         for row in rows {
             items.push(T::from_wire(row)?);
         }
-        self.feed.with_origin(origin_of(self), || {
-            self.clear();
-            self.upsert_many(items);
-        });
+        self.clear();
+        self.upsert_many(items);
         Ok(())
     }
 }

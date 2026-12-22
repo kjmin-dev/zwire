@@ -810,7 +810,13 @@ export class ScopeImpl implements ReactiveScope {
   declare _keyed: KeyedSignals | undefined;
   declare _hydrated: Map<string, unknown> | undefined;
   declare _tombstones: Set<string> | undefined;
-  declare _hydrating: boolean | undefined;
+  /**
+   * Who makes the current writes: a sync session or bridge, or `true` while hydrating, which no
+   * session may send. Undefined for local writes.
+   */
+  declare _origin: object | true | undefined;
+  /** `_origin` at the commit of the collection change being delivered, if any. */
+  declare _changeOrigin?: object | true | undefined;
   declare _hasExt: boolean;
   declare _inst: ScopeInstrumentation | undefined;
   declare _sched: ((flush: () => void) => void) | undefined;
@@ -839,7 +845,7 @@ export class ScopeImpl implements ReactiveScope {
     this._keyed = undefined;
     this._hydrated = undefined;
     this._tombstones = undefined;
-    this._hydrating = undefined;
+    this._origin = undefined;
     this._hasExt = false;
     this._inst = undefined;
     const sched = options?.scheduler;

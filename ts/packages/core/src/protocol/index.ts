@@ -1,4 +1,4 @@
-import { TransactionHistory, remember } from './history.ts';
+import { TransactionHistory, isLocalWrite, remember } from './history.ts';
 import {
   applyRemoteStatePatch,
   findSignalKey,
@@ -369,7 +369,6 @@ export function createSyncBridge(
 
   const pending = new Map<string, PendingOp>();
   const history = new TransactionHistory(opts?.historySize);
-  let applyingRemote = false;
   let disposed = false;
 
   const reportPushError = (err: unknown, patches: readonly StatePatch[]): void => {
@@ -412,14 +411,15 @@ export function createSyncBridge(
     pending,
     isSynced,
     () => opts?.fieldDeltas === true,
-    () => !disposed && !applyingRemote && !sc._hydrating,
+    () => !disposed && isLocalWrite(sc, history),
     () => scheduleFlushHook(sc, flushPending),
   );
   const unsubInst = local.stop;
 
   function applyRemote(patches: readonly StatePatch[]): void {
+    const prevOrigin = sc._origin;
     sc._batchDepth++;
-    applyingRemote = true;
+    sc._origin = history;
     try {
       for (const patch of patches) {
         const key = patch.key;
@@ -427,7 +427,7 @@ export function createSyncBridge(
         applyRemoteStatePatch(sc, patch, local.resolve(key), opts?.onDelete);
       }
     } finally {
-      applyingRemote = false;
+      sc._origin = prevOrigin;
       endBatch(sc);
     }
   }

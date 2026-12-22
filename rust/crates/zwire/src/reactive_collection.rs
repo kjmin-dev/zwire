@@ -16,7 +16,7 @@ use zwire_core::internal::{
 };
 use zwire_core::{Atom, CleanupFn, Computed, NodeId, Scope, WeakScope};
 
-use crate::change_feed::{ChangeFeed, LOCAL};
+use crate::change_feed::{ChangeFeed, Changes};
 use crate::owned::Owned;
 
 /// Row-level change emitted by [`ReactiveCollection::subscribe_changes`],
@@ -222,7 +222,7 @@ where
             cached_top_k: Rc::new(RefCell::new(BTreeMap::new())),
             query_revision: Rc::new(OnceCell::new()),
             key_revisions: Rc::new(RefCell::new(BTreeMap::new())),
-            feed: ChangeFeed::new(),
+            feed: ChangeFeed::new(scope),
             flush_guard: Rc::new(FlushTokenGuard {
                 scope: scope.downgrade(),
                 token: flush_token,
@@ -241,15 +241,14 @@ where
         &self,
         listener: impl Fn(&[CollectionChange<T, K>]) + 'static,
     ) -> CleanupFn {
-        let token = alloc_token(&self.scope);
-        self.feed.subscribe(token, LOCAL, Rc::new(listener))
+        self.feed.subscribe(&self.scope, listener)
     }
 
     fn push_row_deltas(&self, deltas: &[RowDelta<T, K>]) {
         if deltas.is_empty() || !self.feed.is_active() {
             return;
         }
-        let mut changes = Vec::with_capacity(deltas.len());
+        let mut changes = Changes::default();
         for d in deltas {
             match (&d.old, &d.new) {
                 (Some(old), Some(new)) if old.id != new.id => {
@@ -703,11 +702,13 @@ where
         }
         let track_changes = self.feed.is_active();
         let changes_for_rebuild = track_changes.then(|| {
-            items
-                .iter()
-                .cloned()
-                .map(CollectionChange::Upsert)
-                .collect::<Vec<_>>()
+            Changes::Many(
+                items
+                    .iter()
+                    .cloned()
+                    .map(CollectionChange::Upsert)
+                    .collect(),
+            )
         });
         match self.inner.bulk(items) {
             BulkOutcome::Aborted => false,
@@ -793,7 +794,7 @@ where
         if !was_empty {
             self.inner.clear();
             if self.feed.is_active() {
-                self.feed.push(alloc::vec![CollectionChange::Clear]);
+                self.feed.push(Changes::One(CollectionChange::Clear));
             }
             self.feed.deliver_after(|| {
                 self.mark_all_filtered_dirty();
@@ -1112,8 +1113,6 @@ where
 }
 
 #[cfg(feature = "protocol")]
-use crate::change_feed::origin_of;
-#[cfg(feature = "protocol")]
 impl<T, K, IdFn, Cmp, Flt> zwire_protocol::CollectionBridgeTarget
     for ReactiveCollection<T, K, IdFn, Cmp, Flt>
 where
@@ -1123,11 +1122,15 @@ where
     Cmp: Fn(&T, &T) -> Ordering + 'static,
     Flt: ItemFilter<T> + 'static,
 {
+    fn tracks_origin(&self) -> bool {
+        true
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,
     ) -> Result<(), zwire_protocol::WireError> {
-        self.feed.with_origin(origin_of(self), || match patch.op {
+        match patch.op {
             zwire_protocol::CollectionPatchOp::Upsert => {
                 let wire = patch
                     .item
@@ -1150,7 +1153,7 @@ where
                 self.clear();
                 Ok(())
             }
-        })
+        }
     }
 
     fn subscribe_changes(
@@ -1158,11 +1161,8 @@ where
         listener: Rc<dyn Fn(&[zwire_protocol::CollectionWireDelta])>,
     ) -> CleanupFn {
         let inner = Rc::clone(&self.inner);
-        let token = alloc_token(&self.scope);
-        self.feed.subscribe(
-            token,
-            origin_of(self),
-            Rc::new(move |changes: &[CollectionChange<T, K>]| {
+        self.feed
+            .subscribe(&self.scope, move |changes: &[CollectionChange<T, K>]| {
                 let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
                     .iter()
                     .map(|c| match c {
@@ -1179,8 +1179,7 @@ where
                     })
                     .collect();
                 listener(&wire_deltas);
-            }),
-        )
+            })
     }
 
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
@@ -1195,10 +1194,8 @@ where
         for row in rows {
             decoded.push(T::from_wire(row)?);
         }
-        self.feed.with_origin(origin_of(self), || {
-            self.clear();
-            self.upsert_many(decoded);
-        });
+        self.clear();
+        self.upsert_many(decoded);
         Ok(())
     }
 }

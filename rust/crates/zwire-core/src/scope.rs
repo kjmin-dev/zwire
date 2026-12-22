@@ -401,6 +401,8 @@ pub(crate) struct ScopeInner {
     mode: ScopeMode,
     disposed: bool,
     batch_depth: i32,
+    /// Bridge whose patch is being applied, or 0.
+    change_origin: usize,
     cycle: u64,
     next_token: u64,
     active_sub: Option<NodeId>,
@@ -440,6 +442,7 @@ impl ScopeInner {
             scope_id: crate::types::next_scope_id(),
             mode,
             disposed: false,
+            change_origin: 0,
             batch_depth: if mode == ScopeMode::Ssr {
                 -(1 << 29)
             } else {
@@ -4954,6 +4957,15 @@ impl Scope {
                 .inst_entries
                 .iter()
                 .any(|e| e.hooks.on_write.is_some())
+    }
+
+    pub(crate) fn change_origin_impl(&self) -> usize {
+        self.inner.borrow().change_origin
+    }
+
+    /// Returns the previous origin.
+    pub(crate) fn set_change_origin_impl(&self, origin: usize) -> usize {
+        core::mem::replace(&mut self.inner.borrow_mut().change_origin, origin)
     }
 
     pub(crate) fn is_capturing_writes_impl(&self) -> bool {

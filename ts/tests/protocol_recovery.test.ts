@@ -6,10 +6,15 @@ import {
   type Atom,
   type ReactiveScope,
 } from '../packages/core/src/index.ts';
-import { createQueryCollection } from '../packages/core/src/collections/index.ts';
+import {
+  createQueryCollection,
+  createTransactionalCollection,
+  type QueryCollection,
+} from '../packages/core/src/collections/index.ts';
 import {
   ReplayLog,
   attachInspector,
+  createCollectionSyncBridge,
   createWireSession,
   decodeFrame,
   dehydrate,
@@ -283,12 +288,13 @@ function testLostSnapshot(): void {
 }
 
 function testOldPeers(): void {
-  // An old server claims to have resumed although its log is behind, or is another one.
-  for (const sessionId of [undefined, 'log-2']) {
+  // A server that does not compare identities claims to have resumed, although its log is behind or
+  // is another one.
+  for (const sessionId of [undefined, 'log:2']) {
     const link = new Link();
-    const cli = connect(link, sessionId === undefined ? {} : { sessionId: 'log-1' });
+    const cli = connect(link);
     const caps = { v: 5, type: 'welcome', peerId: 'srv', capabilities: ['resume'] } as const;
-    link.deliver({ ...caps, seq: 0 });
+    link.deliver({ ...caps, seq: 0, ...(sessionId ? { sessionId: 'log:1' } : {}) });
     for (let i = 1; i <= 5; i++) link.deliver(sequenced(i, { value: i }));
     link.toServer.length = 0;
     link.reconnect();
@@ -304,24 +310,42 @@ function testOldPeers(): void {
     cli.session.dispose();
   }
 
-  // An old client sends no identity, or its own one.
+  // An old server labels its connections; the label says nothing about its log.
+  {
+    const link = new Link();
+    const cli = connect(link, { sessionId: 'device-7' });
+    const caps = { v: 5, type: 'welcome', peerId: 'srv', capabilities: ['resume'] } as const;
+    link.deliver({ ...caps, seq: 0, sessionId: 'conn-1' });
+    for (let i = 1; i <= 3; i++) link.deliver(sequenced(i, { value: i }));
+    link.reconnect();
+    link.deliver({ ...caps, seq: 4, sessionId: 'conn-2', resumed: true });
+    link.deliver(sequenced(4, { value: 4 }));
+    link.deliver(sequenced(6, { value: 6 }));
+    assert.deepEqual(
+      [...link.sent('hello'), ...link.sent('resume')].map((f) => [f.afterSeq, f.sessionId]),
+      [
+        [undefined, 'device-7'],
+        [3, 'device-7'],
+        [4, 'device-7'],
+      ],
+    );
+    cli.session.dispose();
+  }
+
+  // An old client sends no identity, or its own one, and still gets a replay.
   for (const sessionId of [undefined, 'device-7']) {
     const link = new Link();
     const srv = serve(link, 0, { sessionId: 'log-1' });
     srv.x.set(1);
     srv.x.set(2);
     link.toClient.length = 0;
-    link.deliverToServer({
-      v: 5,
-      type: 'hello',
-      peerId: 'old',
-      capabilities: [],
-      afterSeq: 1,
-      ...(sessionId ? { sessionId } : {}),
-    });
+    const from = { afterSeq: 1, ...(sessionId ? { sessionId } : {}) };
+    link.deliverToServer({ v: 5, type: 'resume', ...from });
+    link.deliverToServer({ v: 5, type: 'hello', peerId: 'old', capabilities: [], ...from });
+    link.deliverToServer({ v: 5, type: 'resume', ...from });
     assert.deepEqual(
       link.toClient.map((f) => f.type),
-      ['welcome', sessionId ? 'snapshot' : 'patch'],
+      ['patch', 'welcome', 'patch', 'patch'],
     );
     srv.session.dispose();
   }
@@ -719,6 +743,376 @@ async function testThrowingObservers(): Promise<void> {
   }
 }
 
+function testUnflushedWrites(): void {
+  type Prefs = Record<string, unknown>;
+  const fields = (f: Prefs): Partial<StatePatch> => ({ op: 'fields', fields: f });
+  const setup = (scheduler?: (flush: () => void) => void) => {
+    const link = new Link();
+    const scope = createScope(scheduler ? { scheduler } : {});
+    const store = createObjectStore<Prefs>(scope, { a: 0, b: 0, c: 0 });
+    const session = createWireSession(scope, link.client, {
+      peerId: 'cli',
+      autoHandshake: false,
+      fieldDeltas: true,
+      atoms: { store },
+    });
+    const layer = createOptimisticLayer(scope);
+    layer.update(store.field('a'), () => 1);
+    const { txId, ack } = session.sendOptimistic(layer, [
+      { key: 'store', op: 'fields', fields: { a: 1 } },
+    ]);
+    ack.catch(() => {});
+    return { link, scope, store, session, txId };
+  };
+  const answers: Record<string, (txId: string) => WireFrame> = {
+    plain: (txId) => ({ v: 5, type: 'ack', txId }),
+    fields: (txId) => ({
+      v: 5,
+      type: 'ack',
+      txId,
+      patches: [remote('store', 's', fields({ a: 1 }))],
+    }),
+    whole: (txId) => ({
+      v: 5,
+      type: 'ack',
+      txId,
+      patches: [remote('store', 's', { value: { a: 1, b: 0, c: 0 } })],
+    }),
+    nack: (txId) => ({
+      v: 5,
+      type: 'nack',
+      txId,
+      code: 'CONFLICT',
+      patches: [remote('store', 's', fields({ a: 1 }))],
+    }),
+    broadcast: (txId) => ({
+      v: 5,
+      type: 'patch',
+      seq: 1,
+      txId,
+      patches: [remote('store', txId, fields({ a: 1 }))],
+    }),
+  };
+  for (const [name, answer] of Object.entries(answers)) {
+    for (const how of ['batch', 'scheduler'] as const) {
+      const queue: (() => void)[] = [];
+      const t = setup(how === 'scheduler' ? (flush) => queue.push(flush) : undefined);
+      const msg = `${name}, ${how}`;
+      const step = (): void => {
+        t.store.setKey('b', 5);
+        t.store.deleteKey('c');
+        t.link.deliver(answer(t.txId));
+      };
+      if (how === 'batch') batch(step, t.scope);
+      else step();
+      for (const flush of queue.splice(0)) flush();
+      assert.deepEqual(t.link.errors, [], msg);
+      assert.deepEqual({ ...t.store.get() }, { a: 1, b: 5 }, msg);
+      const [, ...sent] = t.link.sent('patch');
+      assert.deepEqual(
+        sent.map((f) => f.patches!.map((p) => [p.fields, p.deletes])),
+        [[[{ b: 5 }, ['c']]]],
+        msg,
+      );
+      t.session.dispose();
+    }
+  }
+
+  // The unflushed write of the same field, or of the whole value, is the newer one.
+  for (const whole of [false, true]) {
+    const t = setup();
+    batch(() => {
+      if (whole) t.store.set({ a: 7, b: 7, c: 7 });
+      else t.store.setKey('a', 7);
+      t.link.deliver(answers.fields!(t.txId));
+      // This also holds against a change of somebody else, which was committed before ours.
+      t.link.deliver({
+        v: 5,
+        type: 'patch',
+        seq: 1,
+        txId: 'srv:1',
+        patches: [remote('store', 'srv:1', { value: { a: 3, b: 7, c: 7 } })],
+      });
+    }, t.scope);
+    assert.deepEqual({ ...t.store.get() }, { a: 7, b: 7, c: 7 });
+    assert.equal(t.link.sent('patch').at(-1)!.patches![0]!.fields!.a, 7);
+    t.session.dispose();
+  }
+  // What an answer brings back is the current value, whichever transaction it came from.
+  for (const whole of [false, true]) {
+    const t = ackSetup();
+    const send = (change: Record<string, unknown>) =>
+      t.send(0, [
+        whole
+          ? { key: 'prefs', value: { theme: 'light', size: 1, ...change } }
+          : { key: 'prefs', op: 'fields', fields: change },
+      ]);
+    const prefs = (txId: string, patch: Partial<StatePatch>, seq: number): void =>
+      t.link.deliver({ v: 5, type: 'patch', seq, txId, patches: [remote('prefs', txId, patch)] });
+    const first = send({ size: 2 });
+    const second = send({ theme: 'dark' });
+    prefs('srv:1', { op: 'fields', fields: { size: 3 } }, 1);
+    // The first transaction is committed late, after a retransmission.
+    prefs(
+      first.txId,
+      whole ? { value: { theme: 'light', size: 2 } } : { op: 'fields', fields: { size: 2 } },
+      2,
+    );
+    t.answer('ack', second.txId);
+    assert.deepEqual({ ...t.prefs.get() }, { theme: 'dark', size: 2 });
+    // It is also still awaiting its answer, and sees a snapshot.
+    t.link.deliver({ v: 5, type: 'snapshot', seq: 3, state: { prefs: { theme: 'x', size: 9 } } });
+    t.answer('ack', first.txId, {
+      patches: [remote('prefs', 's', { value: { theme: 'x', size: 9 } })],
+    });
+    assert.deepEqual({ ...t.prefs.get() }, { theme: 'x', size: 9 });
+  }
+  // A local write stops being the current value once somebody else's change replaces it, even if the
+  // transaction was broadcast in between.
+  {
+    const t = setup();
+    t.store.setKey('b', 5);
+    t.link.deliver(answers.broadcast!(t.txId));
+    t.link.deliver({ v: 5, type: 'snapshot', seq: 2, state: {} });
+    t.link.deliver({
+      v: 5,
+      type: 'patch',
+      seq: 3,
+      txId: 'srv:3',
+      patches: [remote('store', 'srv:3', { value: { a: 1, b: 9, c: 0 } })],
+    });
+    t.link.deliver({
+      ...answers.whole!(t.txId),
+      patches: [remote('store', 's', { value: { a: 1, b: 9, c: 0 } })],
+    } as WireFrame);
+    assert.deepEqual({ ...t.store.get() }, { a: 1, b: 9, c: 0 });
+    t.session.dispose();
+  }
+  // Two transactions that replace the value leave a later local write of one field alone.
+  {
+    const t = setup();
+    const base = { a: 1, b: 0, c: 0 };
+    const later = createOptimisticLayer(t.scope);
+    later.update(t.store.field('a'), () => 2);
+    const second = t.session.sendOptimistic(later, [{ key: 'store', value: { ...base, a: 2 } }]);
+    second.ack.catch(() => {});
+    t.store.setKey('b', 5);
+    const whole = (seq: number, txId: string, a: number): void =>
+      t.link.deliver({
+        v: 5,
+        type: 'patch',
+        seq,
+        txId,
+        patches: [remote('store', txId, { value: { ...base, a } })],
+      });
+    whole(1, second.txId, 2);
+    whole(2, t.txId, 1);
+    assert.deepEqual({ ...t.store.get() }, { ...base, b: 5 });
+    t.session.dispose();
+  }
+  {
+    const t = ackSetup();
+    batch(() => {
+      t.b.set(5);
+      t.patch(1, 'srv:1', { value: 50 });
+    }, t.scope);
+    assert.equal(t.b.get(), 5);
+    assert.equal(t.link.sent('patch').at(-1)!.patches![0]!.value, 5);
+  }
+}
+
+function testChangeOrigin(): void {
+  type Item = { id: number };
+  const ids = (list: readonly { op: string; item?: unknown }[] = []): unknown[] =>
+    list.map((c) => (c.op === 'upsert' ? (c.item as Item).id : c.op));
+  const remoteRow: PatchFrame = {
+    v: 5,
+    type: 'patch',
+    txId: 's1',
+    collections: [
+      { collection: 'rows', op: 'upsert', item: { id: 9 }, origin: 'remote', txId: 's1' },
+    ],
+  };
+  const snapshot: WireFrame = {
+    v: 5,
+    type: 'snapshot',
+    seq: 3,
+    state: {},
+    collections: { rows: [{ id: 7 }] },
+  };
+  const listen = (
+    rows: ReturnType<typeof createQueryCollection<Item, number>>,
+    react: (() => void) | undefined,
+  ): void => {
+    rows.subscribeChanges((changes) => {
+      if (ids(changes)[0] === 1) react?.();
+    });
+  };
+
+  for (const create of [createQueryCollection, createTransactionalCollection]) {
+    for (const via of ['session', 'bridge'] as const) {
+      for (const first of [true, false]) {
+        // What reaches the client, or what it does, while its own row 1 is being delivered
+        const run = (react: (link: Link, rows: { upsert(item: Item): void }) => void) => {
+          const scope = createScope();
+          const link = new Link();
+          const rows = create<Item, number>({
+            scope,
+            getId: (r) => r.id,
+            compare: (l, r) => l.id - r.id,
+          });
+          const onRow1 = (): void => react(link, rows);
+          if (first) listen(rows as never, onRow1);
+          if (via === 'session') {
+            createWireSession(scope, link.client, { autoHandshake: false, collections: { rows } });
+          } else {
+            createCollectionSyncBridge(
+              scope,
+              {
+                push: (collections) =>
+                  void link.client.send({ v: 5, type: 'patch', txId: 'c', collections }),
+                subscribe: (cb) => link.client.subscribe((f) => cb((f as PatchFrame).collections!)),
+              },
+              { collections: { rows } },
+            );
+          }
+          if (!first) listen(rows as never, onRow1);
+          rows.upsert({ id: 1 });
+          assert.deepEqual(link.errors, []);
+          rows.upsert({ id: 5 });
+          return [
+            rows.getRange(0, 9).map((r) => r.id),
+            link.sent('patch').map((f) => ids(f.collections)),
+          ];
+        };
+        const msg = `${create.name}, ${via}, ${first ? 'before' : 'after'}`;
+        assert.deepEqual(
+          run((link) => link.deliver(remoteRow)),
+          [
+            [1, 5, 9],
+            [[1], [5]],
+          ],
+          msg,
+        );
+        assert.deepEqual(
+          run((link, rows) => {
+            link.deliver(remoteRow);
+            rows.upsert({ id: 2 });
+          }),
+          [
+            [1, 2, 5, 9],
+            [[1, 2], [5]],
+          ],
+          msg,
+        );
+        // Echoing a snapshot would wipe the rows of the authority.
+        if (via === 'session') {
+          assert.deepEqual(
+            run((link) => link.deliver(snapshot)),
+            [
+              [5, 7],
+              [[1], [5]],
+            ],
+            msg,
+          );
+        }
+      }
+    }
+  }
+
+  // A listener that reacts to a remote change makes local writes, to rows as well as to atoms.
+  {
+    const scope = createScope();
+    const link = new Link();
+    const x = hydratable('x', 0, { scope });
+    const [rows, others] = [1, 2].map(() =>
+      createQueryCollection<Item, number>({
+        scope,
+        getId: (r) => r.id,
+        compare: (l, r) => l.id - r.id,
+      }),
+    ) as [QueryCollection<Item, number>, QueryCollection<Item, number>];
+    others.subscribeChanges(() => {});
+    rows.subscribeChanges((changes) => {
+      if (ids(changes)[0] !== 9) return;
+      others.upsert({ id: 3 });
+      rows.upsert({ id: 2 });
+      x.set(1);
+    });
+    createWireSession(scope, link.client, { autoHandshake: false, collections: { rows } });
+    link.deliver(remoteRow);
+    assert.deepEqual(
+      link.sent('patch').map((f) => [ids(f.collections), f.patches?.map((p) => p.key)]),
+      [[[2], ['x']]],
+    );
+  }
+
+  // To the second session of a relay, what the first one applied is a change like any other.
+  const scope = createScope();
+  const rows = createQueryCollection<Item, number>({
+    scope,
+    getId: (r) => r.id,
+    compare: (l, r) => l.id - r.id,
+  });
+  const links = [new Link(), new Link()];
+  listen(rows, () => links[0]!.deliver(remoteRow));
+  for (const link of links) {
+    createWireSession(scope, link.client, { autoHandshake: false, collections: { rows } });
+  }
+  rows.upsert({ id: 1 });
+  assert.deepEqual(
+    links.map((l) => l.sent('patch').map((f) => ids(f.collections))),
+    [[[1]], [[1, 9]]],
+  );
+}
+
+const collectGarbage = async (): Promise<void> => {
+  const { gc, Bun } = globalThis as { gc?: () => void; Bun?: { gc(sync: boolean): void } };
+  for (let i = 0; i < 4; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    if (Bun) Bun.gc(true);
+    else gc!();
+  }
+};
+
+async function testSettledRelease(): Promise<void> {
+  // Without a broadcast in between, each confirmed LSN still releases the ones before it.
+  const rounds = 40;
+  const run = (
+    settle: (t: AckSetup, txId: string, i: number) => void,
+  ): { t: AckSetup; refs: WeakRef<OptimisticLayer>[] } => {
+    const t = ackSetup();
+    const refs: WeakRef<OptimisticLayer>[] = [];
+    for (let i = 1; i <= rounds; i++) {
+      const { txId, layer } = t.send(1);
+      refs.push(new WeakRef(layer));
+      settle(t, txId, i);
+      t.link.toServer.length = 0;
+    }
+    return { t, refs };
+  };
+  const acked = run((t, txId, seq) => t.answer('ack', txId, { seq, patches: own(txId, seq) }));
+  assert.deepEqual([acked.t.b.get(), acked.t.session.lastAppliedSeq], [rounds, rounds]);
+  // An answer that could not be applied releases its transaction as well.
+  const failed = run((t, txId) => {
+    const patch = remote('prefs', txId, { op: 'fields' });
+    Object.defineProperty(patch, 'fields', { get: boom, enumerable: true });
+    t.link.deliver({ v: 5, type: 'ack', txId, patches: [patch] });
+    // An error keeps the frames it was thrown through alive.
+    assert.match(String(t.link.errors.pop()), /callback bug/);
+  });
+  await collectGarbage();
+  for (const { refs } of [acked, failed]) {
+    const kept = refs.filter((r) => r.deref()).length;
+    assert.ok(kept < rounds / 4, `${kept} of ${rounds} layers are retained`);
+  }
+
+  // The broadcast of such a transaction is then an ordinary change.
+  const { t } = failed;
+  t.patch(1, 'cli:1', { value: 5 });
+  assert.deepEqual([t.b.get(), t.session.lastAppliedSeq], [5, 1]);
+}
+
 function random(seed: number): () => number {
   let x = (seed * 0x9e3779b1) >>> 0 || 1;
   return () => {
@@ -749,7 +1143,7 @@ const makeState = (scope: ReactiveScope, base: number) => ({
   n: [0, 1, 2].map((i) => hydratable(`n${i}`, base, { scope })),
   mine: hydratable('mine', base, { scope }),
   prefs: hydratable(
-    createObjectStore<Record<string, number>>(scope, { a: base, b: base }),
+    createObjectStore<Record<string, number>>(scope, { a: base, b: base, own: base }),
     'prefs',
   ),
   rows: createQueryCollection<Row, number>({
@@ -783,7 +1177,19 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
   let onServer: ((f: WireFrame) => void) | undefined;
   let reconnect!: () => void;
 
-  const clientScope = createScope();
+  let hold = false;
+  let flush: (() => void) | undefined;
+  const clientScope = createScope({
+    // Flushes right away, or once the client is done with what it is doing.
+    scheduler(fn) {
+      if (hold) {
+        flush = () => {
+          flush = undefined;
+          fn();
+        };
+      } else fn();
+    },
+  });
   const client = makeState(clientScope, 0);
   let observerErrors = 0;
   subscribe(
@@ -825,6 +1231,8 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
         // Transaction ids repeat after a restart, as they do with a fixed peer id.
         createTxId: () => `srv:${Number(log.headSeq) + 1}`,
         replayLog: log,
+        // A whole value would carry the client's own field from before its last write.
+        fieldDeltas: true,
         collections: { rows: server.rows },
       },
     );
@@ -845,12 +1253,22 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
   };
 
   const committed = (patches: readonly StatePatch[]): StatePatch[] =>
-    patches.map(({ key }) => ({
-      key,
-      value: dehydrate(serverScope)[key],
-      origin: 'remote',
-      txId: `val:${epoch}:${answered.size}:${int(1e9)}`,
-    }));
+    patches.map(({ key, fields }) => {
+      const value = dehydrate(serverScope)[key] as Record<string, unknown>;
+      const names = Object.keys(fields ?? {});
+      return {
+        key,
+        ...(names.length && rand() < 0.5
+          ? { op: 'fields', fields: Object.fromEntries(names.map((f) => [f, value[f]])) }
+          : { value }),
+        origin: 'remote',
+        txId: `val:${epoch}:${answered.size}:${int(1e9)}`,
+      };
+    });
+  const write = ({ key, value, fields }: StatePatch, adjust = 0): void => {
+    if (!fields) server.n[Number(key.slice(1))]!.set((value as number) + adjust);
+    for (const f in fields) server.prefs.setKey(f, (fields[f] as number) + adjust);
+  };
 
   /** Decides a transaction the way an application would, in one of several styles. */
   const decide = (frame: PatchFrame): void => {
@@ -875,7 +1293,12 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
     const style = ordered ? int(4) : int(2);
     if (style === 0) {
       // Broadcast under the client's transaction id, answered before or after.
-      hydrate(serverScope, Object.fromEntries(patches.map((p) => [p.key, p.value])));
+      const { prefs } = dehydrate(serverScope);
+      const next = patches.map((p) => [
+        p.key,
+        p.fields ? { ...(prefs as object), ...p.fields } : p.value,
+      ]);
+      hydrate(serverScope, Object.fromEntries(next));
       const broadcast = log.append(txId, patches);
       const seq = broadcast.seq!;
       const early = rand() < 0.5;
@@ -887,9 +1310,7 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
       const adjust = int(3) === 0 ? 1 : 0;
       const before = log.headSeq;
       batch(() => {
-        for (const p of patches) {
-          server.n[Number(p.key.slice(1))]!.set((p.value as number) + adjust);
-        }
+        for (const p of patches) write(p, adjust);
       }, serverScope);
       if (log.headSeq === before) session.ack(txId, { patches: committed(patches) });
       else if (ordered) session.ack(txId, rand() < 0.5 ? { seq: log.headSeq } : {});
@@ -928,6 +1349,37 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
       onServer(f);
     }
   };
+  const receive = (f: WireFrame): void => {
+    const before = observerErrors;
+    assert.equal(
+      observed(() => onClient(f)),
+      observerErrors > before,
+      'an observer error reaches the transport',
+    );
+  };
+  /**
+   * Changes a field that only the client writes and lets a frame arrive before the change is sent.
+   * Plain writes have no order against a snapshot, so none may be under way or be asked for.
+   */
+  const writeUnflushed = (): void => {
+    const [f] = toClient;
+    if (
+      !up ||
+      cli.state !== 'ready' ||
+      !f ||
+      (f.type !== 'patch' && f.type !== 'ack' && f.type !== 'nack')
+    )
+      return;
+    if (f.seq !== undefined && BigInt(f.seq) > BigInt(cli.lastAppliedSeq) + 1n) return;
+    if (toClient.some((x) => x.type === 'snapshot' || x.type === 'welcome')) return;
+    if (toServer.some((x) => x.type === 'hello' || x.type === 'resume')) return;
+    toClient.shift();
+    hold = true;
+    client.prefs.setKey('own', int(500));
+    receive(f);
+    hold = false;
+    observed(() => flush?.());
+  };
   let faults = lossy;
   const stepClient = (): void => {
     if (!toClient.length) return;
@@ -943,14 +1395,7 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
       if (toClient.slice(0, at).some((f) => f.type !== 'patch')) at = 0;
     }
     const [f] = toClient.splice(at, 1);
-    for (let i = faults && f!.type === 'patch' && rand() < 0.2 ? 2 : 1; i > 0; i--) {
-      const before = observerErrors;
-      assert.equal(
-        observed(() => onClient(f!)),
-        observerErrors > before,
-        'an observer error reaches the transport',
-      );
-    }
+    for (let i = faults && f!.type === 'patch' && rand() < 0.2 ? 2 : 1; i > 0; i--) receive(f!);
   };
   const pump = (): void => {
     if (!up) return;
@@ -963,13 +1408,23 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
   const inFlight = new Map<string, { layer: OptimisticLayer; frame: PatchFrame }>();
   const optimistic = (): void => {
     const layer = createOptimisticLayer(clientScope);
-    const keys = rand() < 0.3 ? [0, 1] : [int(3)];
     const d = 1 + int(9);
+    if (rand() < 0.4) {
+      const field = ['a', 'b'][int(2)]!;
+      layer.update(client.prefs.field(field), (v) => v + d);
+      const fields = { [field]: client.prefs.get()[field] };
+      submit(layer, [{ key: 'prefs', op: 'fields', fields }]);
+      return;
+    }
+    const keys = rand() < 0.3 ? [0, 1] : [int(3)];
     for (const k of keys) observed(() => layer.update(client.n[k]!, (v) => v + d));
-    const { txId, ack } = cli.sendOptimistic(
+    submit(
       layer,
       keys.map((k) => ({ key: `n${k}`, value: client.n[k]!.get() })),
     );
+  };
+  const submit = (layer: OptimisticLayer, patches: Omit<StatePatch, 'txId' | 'origin'>[]): void => {
+    const { txId, ack } = cli.sendOptimistic(layer, patches);
     inFlight.set(txId, { layer, frame: toServer.at(-1) as PatchFrame });
     void ack.then(
       () => inFlight.delete(txId),
@@ -1004,6 +1459,7 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
         if (rand() < 0.3) server.n[1]!.set(int(500));
       }, serverScope);
     } else if (roll < 0.58) optimistic();
+    else if (roll < 0.6) writeUnflushed();
     else if (roll < 0.62) {
       // Plain writes have no order against a snapshot, so they only happen on a quiet link.
       if (up && !toClient.length && !toServer.length && cli.state === 'ready') {
@@ -1017,6 +1473,7 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
       restart();
     } else if (up) {
       stepServer();
+      if (rand() < 0.3) writeUnflushed();
       stepClient();
       if (rand() < 0.2) pump();
     }
@@ -1041,6 +1498,7 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
 
   const label = `seed ${seed}`;
   assert.equal(cli.state, 'ready', label);
+  assert.deepEqual(client.prefs.get(), server.prefs.get(), label);
   assert.equal(String(cli.lastAppliedSeq), String(log.headSeq), label);
   assert.deepEqual({ ...dehydrate(clientScope) }, { ...dehydrate(serverScope) }, label);
   assert.deepEqual(
@@ -1048,7 +1506,6 @@ export async function simulateRecovery(seed: number, steps = 90): Promise<void> 
     server.n.map((a) => a.get()),
     `${label}: no layer is left behind`,
   );
-  assert.deepEqual(client.prefs.get(), server.prefs.get(), label);
   assert.deepEqual([...client.rows.values()], [...server.rows.values()], label);
   cli.dispose();
   session.dispose();
@@ -1060,6 +1517,9 @@ export async function test32ProtocolRecovery(): Promise<void> {
   testOldPeers();
   await testAckCommits();
   await testThrowingObservers();
+  testUnflushedWrites();
+  testChangeOrigin();
+  await testSettledRelease();
 }
 
 export async function test33RecoverySimulation(): Promise<void> {
