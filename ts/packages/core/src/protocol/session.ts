@@ -146,12 +146,9 @@ export class ReplayLog {
     if (target > this._headSeq || oldest === undefined || target + 1n < oldest) {
       return { kind: 'expired', headSeq: toWireSeq(this._headSeq) };
     }
-    const out: PatchFrame[] = [];
-    for (let i = 0; i < this._entries.length; i++) {
-      const entry = this._entries[i]!;
-      if (entry.seq > target) out.push(entry.frame);
-    }
-    return { kind: 'patches', frames: out };
+    // Entries are numbered without gaps.
+    const frames = this._entries.slice(Number(target + 1n - oldest)).map((e) => e.frame);
+    return { kind: 'patches', frames };
   }
 }
 

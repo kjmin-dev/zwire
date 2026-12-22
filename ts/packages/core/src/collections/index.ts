@@ -1224,7 +1224,8 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   declare _ksMap?: Map<K, WeakRef<AtomNode<number>>>;
   /** Size at which collected entries of `_ksMap` are swept. */
   declare _ksLim: number;
-  declare _ch?: Set<ChangeListener<T, K>>;
+  /** Replaced, never changed, so that a queued change keeps the listeners it was made under. */
+  declare _ch?: readonly ChangeListener<T, K>[];
   declare _cq?: (readonly [
     changes: readonly CollectionChange<T, K>[],
     listeners: readonly ChangeListener<T, K>[],
@@ -1237,7 +1238,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   private _emit(changes: readonly CollectionChange<T, K>[]): void {
     const sc = this._sc;
     const { _origin: own, _changeOrigin: outer } = sc;
-    const entry = [changes, [...this._ch!], own] as const;
+    const entry = [changes, this._ch!, own] as const;
     if (this._cq !== undefined) {
       this._cq.push(entry);
       return;
@@ -1248,7 +1249,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
       sc._origin = undefined;
       sc._changeOrigin = origin;
       for (const listener of listeners) {
-        if (!this._ch?.has(listener)) continue;
+        if (listeners !== this._ch && !this._ch?.includes(listener)) continue;
         try {
           listener(batch);
         } catch (err) {
@@ -1278,11 +1279,13 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   }
 
   subscribeChanges(listener: (changes: readonly CollectionChange<T, K>[]) => void): Unsubscribe {
-    const ch = (this._ch ??= new Set());
-    ch.add(listener);
+    if (!this._ch?.includes(listener)) this._ch = [...(this._ch ?? []), listener];
+    let active = true;
     return () => {
-      ch.delete(listener);
-      if (ch.size === 0 && this._ch === ch) this._ch = undefined;
+      if (!active) return;
+      active = false;
+      const rest = this._ch?.filter((l) => l !== listener);
+      this._ch = rest?.length ? rest : undefined;
     };
   }
 
