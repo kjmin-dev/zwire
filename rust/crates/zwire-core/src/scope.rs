@@ -3722,9 +3722,10 @@ impl Scope {
                     }
 
                     if !dirty_found {
-                        if let Some(cn) = inner.node_mut(cur) {
+                        let external = inner.node_mut(cur).is_some_and(|cn| {
                             cn.flags &= !F_PENDING;
-                        }
+                            (cn.flags & F_EXTERNAL) != 0
+                        });
                         if inner.check_stk.len() > base {
                             let pl_idx = inner.check_stk.pop().expect("len > base");
                             let Some(pl) = inner.try_link(pl_idx) else {
@@ -3732,7 +3733,9 @@ impl Scope {
                             };
                             let parent = pl.sub_id(sid);
                             l_idx = pl.next_dep;
-                            inner.inherit_external(cur, parent);
+                            if external {
+                                inner.inherit_external(cur, parent);
+                            }
                             cur = parent;
                             continue;
                         }
