@@ -80,7 +80,7 @@ pub(crate) trait Commit<T, K: Ord>: Clone {
 }
 
 /// Value of a collection's atom.
-pub(crate) struct State<T, K: Ord, C> {
+pub(crate) struct State<T, K: Ord, C, S = ()> {
     /// Revision of the newest commit.
     rev: u64,
     /// Commits the index had not absorbed when this state was committed, oldest first. Usually
@@ -90,10 +90,10 @@ pub(crate) struct State<T, K: Ord, C> {
     /// Edits on top of the committed rows, made by optimistic layers and drafts.
     pub(crate) rows: Rows<T, K>,
     /// The part of `rows` a draft made itself, which is all that its commit applies.
-    pub(crate) staged: Option<Rows<T, K>>,
+    pub(crate) staged: Option<S>,
 }
 
-impl<T, K: Ord, C> Default for State<T, K, C> {
+impl<T, K: Ord, C, S> Default for State<T, K, C, S> {
     fn default() -> Self {
         Self {
             rev: 0,
@@ -105,7 +105,7 @@ impl<T, K: Ord, C> Default for State<T, K, C> {
     }
 }
 
-impl<T: Clone, K: Ord + Clone, C: Clone> Clone for State<T, K, C> {
+impl<T: Clone, K: Ord + Clone, C: Clone, S: Clone> Clone for State<T, K, C, S> {
     fn clone(&self) -> Self {
         Self {
             rev: self.rev,
@@ -117,13 +117,13 @@ impl<T: Clone, K: Ord + Clone, C: Clone> Clone for State<T, K, C> {
     }
 }
 
-impl<T: PartialEq, K: Ord, C> PartialEq for State<T, K, C> {
+impl<T: PartialEq, K: Ord, C, S: PartialEq> PartialEq for State<T, K, C, S> {
     fn eq(&self, other: &Self) -> bool {
         self.rev == other.rev && self.rows == other.rows && self.staged == other.staged
     }
 }
 
-impl<T: Clone, K: Ord + Clone, C: Commit<T, K>> State<T, K, C> {
+impl<T: Clone, K: Ord + Clone, C: Commit<T, K>, S> State<T, K, C, S> {
     fn pending(&self, absorbed: u64) -> impl DoubleEndedIterator<Item = &C> {
         self.log(absorbed).map(|(_, commit)| commit)
     }
@@ -208,9 +208,9 @@ where
 
     /// Moves the commits of `state` into the index and reports the changes of each to `record`.
     /// Rows that leave the index are added to `removed`, to be dropped outside of locks.
-    pub(crate) fn absorb<C: Commit<T, K>>(
+    pub(crate) fn absorb<C: Commit<T, K>, S>(
         &mut self,
-        state: &State<T, K, C>,
+        state: &State<T, K, C, S>,
         track: bool,
         removed: &mut Vec<T>,
         mut record: impl FnMut(&C, Changes<CollectionChange<T, K>>),
@@ -249,9 +249,9 @@ where
     }
 
     /// The committed row, without the edits of layers and drafts.
-    pub(crate) fn committed_row<C: Commit<T, K>>(
+    pub(crate) fn committed_row<C: Commit<T, K>, S>(
         &self,
-        state: &State<T, K, C>,
+        state: &State<T, K, C, S>,
         id: &K,
     ) -> Option<T> {
         state

@@ -1070,3 +1070,278 @@ fn listeners_and_predicates_may_touch_the_collection_while_being_dropped() {
     scope.dispose(sig);
     let _ = col.top_k_signal(1);
 }
+
+// ---------------------------------------------------------------------------
+// Nothing internal outlives the last handle and signal that can reach it
+// ---------------------------------------------------------------------------
+
+/// Runs the same body for the local and the thread-safe flavour of a type.
+macro_rules! on_both {
+    ($local:ident, $sync:ident, |$scope:ident, $Kind:ident = $LocalKind:ident / $SyncKind:ident| $body:block) => {
+        #[test]
+        fn $local() {
+            use zwire::prelude::$LocalKind as $Kind;
+            let $scope = Scope::new();
+            $body
+        }
+
+        #[test]
+        fn $sync() {
+            use zwire::prelude::$SyncKind as $Kind;
+            let $scope = SyncScope::new();
+            $body
+        }
+    };
+}
+
+/// Creates and disposes one signal of every kind, then checks that the collection holds no node
+/// for them.
+macro_rules! assert_signals_release {
+    ($scope:ident, $rows:ident) => {
+        let cycle = |key: u32| {
+            let row = $rows.get_signal(key);
+            let member = $rows.has_signal(key);
+            let window = $rows.range_signal(0, 2);
+            let top = $rows.top_k_signal(2);
+            let len = $rows.len_signal();
+            let sum = $rows.aggregate_signal(|rows: &[Row]| rows.iter().map(|r| r.1).sum::<i64>());
+            let groups = $rows.group_by_signal(|row: &Row| row.0);
+            let sub = $scope.subscribe(sum, |_| {});
+            $scope.with(row, |r| assert_eq!(r.is_some(), key == 1));
+            assert_eq!($scope.get(member), key == 1);
+            assert_eq!($scope.with(window, Vec::len), 1);
+            assert_eq!($scope.with(top, Vec::len), 1);
+            assert_eq!($scope.get(len), 1);
+            assert_eq!($scope.get(sum), 10);
+            assert_eq!($scope.with(groups, |g| g.len()), 1);
+            drop(sub);
+            $scope.dispose(row);
+            $scope.dispose(member);
+            $scope.dispose(window);
+            $scope.dispose(top);
+            $scope.dispose(len);
+            $scope.dispose(sum);
+            $scope.dispose(groups);
+        };
+        cycle(1);
+        let baseline = $scope.live_node_count();
+        for key in 0..50 {
+            cycle(key);
+        }
+        assert_eq!($scope.live_node_count(), baseline, "nodes per signal");
+    };
+}
+
+/// The collection's own nodes go away with its last handle, or with the last signal reading them.
+macro_rules! assert_drop_releases {
+    ($scope:ident, $make:expr) => {
+        let before = $scope.live_node_count();
+        let rows = $make;
+        let window = rows.range_signal(0, 2);
+        let row = rows.get_signal(1);
+        assert_eq!($scope.with(window, Vec::len), 1);
+        drop(rows);
+        assert_eq!($scope.with(window, Vec::len), 1);
+        $scope.with(row, |r| assert_eq!(*r, Some((1, 10))));
+        $scope.dispose(window);
+        $scope.dispose(row);
+        assert_eq!($scope.live_node_count(), before, "nodes per collection");
+    };
+}
+
+on_both!(
+    reactive_collection_nodes_follow_their_readers,
+    sync_reactive_collection_nodes_follow_their_readers,
+    |scope, Rows = ReactiveCollection / SyncReactiveCollection| {
+        let make = || {
+            let rows = Rows::new(&scope, id, by_score);
+            rows.upsert((1, 10));
+            rows
+        };
+        let rows = make();
+        assert_signals_release!(scope, rows);
+        assert_drop_releases!(scope, make());
+
+        // Signals of one key share its revision, which must survive the first of them.
+        let first = rows.get_signal(1);
+        let second = rows.get_signal(1);
+        scope.with(first, |r| assert_eq!(*r, Some((1, 10))));
+        scope.with(second, |r| assert_eq!(*r, Some((1, 10))));
+        scope.dispose(first);
+        rows.upsert((1, 11));
+        scope.with(second, |r| assert_eq!(*r, Some((1, 11))));
+    }
+);
+
+on_both!(
+    pure_collection_nodes_follow_their_readers,
+    sync_pure_collection_nodes_follow_their_readers,
+    |scope, Rows = PureReactiveCollection / SyncPureReactiveCollection| {
+        let make = || {
+            let rows = Rows::new(&scope, id, |row: &Row| Reverse(row.1));
+            rows.upsert((1, 10));
+            rows
+        };
+        let rows = make();
+        assert_signals_release!(scope, rows);
+        assert_drop_releases!(scope, make());
+    }
+);
+
+on_both!(
+    transactional_collection_nodes_follow_their_readers,
+    sync_transactional_collection_nodes_follow_their_readers,
+    |scope, Rows = TransactionalCollection / SyncTransactionalCollection| {
+        let make = || {
+            let rows = Rows::new(&scope, id, by_score);
+            rows.edit(|e| e.upsert((1, 10)));
+            rows
+        };
+        let rows = make();
+        assert_signals_release!(scope, rows);
+        assert_drop_releases!(scope, make());
+    }
+);
+
+#[test]
+fn draft_commits_after_its_transactional_collection_is_dropped() {
+    let scope = Scope::new();
+    let total = scope.atom(0i64);
+    let before = scope.live_node_count();
+    let rows = TransactionalCollection::new(&scope, id, by_score);
+    let mut draft = Draft::new(&scope);
+    draft
+        .run(|| {
+            rows.edit(|e| e.upsert((1, 10)));
+            scope.set(total, 10);
+        })
+        .unwrap();
+    drop(rows);
+    draft.commit_verified().unwrap();
+    assert_eq!(scope.get(total), 10);
+    drop(draft);
+    assert_eq!(scope.live_node_count(), before);
+}
+
+#[test]
+fn optimistic_edit_outlives_its_transactional_collection_until_it_settles() {
+    let scope = Scope::new();
+    let mut layer = OptimisticLayer::new(&scope);
+    let rows = TransactionalCollection::new(&scope, id, by_score);
+    rows.optimistic(&mut layer, |e| e.upsert((1, 10)));
+    let top = rows.top_k_signal(1);
+    drop(rows);
+    assert_eq!(scope.with(top, Vec::len), 1);
+    scope.dispose(top);
+    layer.revert();
+    assert_eq!(scope.live_node_count(), 0);
+
+    let scope = SyncScope::new();
+    let mut layer = SyncOptimisticLayer::new(&scope);
+    let rows = SyncTransactionalCollection::new(&scope, id, by_score);
+    rows.optimistic(&mut layer, |e| e.upsert((1, 10)));
+    drop(rows);
+    layer.settle_with(|_| Ok(())).unwrap();
+    assert_eq!(scope.live_node_count(), 0);
+}
+
+on_both!(
+    map_store_fields_go_away_with_their_atoms,
+    sync_map_store_fields_go_away_with_their_atoms,
+    |scope, Store = MapStore / SyncMapStore| {
+        let store = Store::<u32, i64>::new(&scope);
+        let baseline = scope.live_node_count();
+        for key in 0..50 {
+            let field = store.field(key);
+            assert_eq!(scope.get(field), None);
+            assert!(scope.dispose(field));
+        }
+        assert_eq!(store.live_field_count(), 0);
+        assert_eq!(scope.live_node_count(), baseline);
+
+        // A key whose field was disposed gets a working one again.
+        scope.dispose(store.field(1));
+        store.set_key(1, 7);
+        assert_eq!(scope.get(store.field(1)), Some(7));
+
+        // An effect that runs because its field was disposed already finds the new one.
+        let handle = store.clone();
+        let effect = scope.effect(move |cx| {
+            assert_eq!(cx.try_get(handle.field(1)), Ok(Some(7)));
+            None
+        });
+        scope.dispose(store.field(1));
+        drop(effect);
+
+        // A field still prunes itself after the last store handle is gone.
+        let watched = scope.subscribe(store.field(2), |_| {});
+        let unwatched = store.field(1);
+        let before = scope.live_node_count();
+        drop(store);
+        assert_eq!(scope.get(unwatched), Some(7));
+        drop(watched);
+        assert_eq!(scope.live_node_count(), before - 2);
+    }
+);
+
+on_both!(
+    dropped_resource_keeps_only_its_state_signal,
+    dropped_sync_resource_keeps_only_its_state_signal,
+    |scope, Load = Resource / SyncResource| {
+        let resource = Load::<i64, i64>::stateless(&scope);
+        let clone = resource.clone();
+        resource.mutate(1);
+        drop(resource);
+        clone.refetch();
+        let state = clone.state();
+        drop(clone);
+        assert_eq!(scope.live_node_count(), 1);
+        scope.with(state, |s| assert_eq!(s.latest(), Some(&1)));
+    }
+);
+
+on_both!(
+    scope_drops_with_every_companion_attached,
+    sync_scope_drops_with_every_companion_attached,
+    |scope, Rows = ReactiveCollection / SyncReactiveCollection| {
+        let rows = Rows::new(&scope, id, by_score);
+        rows.upsert((1, 10));
+        scope.subscribe(rows.top_k_signal(1), |_| {}).detach();
+        scope.subscribe(rows.get_signal(1), |_| {}).detach();
+        let sum = rows.aggregate_signal(|rows: &[Row]| rows.len());
+        scope.subscribe(sum, |_| {}).detach();
+        let child = scope.child_scope();
+        let weak = scope.downgrade();
+        drop((rows, scope));
+        assert!(weak.upgrade().is_none(), "reference cycle");
+        assert!(!child.is_disposed(), "a dropped parent disposes nothing");
+    }
+);
+
+on_both!(
+    scope_drops_with_a_store_attached,
+    sync_scope_drops_with_a_store_attached,
+    |scope, Store = MapStore / SyncMapStore| {
+        let store = Store::<u32, i64>::new(&scope);
+        scope.subscribe(store.field(1), |_| {}).detach();
+        let _ = scope.get(store.field(2));
+        let weak = scope.downgrade();
+        drop((store, scope));
+        assert!(weak.upgrade().is_none(), "reference cycle");
+    }
+);
+
+on_both!(
+    scope_drops_with_a_transactional_collection_attached,
+    sync_scope_drops_with_a_transactional_collection_attached,
+    |scope, Rows = TransactionalCollection / SyncTransactionalCollection| {
+        let rows = Rows::new(&scope, id, by_score);
+        rows.edit(|e| e.upsert((1, 10)));
+        scope.subscribe(rows.top_k_signal(1), |_| {}).detach();
+        let sum = rows.aggregate_signal(|rows: &[Row]| rows.len());
+        scope.subscribe(sum, |_| {}).detach();
+        let weak = scope.downgrade();
+        drop((rows, scope));
+        assert!(weak.upgrade().is_none(), "reference cycle");
+    }
+);

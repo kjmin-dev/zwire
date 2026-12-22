@@ -442,6 +442,9 @@ where
 
     /// An exact, deterministically sorted Top-K signal with `O(1)` boundary pruning and
     /// equality cutoff.
+    ///
+    /// Every call registers a new view, which writes keep up to date until its signal is passed
+    /// to [`SyncScope::dispose`]. Reuse the handle instead of calling this per read.
     pub fn top_k_signal(&self, k: usize) -> SyncComputed<Vec<T>> {
         let (view_id, rows, version) = {
             let mut state = self

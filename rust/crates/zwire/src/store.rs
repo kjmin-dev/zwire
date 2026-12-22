@@ -1,10 +1,10 @@
 //! Fine-grained reactive key-value stores and mutable-draft projections (`#![no_std]`).
 use alloc::collections::BTreeMap;
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use core::cell::RefCell;
 use core::fmt;
 
-use zwire_core::{Atom, CleanupFn, Computed, EvalContext, HookGuard, Scope, Signal};
+use zwire_core::{Atom, CleanupFn, Computed, EvalContext, Scope, Signal};
 
 use crate::change_feed::{ChangeFeed, Changes};
 
@@ -19,14 +19,44 @@ pub enum MapStoreChange<K, V> {
 
 struct MapStoreInner<K: Ord + 'static, V: 'static> {
     values: BTreeMap<K, V>,
-    fields: BTreeMap<K, (Atom<Option<V>>, HookGuard)>,
+    fields: BTreeMap<K, Atom<Option<V>>>,
+}
+
+/// Entry of a field atom, held by the atom's own hook so that it goes away with the atom.
+struct FieldEntry<K: Ord + 'static, V: 'static> {
+    store: Weak<RefCell<MapStoreInner<K, V>>>,
+    key: K,
+    atom: Atom<Option<V>>,
+}
+
+impl<K: Ord + 'static, V: 'static> FieldEntry<K, V> {
+    fn remove(&self) {
+        let Some(store) = self.store.upgrade() else {
+            return;
+        };
+        let removed = {
+            let fields = &mut store.borrow_mut().fields;
+            if fields.get(&self.key) == Some(&self.atom) {
+                fields.remove_entry(&self.key)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+}
+
+impl<K: Ord + 'static, V: 'static> Drop for FieldEntry<K, V> {
+    fn drop(&mut self) {
+        self.remove();
+    }
 }
 
 /// Fine-grained reactive key-value map backed by lazy per-key [`Atom<Option<V>>`] handles.
 ///
 /// Field atoms are allocated on demand by [`Self::field`] and automatically pruned from the
 /// internal map (and disposed in the [`Scope`]) via `on_unwatched` once their last subscriber
-/// detaches.
+/// detaches. A field that never had a subscriber stays until [`Scope::dispose`] releases it.
 pub struct MapStore<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> {
     scope: Scope,
     len_atom: Atom<usize>,
@@ -91,48 +121,38 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
 
     /// Returns a lazy read-only per-key [`Signal<Option<V>>`] that automatically prunes and
     /// disposes itself when its subscriber count transitions `1 -> 0`.
+    ///
+    /// For a one-off read use [`Self::get`]: a field that is never subscribed stays allocated
+    /// until it is passed to [`Scope::dispose`].
     pub fn field(&self, key: K) -> Signal<Option<V>> {
-        if let Some((atom, _)) = self.inner.borrow().fields.get(&key) {
+        if let Some(atom) = self.inner.borrow().fields.get(&key) {
             return Signal::from(*atom);
         }
         let initial = self.inner.borrow().values.get(&key).cloned();
         let atom = self.scope.atom(initial);
-        let weak_inner = Rc::downgrade(&self.inner);
+        let entry = FieldEntry {
+            store: Rc::downgrade(&self.inner),
+            key: key.clone(),
+            atom,
+        };
         let weak_scope = self.scope.downgrade();
-        let prune_key = key.clone();
-        let guard = self.scope.on_unwatched(atom, move || {
-            let Some(rc_inner) = weak_inner.upgrade() else {
-                return;
-            };
-            let removed = {
-                let mut inner = rc_inner.borrow_mut();
-                if inner
-                    .fields
-                    .get(&prune_key)
-                    .is_some_and(|(stored, _)| *stored == atom)
-                {
-                    inner.fields.remove(&prune_key)
-                } else {
-                    None
-                }
-            };
-            if let Some((pruned_atom, pruned_guard)) = removed {
-                drop(pruned_guard);
+        self.scope
+            .on_unwatched(atom, move || {
+                entry.remove();
                 if let Some(sc) = weak_scope.upgrade() {
-                    let _ = sc.dispose(pruned_atom);
+                    let _ = sc.dispose(atom);
                 }
-            }
-        });
+            })
+            .detach();
 
         let mut inner = self.inner.borrow_mut();
-        if let Some((existing, _)) = inner.fields.get(&key) {
-            let existing = *existing;
+        // Cloning the key or the value may have created the field meanwhile.
+        if let Some(existing) = inner.fields.get(&key).copied() {
             drop(inner);
-            drop(guard);
             let _ = self.scope.dispose(atom);
             return Signal::from(existing);
         }
-        inner.fields.insert(key, (atom, guard));
+        inner.fields.insert(key, atom);
         Signal::from(atom)
     }
 
@@ -183,7 +203,7 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
                 return;
             }
             let displaced = inner.values.insert(key.clone(), value.clone());
-            let atom = inner.fields.get(&key).map(|(a, _)| *a);
+            let atom = inner.fields.get(&key).copied();
             (displaced, atom, inner.values.len())
         };
         let change = MapStoreChange::Set(key, value.clone());
@@ -197,7 +217,7 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
         let (removed, field_atom, new_len) = {
             let mut inner = self.inner.borrow_mut();
             let removed = inner.values.remove(key)?;
-            let atom = inner.fields.get(key).map(|(a, _)| *a);
+            let atom = inner.fields.get(key).copied();
             (removed, atom, inner.values.len())
         };
         self.publish(
@@ -225,6 +245,8 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
     }
 
     /// Returns a reactive [`Signal<usize>`] tracking the number of entries in the map.
+    ///
+    /// It belongs to the scope and outlives the store unless passed to [`Scope::dispose`].
     pub const fn len_signal(&self) -> Signal<usize> {
         self.len_atom.as_signal()
     }
@@ -250,12 +272,12 @@ pub fn projection<T: Clone + 'static>(
 #[cfg(feature = "sync")]
 mod sync_store {
     use alloc::collections::BTreeMap;
-    use alloc::sync::Arc;
+    use alloc::sync::{Arc, Weak};
     use core::fmt;
     use core::sync::atomic::AtomicU64;
     use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
 
-    use zwire_core::{SyncAtom, SyncCleanupFn, SyncHookGuard, SyncScope, SyncSignal};
+    use zwire_core::{SyncAtom, SyncCleanupFn, SyncScope, SyncSignal};
 
     use zwire_core::internal::sync_publish_external_versioned;
 
@@ -267,7 +289,6 @@ mod sync_store {
     struct Field<V: Send + Sync + 'static> {
         atom: SyncAtom<Option<V>>,
         published: Arc<AtomicU64>,
-        _prune: SyncHookGuard,
     }
 
     /// Signal updates captured by a write under the store lock.
@@ -286,11 +307,43 @@ mod sync_store {
         rev: u64,
     }
 
+    /// Entry of a field atom, held by the atom's own hook so that it goes away with the atom.
+    struct FieldEntry<K: Ord + Send + Sync + 'static, V: Send + Sync + 'static> {
+        store: Weak<RwLock<SyncMapStoreInner<K, V>>>,
+        key: K,
+        atom: SyncAtom<Option<V>>,
+    }
+
+    impl<K: Ord + Send + Sync + 'static, V: Send + Sync + 'static> FieldEntry<K, V> {
+        fn remove(&self) {
+            let Some(store) = self.store.upgrade() else {
+                return;
+            };
+            let removed = {
+                let mut inner = store.write().unwrap_or_else(PoisonError::into_inner);
+                let own = |field: &Field<V>| field.atom == self.atom;
+                if inner.fields.get(&self.key).is_some_and(own) {
+                    inner.fields.remove_entry(&self.key)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        }
+    }
+
+    impl<K: Ord + Send + Sync + 'static, V: Send + Sync + 'static> Drop for FieldEntry<K, V> {
+        fn drop(&mut self) {
+            self.remove();
+        }
+    }
+
     /// Thread-safe fine-grained reactive key-value map backed by lazy per-key
     /// [`SyncAtom<Option<V>>`] handles on a [`SyncScope`].
     ///
     /// Releases all internal `RwLock` guards before writing to [`SyncScope`] or invoking user
-    /// change listeners, and automatically prunes unwatched field atoms via `on_unwatched`.
+    /// change listeners, and automatically prunes unwatched field atoms via `on_unwatched`. A
+    /// field that never had a subscriber stays until [`SyncScope::dispose`] releases it.
     pub struct SyncMapStore<
         K: Ord + Clone + Send + Sync + 'static,
         V: Clone + PartialEq + Send + Sync + 'static,
@@ -371,6 +424,9 @@ mod sync_store {
 
         /// Returns a lazy read-only per-key [`SyncSignal<Option<V>>`] that automatically prunes
         /// and disposes itself when its subscriber count transitions `1 -> 0`.
+        ///
+        /// For a one-off read use [`Self::get`]: a field that is never subscribed stays
+        /// allocated until it is passed to [`SyncScope::dispose`].
         pub fn field(&self, key: K) -> SyncSignal<Option<V>> {
             {
                 let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
@@ -379,32 +435,20 @@ mod sync_store {
                 }
             }
             let atom = self.scope.atom(self.get(&key));
-            let weak_inner = Arc::downgrade(&self.inner);
+            let entry = FieldEntry {
+                store: Arc::downgrade(&self.inner),
+                key: key.clone(),
+                atom,
+            };
             let weak_scope = self.scope.downgrade();
-            let prune_key = key.clone();
-            let guard = self.scope.on_unwatched(atom, move || {
-                let Some(arc_inner) = weak_inner.upgrade() else {
-                    return;
-                };
-                let removed = {
-                    let mut inner = arc_inner.write().unwrap_or_else(PoisonError::into_inner);
-                    if inner
-                        .fields
-                        .get(&prune_key)
-                        .is_some_and(|field| field.atom == atom)
-                    {
-                        inner.fields.remove(&prune_key)
-                    } else {
-                        None
-                    }
-                };
-                if removed.is_some() {
-                    drop(removed);
+            self.scope
+                .on_unwatched(atom, move || {
+                    entry.remove();
                     if let Some(sc) = weak_scope.upgrade() {
                         let _ = sc.dispose(atom);
                     }
-                }
-            });
+                })
+                .detach();
 
             let published = Arc::new(AtomicU64::new(0));
             let update = {
@@ -412,7 +456,6 @@ mod sync_store {
                 if let Some(field) = inner.fields.get(&key) {
                     let existing = field.atom;
                     drop(inner);
-                    drop(guard);
                     let _ = self.scope.dispose(atom);
                     return existing.as_signal();
                 }
@@ -422,14 +465,7 @@ mod sync_store {
                     value: inner.values.get(&key).cloned(),
                     len: None,
                 };
-                inner.fields.insert(
-                    key,
-                    Field {
-                        atom,
-                        published,
-                        _prune: guard,
-                    },
-                );
+                inner.fields.insert(key, Field { atom, published });
                 update
             };
             self.publish(update);
@@ -578,6 +614,9 @@ mod sync_store {
         }
 
         /// Returns a reactive [`SyncSignal<usize>`] tracking the number of entries in the map.
+        ///
+        /// It belongs to the scope and outlives the store unless passed to
+        /// [`SyncScope::dispose`].
         pub const fn len_signal(&self) -> SyncSignal<usize> {
             self.len_atom.as_signal()
         }

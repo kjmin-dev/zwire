@@ -40,6 +40,8 @@ struct InFlight<S: ?Sized> {
     newer: BTreeMap<String, NewerValues>,
     /// Settled at this LSN, whose own frame may still arrive.
     settled_at: Option<u64>,
+    /// Settled by its broadcast. The answer, which may be lost, only completes it.
+    broadcast: bool,
 }
 
 /// What to write for one inbound `patch`, `ack`, or `nack`.
@@ -429,6 +431,7 @@ impl<S: ?Sized> SessionState<S> {
                 patches,
                 newer: BTreeMap::new(),
                 settled_at: None,
+                broadcast: false,
             },
         )
     }
@@ -548,11 +551,24 @@ impl<S: ?Sized> SessionState<S> {
             && let Some(tx) = self.in_flight.get_mut(tx_id)
         {
             tx.patches.clear();
+            tx.broadcast = true;
+            self.forget_unanswered();
         }
         let at = seq.unwrap_or(self.last_applied_seq);
         self.supersede(plan.patches.iter().map(|p| &**p), at, false, plan.order);
         if let Some(seq) = seq {
             self.advance(seq);
+        }
+    }
+
+    /// Bounds the transactions that wait for an answer although their broadcast settled them.
+    fn forget_unanswered(&mut self) {
+        let settled = || self.in_flight.iter().filter(|(_, tx)| tx.broadcast);
+        if settled().count() > MAX_SENT_TX_IDS
+            && let Some((oldest, _)) = settled().min_by_key(|(_, tx)| tx.order)
+        {
+            let oldest = oldest.clone();
+            self.in_flight.remove(&oldest);
         }
     }
 
@@ -747,5 +763,36 @@ mod tests {
         state.abandon("cli:51");
         assert!(!state.in_flight.contains_key("cli:51"));
         assert!(!contains(&state.sent_tx_ids, "cli:51"));
+    }
+
+    #[test]
+    fn transactions_whose_answer_is_lost_after_the_broadcast_are_bounded() {
+        let none = BTreeMap::new();
+        let mut state = SessionState::<()>::new(0, None);
+        let open = StatePatch::set("y", WireValue::Int(1), PatchOrigin::Local, "open");
+        drop(state.track("open".to_owned(), vec![open], Box::new(())));
+        for seq in 1..=200 {
+            let tx_id = format!("cli:{seq}");
+            let sent = [StatePatch::set(
+                "x",
+                WireValue::Int(1),
+                PatchOrigin::Local,
+                &*tx_id,
+            )];
+            drop(state.track(tx_id.clone(), sent.to_vec(), Box::new(())));
+            let plan = state.plan_patch(&tx_id, Some(seq), &sent, &[], &none);
+            assert!(plan.settlement.is_some());
+            state.commit_patch(&tx_id, Some(seq), &plan);
+        }
+        assert!(
+            state.in_flight.len() <= MAX_SENT_TX_IDS + 1,
+            "{} transactions wait for an answer",
+            state.in_flight.len()
+        );
+        assert!(state.in_flight.contains_key("cli:200"));
+        assert!(
+            state.in_flight["open"].settlement.is_some(),
+            "a transaction that is not confirmed yet must keep its layer"
+        );
     }
 }
