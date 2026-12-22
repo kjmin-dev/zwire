@@ -444,16 +444,15 @@ function reportDrainErr(scope: ScopeImpl, err: unknown): void {
 }
 
 function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
-  reportDrainErr(scope, firstErr);
-  let count = 0;
-  while (scope._qh || scope._flushHooks?.size) {
+  for (let err = firstErr; ;) {
+    reportDrainErr(scope, err);
     try {
-      count += _drain(scope);
+      // Returns only once nothing is left.
+      return _drain(scope);
     } catch (e) {
-      reportDrainErr(scope, e);
+      err = e;
     }
   }
-  return count;
 }
 
 function flushScopeNow(scope: ScopeImpl): void {
