@@ -3,7 +3,9 @@ import {
   NotReady,
   atom,
   batch,
+  catchError,
   computed,
+  createRoot,
   createScope,
   disposeScope,
   effect,
@@ -584,6 +586,49 @@ function testSurfacingOfUncaughtErrors(): void {
     assert.deepStrictEqual(ok, [0]);
     a.set(1);
     assert.strictEqual(reported.length, 1);
+  }
+
+  // Split effect under catchError: a handled compute error skips its own apply, never a later one.
+  for (const upstream of [true, false]) {
+    for (const [writes, expected] of [
+      [
+        [1, 2, 3],
+        [0, 'bad:1', 2, 3],
+      ],
+      [
+        [1, 0, 2],
+        [0, 'bad:1', 2],
+      ],
+      [
+        [2, 1, 1.5, 1, 2],
+        [0, 2, 'bad:1', 1.5, 'bad:1', 2],
+      ],
+    ] as const) {
+      const scope = createScope();
+      const a = atom(0, { scope });
+      const c = guarded(a, 1, scope);
+      const log: (number | string)[] = [];
+      createRoot(() => {
+        catchError(
+          () => {
+            effect(
+              () => {
+                if (upstream) return c.get();
+                if (a.get() === 1) throw new Error('bad:1');
+                return a.get();
+              },
+              (v) => {
+                log.push(v);
+              },
+              { scope },
+            );
+          },
+          (err) => log.push(msg(err)),
+        );
+      }, scope);
+      for (const v of writes) a.set(v);
+      assert.deepStrictEqual(log, expected);
+    }
   }
 
   // A read inside a batch caches the error; the flush still surfaces it to subscribers.
