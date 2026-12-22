@@ -97,7 +97,33 @@ function createMemoryFramePair(): {
   };
 }
 
+/** Text of `value` as both encoders write it. */
+function canonicalText(value: unknown): string {
+  const patch = { key: 'k', value, origin: 'local', txId: 't' } as const;
+  const frame = encodeFrame({ v: 5, type: 'patch', txId: 't', patches: [patch] });
+  const item = encodeCollectionPatches([
+    { collection: 'c', op: 'upsert', item: value, origin: 'local', txId: 't' },
+  ]);
+  const start = item.indexOf('"item":') + 7;
+  const out = item.slice(start, item.indexOf(',"op"', start));
+  assert.ok(frame.includes(`"value":${out}}`), `${frame} and ${item} disagree`);
+  return out;
+}
+
+/** An enumerable toJSON() is applied to the canonical copy; any other one is not data. */
+function testEncodeCustomJson(): void {
+  const hidden = Object.defineProperty({ a: 1 }, 'toJSON', { value: () => 'hidden' });
+  const list = Object.assign([1, 2], { toJSON: () => 'list' });
+  assert.equal(canonicalText({ units: 5, toJSON: () => '5.00' }), '"5.00"');
+  assert.equal(canonicalText([{ a: 1, toJSON: () => ({ z: 1n, y: 2 }) }]), '[{"z":1,"y":2}]');
+  assert.throws(() => canonicalText({ toJSON: () => ({ z: NaN }) }), /JSON wire value/);
+  assert.equal(canonicalText({ b: 1, toJSON: 5 }), '{"b":1,"toJSON":5}');
+  assert.equal(canonicalText(hidden), '{"a":1}');
+  assert.equal(canonicalText({ b: hidden, a: list }), '{"a":[1,2],"b":{"a":1}}');
+}
+
 export async function test28WireProtocolV5(): Promise<void> {
+  testEncodeCustomJson();
   // 1. Frame codec, v4/v5 auto-detection, capability negotiation
   assert.strictEqual(WIRE_PROTOCOL_VERSION, 5);
   assert.deepStrictEqual(
