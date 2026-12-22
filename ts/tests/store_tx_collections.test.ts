@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createScope, type ReactiveScope } from '../packages/core/src/index.ts';
+import { atom, createScope, disposeScope, type ReactiveScope } from '../packages/core/src/index.ts';
 import {
   StmConflictError,
   createDraft,
@@ -9,6 +9,7 @@ import {
 import {
   createDeepStore,
   createObjectStore,
+  createSelector,
   reconcile,
   type DeepStore,
   type ObjectStore,
@@ -378,4 +379,54 @@ function rowsOf(sc: ReactiveScope, init: Row[] = []) {
     compare: (x, y) => x.v - y.v,
     initial: init,
   });
+}
+
+export function testSelectorHandles(): void {
+  for (const predicate of [false, true]) {
+    const sc = createScope();
+    const src = atom('x', { scope: sc });
+    const is = predicate
+      ? createSelector(src, (k: string, v: string) => k === v, sc)
+      : createSelector(src, sc);
+    const h = [is('x'), is('x'), is('x'), is('y')];
+    const log: string[] = [];
+    const subs = h.map((sig, i) => sig.subscribe((v) => log.push(`${i}:${v}`)));
+    const idle = is('x');
+    const check = (label: string) => {
+      const cur = src.get();
+      assert.deepStrictEqual(
+        [...h, idle, is('x'), is('y')].map((sig) => sig.get()),
+        ['x', 'x', 'x', 'y', 'x', 'x', 'y'].map((k) => k === cur),
+        `${label} predicate=${predicate}`,
+      );
+    };
+    const move = (to: string, events: string[]) => {
+      log.length = 0;
+      src.set(to);
+      assert.deepStrictEqual([...log].toSorted(), events, `-> ${to} predicate=${predicate}`);
+      check(`-> ${to}`);
+    };
+    check('initial');
+    move('y', ['0:false', '1:false', '2:false', '3:true']);
+    move('x', ['0:true', '1:true', '2:true', '3:false']);
+    // Drop handles from the middle, the head and the tail in turn
+    subs[1]!();
+    move('y', ['0:false', '2:false', '3:true']);
+    subs[2]!();
+    move('x', ['0:true', '3:false']);
+    subs[1] = h[1]!.subscribe((v) => log.push(`1:${v}`));
+    subs[0]!();
+    move('z', ['1:false']);
+    move('y', ['3:true']);
+    subs[1]();
+    subs[3]!();
+    move('x', []);
+    // Everything released: re-watching starts from the live value
+    subs[0] = h[0]!.subscribe((v) => log.push(`0:${v}`));
+    subs[1] = h[1]!.subscribe((v) => log.push(`1:${v}`));
+    move('y', ['0:false', '1:false']);
+    disposeScope(sc);
+    src.set('x');
+    assert.strictEqual(is('x').get(), true);
+  }
 }
