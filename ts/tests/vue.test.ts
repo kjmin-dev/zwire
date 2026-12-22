@@ -2,7 +2,15 @@ import assert from 'node:assert/strict';
 import { createSSRApp, defineComponent, h, type PropType } from 'vue';
 import { renderToString } from 'vue/server-renderer';
 import { createScope, defaultScope, type Atom, type ReactiveScope, atom } from '@zwire/core';
-import { ScopeProvider, useAtom, useSignal, useSelector, useScope } from '@zwire/vue';
+import {
+  ScopeKey,
+  ScopeProvider,
+  provideScope,
+  useAtom,
+  useSignal,
+  useSelector,
+  useScope,
+} from '@zwire/vue';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
 
 type User = { name: string; score: number };
@@ -90,6 +98,25 @@ async function testSsrRenderingAndScopeIsolation(): Promise<void> {
   const defaultCleanupsAfter =
     (defaultScope as unknown as { _cleanups?: Set<unknown> })._cleanups?.size ?? 0;
   assert.strictEqual(defaultCleanupsAfter, defaultCleanupsBefore);
+
+  // Server rendering never unmounts, so no provider may stay registered on its parent.
+  const enclosing = createScope();
+  for (let i = 0; i < 5; i++) {
+    const Provided = defineComponent({
+      setup() {
+        const own = provideScope();
+        assert.strictEqual(own.mode, 'client');
+        return () => h(ScopeProvider, null, () => h('i', 'client-ok'));
+      },
+    });
+    const app = createSSRApp(Provided);
+    app.provide(ScopeKey, enclosing);
+    assert.ok((await renderToString(app)).includes('client-ok'));
+  }
+  assert.strictEqual(
+    (enclosing as unknown as { _cleanups?: Set<unknown> })._cleanups?.size ?? 0,
+    0,
+  );
 }
 
 export async function test22Vue3Adapter(): Promise<void> {

@@ -1,8 +1,10 @@
 import {
   defineComponent,
+  getCurrentInstance,
   getCurrentScope,
   hasInjectionContext,
   inject,
+  onMounted,
   onScopeDispose,
   provide,
   toRaw,
@@ -16,6 +18,7 @@ import {
   createScope,
   defaultScope,
   disposeScope,
+  onScopeDispose as onParentDispose,
   type ReactiveScope,
   type ScopeMode,
   type Scoped,
@@ -51,8 +54,19 @@ function ownScope(parent: ReactiveScope, mode: ScopeMode | undefined): ReactiveS
     // Vue SSR does not run onScopeDispose(); keep top-level SSR scopes detached from defaultScope.
     return createScope({ mode: 'ssr' });
   }
-  const child = createChildScope(parent, { mode: effectiveMode });
-  onScopeDispose(() => disposeScope(child));
+  const child = createChildScope(parent, { mode: effectiveMode, detached: true });
+  let unlink: (() => void) | undefined;
+  const link = (): void => {
+    unlink = onParentDispose(() => disposeScope(child), parent);
+  };
+  // Server rendering never mounts or disposes, so the parent must not hold the child until then.
+  const instance = getCurrentInstance();
+  if (instance !== null && !instance.isMounted) onMounted(link);
+  else link();
+  onScopeDispose(() => {
+    unlink?.();
+    disposeScope(child);
+  });
   return child;
 }
 

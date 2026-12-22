@@ -19,6 +19,7 @@ import {
   createScope,
   defaultScope,
   disposeScope,
+  onScopeDispose,
   subscribe,
   type EqualityFn,
   type FieldSubscribable,
@@ -78,11 +79,9 @@ function ownScope(parent: ReactiveScope, mode: ScopeMode): OwnedScope {
   if (parent.disposed) {
     throw new Error('[@zwire/react] ScopeProvider parent scope is disposed');
   }
-  // Create detached child-like scope (inheriting parent scheduler) until commit so an abandoned
-  // render leaves nothing reachable from parent.
-  if (mode === 'ssr') return { parent, mode, scope: createScope({ mode: 'ssr' }) };
-  const probe = createChildScope(parent, { mode });
-  const scope = probe;
+  // Detached until commit, so a render React abandons leaves nothing reachable from the parent.
+  const scope =
+    mode === 'ssr' ? createScope({ mode }) : createChildScope(parent, { mode, detached: true });
   return { parent, mode, scope };
 }
 
@@ -124,11 +123,14 @@ export function ScopeProvider(props: ScopeProviderProps): ReactElement {
     if (link === undefined) LINKS.set(scope, (link = { live: 0, unlink: undefined }));
     const active = link;
     active.live++;
+    active.unlink ??= onScopeDispose(() => disposeScope(scope), owned.parent);
     return () => {
       active.live--;
       // StrictMode replays effects synchronously; dispose only when the unmount is final.
       queueMicrotask(() => {
-        if (active.live === 0) disposeScope(scope);
+        if (active.live > 0) return;
+        active.unlink?.();
+        disposeScope(scope);
       });
     };
   }, [owned]);

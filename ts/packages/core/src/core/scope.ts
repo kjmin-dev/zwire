@@ -21,6 +21,7 @@ import type { OwnerNode } from './owner.ts';
 import type {
   Atom,
   AtomOptions,
+  ChildScopeOptions,
   CleanupFn,
   ComputedOptions,
   EqualityFn,
@@ -888,8 +889,11 @@ export function createScope(options?: ScopeOptions): ReactiveScope {
   return new ScopeImpl(options);
 }
 
-/** Create an isolated scope whose lifetime is bounded by its parent. */
-export function createChildScope(parent: ReactiveScope, options?: ScopeOptions): ReactiveScope {
+/** Create an isolated scope whose lifetime is bounded by its parent, unless `detached`. */
+export function createChildScope(
+  parent: ReactiveScope,
+  options?: ChildScopeOptions,
+): ReactiveScope {
   if (parent.disposed) throw new Error('Parent scope disposed');
   const child = new ScopeImpl({
     mode: options?.mode ?? parent.mode,
@@ -899,8 +903,10 @@ export function createChildScope(parent: ReactiveScope, options?: ScopeOptions):
   if (options?.scheduler === undefined) {
     child._sched = (parent as ScopeImpl)._sched;
   }
-  const detach = registerScopeCleanup(parent as ScopeImpl, () => disposeScope(child));
-  registerScopeCleanup(child, detach);
+  if (!options?.detached) {
+    const detach = registerScopeCleanup(parent as ScopeImpl, () => disposeScope(child));
+    registerScopeCleanup(child, detach);
+  }
   return child;
 }
 

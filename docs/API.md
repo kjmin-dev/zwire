@@ -40,7 +40,7 @@ All subpaths are strict ES2023 ESM with `"sideEffects": false` and zero runtime 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `createScope` | `createScope(options?: ScopeOptions): ReactiveScope` | Creates an isolated reactive graph (`mode: 'client' \| 'ssr'`, optional `scheduler`). In `'ssr'` mode, subscriptions and effects are silent no-ops and never retain listeners. |
-| `createChildScope` | `createChildScope(parent, options?): ReactiveScope` | Creates an isolated graph that inherits the parent mode and scheduler by default. Disposing the parent disposes all descendants. Disposing a child early detaches it from its parent. |
+| `createChildScope` | `createChildScope(parent, options?): ReactiveScope` | Creates an isolated graph that inherits the parent mode and scheduler by default. Disposing the parent disposes all descendants. Disposing a child early detaches it from its parent. With `detached: true` the child still inherits the scheduler and `scoped({ inherit: true })` instances, but the parent neither holds nor disposes it. |
 | `disposeScope` | `disposeScope(scope: ReactiveScope): void` | Disposes `scope`, tears down all active subscriptions, effects, owners, and registered cleanups, and marks `scope.disposed = true`. |
 | `onScopeDispose` | `onScopeDispose(fn: CleanupFn, scope?: ReactiveScope): Unsubscribe` | Registers a LIFO teardown callback on `scope` (runs immediately if already disposed). Returns an unsubscribe handle to detach early. |
 | `flush` | `flush(scope?: ReactiveScope): void` | Synchronously drains pending scheduled effects and flush hooks on `scope` (defaults to `defaultScope`). |
@@ -50,6 +50,10 @@ All subpaths are strict ES2023 ESM with `"sideEffects": false` and zero runtime 
 interface ScopeOptions {
   mode?: 'client' | 'ssr';
   scheduler?: 'sync' | 'microtask' | ((flush: () => void) => void);
+}
+
+interface ChildScopeOptions extends ScopeOptions {
+  detached?: boolean;
 }
 
 interface ReactiveScope {

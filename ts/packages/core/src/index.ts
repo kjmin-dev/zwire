@@ -44,6 +44,7 @@ export type {
   ReadableSignal,
   ReadonlyAtom,
   ScopeMode,
+  ChildScopeOptions,
   ScopeOptions,
   SplitEffectOptions,
   Subscriber,

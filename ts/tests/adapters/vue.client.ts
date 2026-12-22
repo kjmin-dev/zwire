@@ -554,6 +554,18 @@ try {
     ownedView.unmount();
     assert.strictEqual(ownedScope.disposed, true, 'unmount disposes the ownedScope scope');
 
+    // The enclosing scope holds a mounted provider and lets go of an unmounted one
+    const enclosing = createScope();
+    const heldBy = (): number =>
+      (enclosing as unknown as { _cleanups?: Set<unknown> })._cleanups?.size ?? 0;
+    const heldView = mountInto({
+      render: () => h(ScopeProvider, { scope: enclosing }, () => h(ScopeProvider, null, () => 'x')),
+    });
+    assert.strictEqual(heldBy(), 1);
+    heldView.unmount();
+    assert.strictEqual(heldBy(), 0);
+    disposeScope(enclosing);
+
     // `mode` applies to the ownedScope scope, `options.scope` overrides, and the parent cascades
     const parent = createScope();
     const outer = createScope();
