@@ -158,13 +158,19 @@ export class WireNackError extends Error {
 const MAX_U64: bigint = (1n << 64n) - 1n;
 const MAX_SAFE_BIGINT: bigint = BigInt(Number.MAX_SAFE_INTEGER);
 
-function assertAllowedKeys(obj: Record<string, unknown>, allowed: readonly string[]): void {
-  const keys = Object.keys(obj);
-  for (let i = 0; i < keys.length; i++) {
-    if (!allowed.includes(keys[i]!)) {
-      throw new TypeError(`Unexpected field '${keys[i]!}' in WireFrame`);
-    }
+/** A frame of the defined entries of `body`. */
+export function frameOf(body: Record<string, unknown>): WireFrame {
+  const out: Record<string, unknown> = {};
+  for (const k in body) if (body[k] !== undefined) out[k] = body[k];
+  return out as unknown as WireFrame;
+}
+
+/** Builds `frame`, which names every field that `raw` may have. */
+function finish(raw: Record<string, unknown>, frame: Record<string, unknown>): WireFrame {
+  for (const k of Object.keys(raw)) {
+    if (!Object.hasOwn(frame, k)) throw new TypeError(`Unexpected field '${k}' in WireFrame`);
   }
+  return frameOf(frame);
 }
 
 function readNonEmptyString(obj: Record<string, unknown>, field: string): string {
@@ -239,6 +245,18 @@ function readOptionalWireSeq(obj: Record<string, unknown>, field: string): WireS
   return parseWireSeqValue(obj[field], field);
 }
 
+function readPatches(obj: Record<string, unknown>): StatePatch[] | undefined {
+  return Object.hasOwn(obj, 'patches') && obj.patches !== undefined
+    ? decodePatches(obj.patches)
+    : undefined;
+}
+
+function readCollections(obj: Record<string, unknown>): CollectionPatch[] | undefined {
+  return Object.hasOwn(obj, 'collections') && obj.collections !== undefined
+    ? decodeCollectionPatches(obj.collections)
+    : undefined;
+}
+
 function readCapabilities(obj: Record<string, unknown>): WireCapability[] {
   if (!Object.hasOwn(obj, 'capabilities') || !Array.isArray(obj.capabilities)) {
     throw new TypeError("Expected string array for 'capabilities'");
@@ -278,67 +296,49 @@ export function decodeFrame(input: unknown): WireFrame {
 
   switch (type) {
     case 'hello': {
-      assertAllowedKeys(raw, ['v', 'type', 'peerId', 'capabilities', 'afterSeq', 'sessionId']);
-      const frame: HelloFrame = {
+      return finish(raw, {
         v: 5,
         type: 'hello',
         peerId: readNonEmptyString(raw, 'peerId'),
         capabilities: readCapabilities(raw),
-        ...(Object.hasOwn(raw, 'afterSeq') && raw.afterSeq !== undefined
-          ? { afterSeq: readWireSeq(raw, 'afterSeq') }
-          : {}),
-        ...(Object.hasOwn(raw, 'sessionId') && raw.sessionId !== undefined
-          ? { sessionId: readNonEmptyString(raw, 'sessionId') }
-          : {}),
-      };
-      return frame;
+        afterSeq: readOptionalWireSeq(raw, 'afterSeq'),
+        sessionId: readOptionalNonEmptyString(raw, 'sessionId'),
+      });
     }
     case 'welcome': {
-      assertAllowedKeys(raw, [
-        'v',
-        'type',
-        'peerId',
-        'capabilities',
-        'seq',
-        'sessionId',
-        'heartbeatMs',
-        'resumed',
-      ]);
       const sessionId = readOptionalNonEmptyString(raw, 'sessionId');
       const heartbeatMs = readOptionalWireSeq(raw, 'heartbeatMs');
       const resumed = readOptionalBoolean(raw, 'resumed');
-      return {
+      return finish(raw, {
         v: 5,
         type: 'welcome',
         peerId: readNonEmptyString(raw, 'peerId'),
         capabilities: readCapabilities(raw),
         seq: readWireSeq(raw, 'seq'),
-        ...(sessionId !== undefined ? { sessionId } : {}),
-        ...(heartbeatMs !== undefined ? { heartbeatMs } : {}),
-        ...(resumed !== undefined ? { resumed } : {}),
-      };
+        sessionId,
+        heartbeatMs,
+        resumed,
+      });
     }
     case 'patch': {
-      assertAllowedKeys(raw, ['v', 'type', 'txId', 'seq', 'patches', 'collections', 'requiresAck']);
-      const hasPatches = Object.hasOwn(raw, 'patches') && raw.patches !== undefined;
-      const hasCollections = Object.hasOwn(raw, 'collections') && raw.collections !== undefined;
-      if (!hasPatches && !hasCollections) {
+      const patches = readPatches(raw);
+      const collections = readCollections(raw);
+      if (!patches && !collections) {
         throw new TypeError("PatchFrame requires 'patches' or 'collections'");
       }
       const seq = readOptionalWireSeq(raw, 'seq');
       const requiresAck = readOptionalBoolean(raw, 'requiresAck');
-      return {
+      return finish(raw, {
         v: 5,
         type: 'patch',
         txId: readNonEmptyString(raw, 'txId'),
-        ...(seq !== undefined ? { seq } : {}),
-        ...(hasPatches ? { patches: decodePatches(raw.patches) } : {}),
-        ...(hasCollections ? { collections: decodeCollectionPatches(raw.collections) } : {}),
-        ...(requiresAck !== undefined ? { requiresAck } : {}),
-      };
+        seq,
+        patches,
+        collections,
+        requiresAck,
+      });
     }
     case 'snapshot': {
-      assertAllowedKeys(raw, ['v', 'type', 'seq', 'state', 'collections']);
       if (!Object.hasOwn(raw, 'state') || !isPlainObject(raw.state)) {
         throw new TypeError("Expected HydratedState object for 'state'");
       }
@@ -356,112 +356,63 @@ export function decodeFrame(input: unknown): WireFrame {
           collections[k] = rows as readonly unknown[];
         }
       }
-      return {
+      return finish(raw, {
         v: 5,
         type: 'snapshot',
         seq: readWireSeq(raw, 'seq'),
         state: raw.state,
-        ...(collections !== undefined ? { collections } : {}),
-      };
+        collections,
+      });
     }
     case 'resume': {
-      assertAllowedKeys(raw, ['v', 'type', 'afterSeq', 'sessionId']);
       const sessionId = readOptionalNonEmptyString(raw, 'sessionId');
-      return {
+      return finish(raw, {
         v: 5,
         type: 'resume',
         afterSeq: readWireSeq(raw, 'afterSeq'),
-        ...(sessionId !== undefined ? { sessionId } : {}),
-      };
+        sessionId,
+      });
     }
     case 'ack': {
-      assertAllowedKeys(raw, ['v', 'type', 'txId', 'seq', 'patches', 'collections']);
       const seq = readOptionalWireSeq(raw, 'seq');
-      const patches =
-        Object.hasOwn(raw, 'patches') && raw.patches !== undefined
-          ? decodePatches(raw.patches)
-          : undefined;
-      const collections =
-        Object.hasOwn(raw, 'collections') && raw.collections !== undefined
-          ? decodeCollectionPatches(raw.collections)
-          : undefined;
-      return {
+      const patches = readPatches(raw);
+      const collections = readCollections(raw);
+      return finish(raw, {
         v: 5,
         type: 'ack',
         txId: readNonEmptyString(raw, 'txId'),
-        ...(seq !== undefined ? { seq } : {}),
-        ...(patches !== undefined ? { patches } : {}),
-        ...(collections !== undefined ? { collections } : {}),
-      };
+        seq,
+        patches,
+        collections,
+      });
     }
     case 'nack': {
-      assertAllowedKeys(raw, [
-        'v',
-        'type',
-        'txId',
-        'code',
-        'reason',
-        'seq',
-        'retryable',
-        'patches',
-        'collections',
-      ]);
       const reason = readOptionalString(raw, 'reason');
       const seq = readOptionalWireSeq(raw, 'seq');
       const retryable = readOptionalBoolean(raw, 'retryable');
-      const patches =
-        Object.hasOwn(raw, 'patches') && raw.patches !== undefined
-          ? decodePatches(raw.patches)
-          : undefined;
-      const collections =
-        Object.hasOwn(raw, 'collections') && raw.collections !== undefined
-          ? decodeCollectionPatches(raw.collections)
-          : undefined;
-      return {
+      const patches = readPatches(raw);
+      const collections = readCollections(raw);
+      return finish(raw, {
         v: 5,
         type: 'nack',
         txId: readNonEmptyString(raw, 'txId'),
         code: readNonEmptyString(raw, 'code'),
-        ...(reason !== undefined ? { reason } : {}),
-        ...(seq !== undefined ? { seq } : {}),
-        ...(retryable !== undefined ? { retryable } : {}),
-        ...(patches !== undefined ? { patches } : {}),
-        ...(collections !== undefined ? { collections } : {}),
-      };
+        reason,
+        seq,
+        retryable,
+        patches,
+        collections,
+      });
     }
-    case 'ping': {
-      assertAllowedKeys(raw, ['v', 'type', 'ts', 'seq']);
-      const ts = readOptionalWireSeq(raw, 'ts');
-      const seq = readOptionalWireSeq(raw, 'seq');
-      return {
+    case 'ping':
+    case 'pong':
+      return finish(raw, {
         v: 5,
-        type: 'ping',
-        ...(ts !== undefined ? { ts } : {}),
-        ...(seq !== undefined ? { seq } : {}),
-      };
-    }
-    case 'pong': {
-      assertAllowedKeys(raw, ['v', 'type', 'ts', 'seq']);
-      const ts = readOptionalWireSeq(raw, 'ts');
-      const seq = readOptionalWireSeq(raw, 'seq');
-      return {
-        v: 5,
-        type: 'pong',
-        ...(ts !== undefined ? { ts } : {}),
-        ...(seq !== undefined ? { seq } : {}),
-      };
-    }
+        type,
+        ts: readOptionalWireSeq(raw, 'ts'),
+        seq: readOptionalWireSeq(raw, 'seq'),
+      });
     case 'error': {
-      assertAllowedKeys(raw, [
-        'v',
-        'type',
-        'code',
-        'message',
-        'recoverable',
-        'txId',
-        'seq',
-        'details',
-      ]);
       if (!Object.hasOwn(raw, 'message') || typeof raw.message !== 'string') {
         throw new TypeError("Expected string for 'message'");
       }
@@ -470,18 +421,16 @@ export function decodeFrame(input: unknown): WireFrame {
       }
       const txId = readOptionalNonEmptyString(raw, 'txId');
       const seq = readOptionalWireSeq(raw, 'seq');
-      return {
+      return finish(raw, {
         v: 5,
         type: 'error',
         code: readNonEmptyString(raw, 'code'),
         message: raw.message,
         recoverable: raw.recoverable,
-        ...(txId !== undefined ? { txId } : {}),
-        ...(seq !== undefined ? { seq } : {}),
-        ...(Object.hasOwn(raw, 'details') && raw.details !== undefined
-          ? { details: raw.details }
-          : {}),
-      };
+        txId,
+        seq,
+        details: Object.hasOwn(raw, 'details') ? raw.details : undefined,
+      });
     }
     default:
       throw new TypeError(`Unknown WireFrame type '${type}'`);

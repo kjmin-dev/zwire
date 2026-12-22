@@ -28,6 +28,7 @@ import type { ReactiveScope, Unsubscribe, WritableSignal } from '../core/types.t
 import {
   WIRE_PROTOCOL_VERSION,
   WireNackError,
+  frameOf,
   negotiateCapabilities,
   type AckFrame,
   type ErrorFrame,
@@ -399,9 +400,7 @@ export function createWireSession(
 
   /** Sends a v5 frame made of the defined entries of `body`. */
   const post = (body: Record<string, unknown> & { readonly type: WireFrame['type'] }): void => {
-    const frame: Record<string, unknown> = { v: WIRE_PROTOCOL_VERSION };
-    for (const k in body) if (body[k] !== undefined) frame[k] = body[k];
-    sendFrame(frame as unknown as WireFrame);
+    sendFrame(frameOf({ v: WIRE_PROTOCOL_VERSION, ...body }));
   };
 
   const clearHeartbeatTimers = (): void => {

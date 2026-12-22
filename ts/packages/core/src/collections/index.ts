@@ -1883,34 +1883,10 @@ export function createTransactionalCollection<T, K = number>(
       return rowSignal(id, (entry) => entry !== TOMBSTONE);
     },
     get sizeSignal() {
-      if (sizeSig === undefined) {
-        const baseSig = base.sizeSignal;
-        sizeSig = new ComputedNode(scope, () => {
-          const draft = scope._draft;
-          if (draft !== undefined) {
-            return computeSize(currentDelta());
-          }
-          const ov = overlay.get();
-          if (ov.delta.size === 0) return baseSig.get();
-          return computeSize(ov.delta);
-        });
-      }
-      return sizeSig;
+      return (sizeSig ??= new ComputedNode(scope, () => computeSize(currentDelta())));
     },
     get indexedSizeSignal() {
-      if (indexedSizeSig === undefined) {
-        const baseSig = base.indexedSizeSignal;
-        indexedSizeSig = new ComputedNode(scope, () => {
-          const draft = scope._draft;
-          if (draft !== undefined) {
-            return computeIndexedSize(currentDelta());
-          }
-          const ov = overlay.get();
-          if (ov.delta.size === 0) return baseSig.get();
-          return computeIndexedSize(ov.delta);
-        });
-      }
-      return indexedSizeSig;
+      return (indexedSizeSig ??= new ComputedNode(scope, () => computeIndexedSize(currentDelta())));
     },
     upsert(item, layer) {
       const id = getId(item);
