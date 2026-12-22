@@ -4,7 +4,7 @@ import {
   ScopeImpl,
   defaultScope,
   endSub,
-  getSyncEvalScope,
+  syncEvalScope,
   noop,
   registerScopeCleanup,
   runUntracked,
@@ -106,7 +106,7 @@ function resolveOwnerScope(scope?: ReactiveScope): ScopeImpl {
   return (
     (scope as ScopeImpl | undefined) ??
     _activeOwnerScope ??
-    getSyncEvalScope() ??
+    syncEvalScope ??
     (defaultScope as ScopeImpl)
   );
 }

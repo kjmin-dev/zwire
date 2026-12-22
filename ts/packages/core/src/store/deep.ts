@@ -3,6 +3,7 @@ import {
   AtomNode,
   ComputedNode,
   ScopeImpl,
+  bump,
   createAtom,
   defineProp,
   emitAtom,
@@ -162,7 +163,7 @@ function pruneTrie(node: PathTrieNode): void {
   if (ch === undefined || live(ch.get(node._k!)) !== node) return;
   ch.delete(node._k!);
   node._tr.n--;
-  node._sig._version++;
+  bump(node._sig);
   if (ch.size === 0) {
     pa._ch = undefined;
     pruneTrie(pa);
@@ -427,7 +428,7 @@ function bumpSig(sig: AtomNode<number>): void {
     emitAtom(sig, sig._val + 1);
   } else {
     sig._val++;
-    sig._version++;
+    bump(sig);
   }
 }
 
@@ -485,7 +486,7 @@ function applyDeepSet<T extends Record<string, any>>(s: DeepStoreImpl<T>, next: 
   const onSW = s._sc._inst?.onStoreWrite;
   if (rt._ch === undefined && rt._sig._subs === undefined && onSW === undefined) {
     rt._sig._val++;
-    rt._sig._version++;
+    bump(rt._sig);
     return;
   }
   runBatch(s._sc, () => {
@@ -588,7 +589,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     const child = live(rt._ch?.get(k));
     if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
       rt._sig._val++;
-      rt._sig._version++;
+      bump(rt._sig);
       return;
     }
 
@@ -626,7 +627,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     const child = live(rt._ch?.get(k));
     if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
       rt._sig._val++;
-      rt._sig._version++;
+      bump(rt._sig);
       return;
     }
 

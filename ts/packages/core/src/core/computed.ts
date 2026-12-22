@@ -18,7 +18,7 @@ import {
   NO_ERR,
   ScopeImpl,
   defaultScope,
-  getSyncEvalScope,
+  syncEvalScope,
   linkSub,
   mkLink,
   propagate,
@@ -35,7 +35,7 @@ const F_COMP_INIT = F_IS_COMPUTED | F_UNWATCHED | F_DIRTY;
 const F_PULL_MASK = F_DIRTY | F_PENDING | F_ERROR;
 const F_CHECK_MASK = F_UNWATCHED | F_PULL_MASK;
 const F_STALE = F_DIRTY | F_RETRY;
-const F_ATOM_EXT = F_IS_ATOM | F_EXTERNAL;
+const F_UNSETTLED = F_EXTERNAL | F_UNWATCHED | F_DIRTY | F_PENDING;
 
 /** Held in `_rv` while F_ERROR is set; `_val` stays the last good value and `n` its version. */
 interface Failure {
@@ -123,21 +123,18 @@ function cleanupStaleLinks(node: ComputedNode<any>): unknown {
   const tail = node._u;
   let stale: Link | undefined = tail !== undefined ? tail.n : node._deps;
   let staleErr: unknown = NO_ERR;
-  if (stale !== undefined) {
-    if (tail !== undefined) tail.n = undefined;
-    else node._deps = undefined;
-    do {
-      const nx: Link | undefined = stale.n;
-      stale.p = stale.n = undefined;
-      if (unlink) {
-        try {
-          unlinkSub(stale);
-        } catch (err) {
-          if (staleErr === NO_ERR) staleErr = err;
-        }
-      }
-      stale = nx;
-    } while (stale !== undefined);
+  if (stale === undefined) return staleErr;
+  if (tail !== undefined) tail.n = undefined;
+  else node._deps = undefined;
+  while (stale !== undefined) {
+    const nx: Link | undefined = stale.n;
+    stale.p = stale.n = undefined;
+    try {
+      if (unlink) unlinkSub(stale);
+    } catch (err) {
+      if (staleErr === NO_ERR) staleErr = err;
+    }
+    stale = nx;
   }
   return staleErr;
 }
@@ -172,6 +169,8 @@ function thaw(node: ComputedNode<any>, scope: ScopeImpl): boolean {
     if (sub) sub.flags |= F_TAINTED;
     throw new Error('Cycle');
   }
+  // Can recover without a write, so whoever caught the failure has to look again.
+  scope._version++;
   if ((f & F_RETRY) !== 0 && node._c > scope._ep) return true;
   node._version = (node._rv as Failure).n;
   node._rv = 0;
@@ -193,7 +192,7 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
   const pf = node.flags;
   if ((pf & (F_RECURSED_CHECK | F_ERROR)) !== 0 && thaw(node, scope)) return;
   const prevSub = scope._sub;
-  const prevEval = getSyncEvalScope();
+  const prevEval = syncEvalScope;
   const inst = scope._inst;
   const onComp = inst !== undefined && (pf & F_USER_EFFECT) === 0 ? inst.onCompute : undefined;
   const t0 = onComp !== undefined ? performance.now() : 0;
@@ -228,7 +227,7 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
   const changed = node._version === 0 || !(eq === undefined ? Object.is(node._val, next) : same);
   node.flags = (node.flags & ~F_STALE) | F_HAS_VALUE;
   // A root merged by only part of the run (unwatched midway) is as unusable as a multi-root one.
-  if ((pf & F_UNWATCHED) === 0 || (node._r as DepNode | undefined) === node) node._r = undefined;
+  if ((pf & F_UNWATCHED) === 0 || (node._r as unknown) === node) node._r = undefined;
   if (changed) {
     node._val = next;
     node._version++;
@@ -300,6 +299,7 @@ function checkWatched(root: ComputedNode<any>, scope: ScopeImpl, base: number): 
 function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void {
   const stk = scope._stk;
   const stamp = ++scope._c;
+  const epoch = scope._version;
   let cur = root;
   let l = root._deps;
 
@@ -307,40 +307,45 @@ function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void
     while (l !== undefined) {
       const dep = l.d;
       const df = dep.flags;
-      if ((df & F_ATOM_EXT) === F_ATOM_EXT) {
-        try {
-          dep.peek();
-        } catch {
-          // The consumer re-runs and meets the error where it can catch it.
-          break;
+      if ((df & F_UNSETTLED) !== 0 && dep._version === l.v) {
+        if ((df & F_DIRTY) !== 0) updateComputed(dep as ComputedNode<any>, scope);
+        else if (
+          (df & F_PENDING) !== 0 ||
+          ((df & F_UNWATCHED) !== 0 &&
+            dep._m !== stamp &&
+            (dep as ComputedNode<any>)._r?._version !== (dep as ComputedNode<any>)._rv)
+        ) {
+          stk.push(l);
+          cur = dep as ComputedNode<any>;
+          l = cur._deps;
+          continue;
+        } else if ((df & F_IS_ATOM) !== 0) {
+          try {
+            dep.peek();
+          } catch {
+            // The consumer re-runs and meets the error where it can catch it.
+            break;
+          }
         }
+        cur.flags |= dep.flags & F_EXTERNAL;
       }
       if (dep._version !== l.v) break;
-      if ((df & F_DIRTY) !== 0) {
-        updateComputed(dep as ComputedNode<any>, scope);
-        if (dep._version !== l.v) break;
-      } else if ((df & F_UNWATCHED) !== 0 ? dep._m !== stamp : (df & F_PENDING) !== 0) {
-        const cd = dep as ComputedNode<any>;
-        if ((df & F_UNWATCHED) !== 0 && cd._r !== undefined && cd._r._version === cd._rv) {
-          cd._m = stamp;
-        } else {
-          stk.push(l);
-          cur = cd;
-          l = cd._deps;
-          continue;
-        }
-      }
       l = l.n;
     }
 
     if (l === undefined) {
       cur.flags &= ~F_PENDING;
       cur._m = stamp;
-      cur._r = undefined;
+      // Adopted only here, once a walk was needed and found nothing: a value that is read once per
+      // change keeps the cheaper check of its own source.
+      if ((cur.flags & (F_UNWATCHED | F_EXTERNAL | F_ERROR)) === F_UNWATCHED) {
+        cur._r = scope;
+        cur._rv = epoch;
+      }
       if (stk.length === base) return;
-      const pl = stk.pop()!;
-      cur = pl.s as ComputedNode<any>;
-      l = pl.n;
+      // Visited once more, now settled, to pass F_EXTERNAL on.
+      l = stk.pop()!;
+      cur = l.s as ComputedNode<any>;
       continue;
     }
 
@@ -350,6 +355,7 @@ function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void
       updateComputed(pc, scope);
       if (pc._version === pl.v) {
         cur = pl.s as ComputedNode<any>;
+        cur.flags |= pc.flags & F_EXTERNAL;
         l = pl.n;
         continue outer;
       }
@@ -364,7 +370,8 @@ export class ComputedNode<T = any> extends BaseNode<T> implements Computed<T> {
   declare _deps: Link | undefined;
   declare _u: Link | undefined;
   declare _c: number;
-  declare _r: DepNode | undefined;
+  /** What proves an unwatched value current: its only source atom, or the whole scope. */
+  declare _r: DepNode | ScopeImpl | undefined;
   /** Version of `_r`, or the Failure. */
   declare _rv: any;
 

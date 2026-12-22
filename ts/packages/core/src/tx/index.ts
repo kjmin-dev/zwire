@@ -3,6 +3,7 @@ import {
   AtomNode,
   ComputedNode,
   ScopeImpl,
+  bump,
   SharedAtomExt,
   applyAtomEffectiveValue,
   defineProp,
@@ -145,7 +146,7 @@ function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
   if (valuesEqual(eq, prevEff, nextEff)) {
     if (!valuesEqual(eq, atom._val, nextEff)) {
       atom._val = nextEff;
-      atom._version++;
+      bump(atom);
       if (atom._subs) propagate(atom, atom._subs, atom._scope);
       ext.onValueChange?.(atom, nextEff);
     }

@@ -48,6 +48,7 @@ import { test29WsFaultInjectionChaos } from './ws_chaos.test.ts';
 import { test30ApiFreezeAndSoak } from './soak.test.ts';
 import { test31ComputedErrors } from './computed_errors.test.ts';
 import { test34Leaks } from './leaks.test.ts';
+import { test35ScopeVersion } from './scope_version.test.ts';
 import { test32ProtocolRecovery, test33RecoverySimulation } from './protocol_recovery.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
@@ -1883,6 +1884,11 @@ const SUITES: readonly Suite[] = [
     id: 34,
     name: 'Leaks: early disposal releases owner, scope, store, selector, collection & AtomMap entries',
     fn: test34Leaks,
+  },
+  {
+    id: 35,
+    name: 'Scope version: every change site is counted, external sources stay out, model fuzz',
+    fn: test35ScopeVersion,
   },
 ];
 

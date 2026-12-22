@@ -2,6 +2,7 @@ import { F_WATCHING } from '../core/flags.ts';
 import {
   AtomNode,
   ScopeImpl,
+  bump,
   createAtom,
   resolveDepNode,
   resolveScope,
@@ -160,7 +161,7 @@ export function createSelector<T, K = T>(
     const matched = isMatch(key, live);
     if (atom._val !== matched) {
       atom._val = matched;
-      atom._version++;
+      bump(atom);
     }
   };
 
@@ -178,7 +179,7 @@ export function createSelector<T, K = T>(
         const matched = isMatch(key, current);
         if (atom._val !== matched) {
           atom._val = matched;
-          atom._version++;
+          bump(atom);
         }
       },
       onUnwatched: () => {

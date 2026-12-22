@@ -3,6 +3,7 @@ import {
   AtomNode,
   ComputedNode,
   ScopeImpl,
+  bump,
   createAtom,
   defineProp,
   emitAtom,
@@ -163,7 +164,7 @@ function pruneKey<T extends Record<string, any>>(
   if (idx === undefined || s._as[idx] !== atom) return;
   swapRemoveAt(s, idx);
   // A selector still evaluating may have read it: this makes its result stale.
-  atom._version++;
+  bump(atom);
 }
 
 function ensureKeyAtom<T extends Record<string, any>>(
@@ -192,7 +193,7 @@ function bumpRoot<T extends Record<string, any>>(s: ObjectStoreImpl<T>): void {
     emitAtom(rv, rv._val + 1);
   } else {
     rv._val++;
-    rv._version++;
+    bump(rv);
   }
 }
 
@@ -315,7 +316,7 @@ function syncFieldChange<T extends Record<string, any>>(
   if (del) s._del!.delete(key);
   const rv = s._rv;
   rv._val++;
-  rv._version++;
+  bump(rv);
   if (rv._subs !== undefined) {
     propagate(rv, rv._subs, s._sc);
   }

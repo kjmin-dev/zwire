@@ -5,6 +5,7 @@ import { runDetached } from './owner.ts';
 import {
   AtomNode,
   ScopeImpl,
+  bump,
   createAtom,
   defaultScope,
   disposeScope,
@@ -37,6 +38,7 @@ export {
   ComputedNode,
   NotReady,
   ScopeImpl,
+  bump,
   createAtom,
   defaultScope,
   disposeScope,
@@ -204,7 +206,7 @@ function publishEffective<T>(atom: AtomNode<T>, nextEff: T): void {
   }
   const sc = atom._scope;
   atom._val = nextEff;
-  atom._version++;
+  bump(atom);
   if (atom._subs !== undefined) propagate(atom, atom._subs, sc);
   try {
     ext.onValueChange(atom, nextEff);
@@ -276,7 +278,7 @@ export function restoreAtomBase<T>(atom: AtomNode<T>, prevBase: T, prevBaseVer: 
     return;
   }
   atom._val = prevBase;
-  atom._version++;
+  bump(atom);
   syncRollbackEffects(atom, prevBaseVer);
   const subs = atom._subs;
   if (subs !== undefined) {
