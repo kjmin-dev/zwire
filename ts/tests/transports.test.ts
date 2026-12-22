@@ -5,6 +5,7 @@ import {
   createSyncBridge,
   hydratable,
   type StatePatch,
+  type SyncAdapter,
 } from '../packages/core/src/protocol/index.ts';
 import {
   createBroadcastChannelAdapter,
@@ -13,6 +14,7 @@ import {
   createLocalStorageAdapter,
   createWebSocketAdapter,
 } from '../packages/core/src/protocol/transports/index.ts';
+import { createObjectStore } from '../packages/core/src/store/index.ts';
 
 function patch(key: string, value: unknown, txId: string): StatePatch {
   return { key, value, origin: 'local', txId };
@@ -179,6 +181,111 @@ async function testPersistence(): Promise<void> {
   await until(() => fresh.length === 2);
   assert.equal(fresh.find((p) => p.key === 'a')?.value, 3);
   close();
+}
+
+type Prefs = Record<string, unknown>;
+
+/** A page: its store starts from the defaults, then restores what the adapter stored. */
+function openPage(adapter: SyncAdapter) {
+  const scope = createScope();
+  const make = (key: string) =>
+    hydratable(createObjectStore<Prefs>(scope, { theme: 'light', lang: 'en', size: 1 }), key);
+  const prefs = make('prefs');
+  const other = make('other');
+  const pushes: Promise<void>[] = [];
+  const bridge = createSyncBridge(
+    scope,
+    {
+      push(patches) {
+        const push = adapter.push(patches);
+        pushes.push(Promise.resolve(push));
+        return push;
+      },
+      subscribe: (listener) => adapter.subscribe(listener),
+    },
+    { fieldDeltas: true },
+  );
+  return { prefs, other, bridge, saved: () => Promise.all(pushes) };
+}
+
+async function testFieldDeltaPersistence(): Promise<void> {
+  const rows = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => rows.get(key) ?? null,
+    setItem: (key: string, value: string) => void rows.set(key, value),
+  };
+  const factory: IDBFactory = new MemoryDatabase();
+  for (const [name, make] of [
+    ['localStorage', () => createLocalStorageAdapter({ key: 'app', storage })],
+    ['IndexedDB', () => createIndexedDbAdapter({ key: 'app', factory })],
+  ] as const) {
+    // Separate batches on two keys, continued after a reload.
+    let page = openPage(make());
+    page.prefs.setKey('theme', 'dark');
+    page.prefs.setKey('lang', 'ko');
+    page.other.setKey('size', 7);
+    page.prefs.setKey('size', 2);
+    page.prefs.setKey('extra', null);
+    await page.saved();
+    page.bridge.dispose();
+
+    page = openPage(make());
+    await until(() => page.prefs.get().theme === 'dark');
+    const expected = { theme: 'dark', lang: 'ko', size: 2, extra: null };
+    assert.deepEqual(page.prefs.get(), expected, name);
+    assert.deepEqual(page.other.get(), { theme: 'light', lang: 'en', size: 7 }, name);
+    page.prefs.deleteKey('lang');
+    page.prefs.setKey('size', 3);
+    await page.saved();
+    page.bridge.dispose();
+
+    page = openPage(make());
+    // A field written before an asynchronous restore must not hide the stored ones.
+    page.prefs.setKey('size', 4);
+    await until(() => page.prefs.get().theme === 'dark');
+    assert.deepEqual(page.prefs.get(), { theme: 'dark', size: 4, extra: null }, name);
+    page.bridge.dispose();
+  }
+
+  // Stored shape: a delta over an unseen record stays a delta, a record stays a record.
+  const stored = (): unknown =>
+    (JSON.parse(rows.get('shape')!) as { patches: StatePatch[] }).patches.map(
+      ({ op, value, fields, deletes }): unknown =>
+        JSON.parse(JSON.stringify({ op, value, fields, deletes })),
+    );
+  const shape = createLocalStorageAdapter({ key: 'shape', storage });
+  const push = (change: Partial<StatePatch>, txId: string): void =>
+    void shape.push([Object.assign({ key: 'k', origin: 'local', txId } as const, change)]);
+  push({ op: 'fields', fields: { a: 1 }, deletes: ['b'] }, '1');
+  push({ op: 'fields', fields: { b: 2 }, deletes: ['a'] }, '2');
+  assert.deepEqual(stored(), [{ op: 'fields', fields: { b: 2 }, deletes: ['a'] }]);
+  push({ op: 'fields', deletes: ['b'] }, '3');
+  assert.deepEqual(stored(), [{ op: 'fields', deletes: ['a', 'b'] }]);
+  push({ value: { a: 1, b: 2 } }, '4');
+  push({ op: 'fields', fields: { c: 3 }, deletes: ['a'] }, '5');
+  assert.deepEqual(stored(), [{ value: { b: 2, c: 3 } }]);
+  push({ op: 'delete' }, '6');
+  assert.deepEqual(stored(), []);
+  push({ op: 'fields', fields: { d: 4 } }, '7');
+  assert.deepEqual(stored(), [{ op: 'fields', fields: { d: 4 } }], 'a tombstone keeps nothing');
+  push({ value: null }, '8');
+  push({ op: 'fields', fields: JSON.parse('{"__proto__":1}') as Prefs }, '9');
+  assert.deepEqual(stored(), [{ value: JSON.parse('{"__proto__":1}') as unknown }]);
+
+  // What the faulty versions left behind still loads and can be added to.
+  rows.set(
+    'app',
+    JSON.stringify({
+      version: 1,
+      patches: [{ key: 'prefs', op: 'fields', fields: { size: 2 }, origin: 'local', txId: 'x' }],
+    }),
+  );
+  let page = openPage(createLocalStorageAdapter({ key: 'app', storage }));
+  page.prefs.setKey('theme', 'dark');
+  page.bridge.dispose();
+  page = openPage(createLocalStorageAdapter({ key: 'app', storage }));
+  assert.deepEqual(page.prefs.get(), { theme: 'dark', lang: 'en', size: 2 });
+  page.bridge.dispose();
 }
 
 class MockChannel extends EventTarget {
@@ -387,6 +494,7 @@ export async function testBrowserSyncAdapters(): Promise<void> {
   testReplayWindow();
   testReentrantDelivery();
   await testPersistence();
+  await testFieldDeltaPersistence();
   await testBroadcast();
   await testNetworks();
   await testHardeningEdgeCases();
