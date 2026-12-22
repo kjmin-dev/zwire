@@ -100,6 +100,26 @@ export function test35Scaling(): void {
     assert.equal(a.get(), 2);
   }
 
+  // An updater that changes its argument in place is still seen, by replaying the layer.
+  {
+    const scope = createScope();
+    const list = atom<number[]>([], { scope });
+    const heard: number[][] = [];
+    list.subscribe((v) => heard.push([...v]));
+    const layer = createOptimisticLayer(scope);
+    layer.update(list, (v) => [...v, 1]);
+    for (const n of [2, 3]) {
+      layer.update(list, (v) => {
+        v.push(n);
+        return v;
+      });
+    }
+    assert.deepEqual(heard, [[1], [1, 2], [1, 2, 3]]);
+    assert.deepEqual(list.get(), [1, 2, 3]);
+    layer.revert();
+    assert.deepEqual(list.get(), []);
+  }
+
   // 3) A settle copies a store once, whatever it writes, and still undoes all of it.
   for (const create of stores) {
     const scope = createScope();
@@ -354,6 +374,31 @@ function storeObservers(): void {
       ],
     ]);
 
+    // An observer that opted out and one that did not, both attached after the first write.
+    stop();
+    optedOut();
+    const late = seen.length;
+    const written: unknown[] = [];
+    let stopFields!: () => void;
+    createOptimisticLayer(scope).settle(() => {
+      store.setKey('a', 9);
+      stopFields = registerInstrumentation(scope as ScopeImpl, {
+        onStoreWrite: (_s, _p, _n, key) => written.push(key?.k),
+        needsSnapshot: () => false,
+      });
+      store.setKey('a', 10);
+      stop = inspect();
+    });
+    assert.deepEqual(seen.slice(late), [
+      [
+        { a: 9, c: 7 },
+        { a: 10, c: 7 },
+      ],
+    ]);
+    store.setKey('a', 8);
+    assert.deepEqual(written, ['a', 'a']);
+    stopFields();
+
     // Undo of nested atomic blocks after writes that skipped their snapshots.
     stop();
     const base = store.get();
@@ -386,7 +431,6 @@ function storeObservers(): void {
       copies,
       'a snapshot changed later',
     );
-    assert.ok(keyWrites > 8);
-    optedOut();
+    assert.ok(keyWrites > 5);
   }
 }

@@ -212,6 +212,8 @@ function runAtomic(
 ): void {
   let bw: WriteRecord[] | undefined;
   let storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined;
+  /** Stores whose writes are passed on, the first of them with snapshots. */
+  let sent: Set<unknown> | undefined;
   let mux!: WriteCaptureHandle;
   let rollingBack = false;
   const capture: WriteCaptureFn = (target, prevBase, nextBase, prevBaseVer, key) => {
@@ -235,10 +237,12 @@ function runAtomic(
     }
     if (shouldForwardCapturedWrite(mux, prevBaseVer)) {
       (bw ??= []).push([target, prevBase, nextBase, prevBaseVer, key]);
+      if (prevBaseVer < 0) (sent ??= new Set()).add(target);
     }
   };
   // Undoing a store takes the snapshot from before its first write only.
-  capture.needsSnapshot = (s) => !storeUndo?.has(s);
+  capture.needsSnapshot = (s) =>
+    !storeUndo?.has(s) || (!sent?.has(s) && shouldForwardCapturedWrite(mux, -1));
   mux = pushWriteCapture(sc, capture);
   try {
     fn();
