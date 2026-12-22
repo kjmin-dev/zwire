@@ -19,6 +19,7 @@ use crate::collection::{
     CollectionPatch, CollectionWireDelta, SyncCollectionBridgeTarget, coalesce_collection_deltas,
 };
 use crate::sync_bridge::{MAX_SENT_TX_IDS, PatchOrigin};
+use crate::threaded::ApplyingThreads;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -178,7 +179,7 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
 
     let outgoing = Arc::new(Mutex::new(OutgoingState::default()));
     let history = Arc::new(Mutex::new(HistoryState::default()));
-    let applying_remote = Arc::new(AtomicBool::new(false));
+    let applying_remote = Arc::new(ApplyingThreads::default());
     let disposed = Arc::new(AtomicBool::new(false));
     let token = scope.extension_token();
 
@@ -281,10 +282,11 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
         let outgoing = Arc::clone(&outgoing);
         let flush_fn = Arc::clone(&flush_fn);
         let col_name = name.clone();
+        let tracks_origin = target.tracks_origin();
         let cleanup =
             target.subscribe_changes(Arc::new(move |deltas: &[CollectionWireDelta]| {
                 if disposed.load(Ordering::Acquire)
-                    || applying_remote.load(Ordering::Acquire)
+                    || (!tracks_origin && applying_remote.is_current())
                     || deltas.is_empty()
                 {
                     return;
@@ -344,8 +346,8 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
             if accepted.is_empty() {
                 return;
             }
-            let prev = applying_remote.swap(true, Ordering::AcqRel);
             let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                let _applying = applying_remote.enter();
                 sc.batch(|| {
                     for patch in patches {
                         if !accepted.contains(&patch.tx_id) {
@@ -370,7 +372,6 @@ pub fn create_sync_collection_sync_bridge<A: SyncCollectionSyncAdapter>(
                     }
                 });
             }));
-            applying_remote.store(prev, Ordering::Release);
             if let Err(payload) = res {
                 lock(&history).received.retain(|id| !accepted.contains(id));
                 std::panic::resume_unwind(payload);

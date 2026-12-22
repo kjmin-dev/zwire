@@ -1057,9 +1057,11 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         let pending_collections = Rc::clone(&pending_collections);
         let flush_fn = Rc::clone(&flush_fn);
         let col_name = name.clone();
+        let tracks_origin = target.tracks_origin();
         col_cleanups.push(target.subscribe_changes(Rc::new(
             move |deltas: &[CollectionWireDelta]| {
-                if disposed.get() || applying_remote.get() || deltas.is_empty() {
+                if disposed.get() || (!tracks_origin && applying_remote.get()) || deltas.is_empty()
+                {
                     return;
                 }
                 let Some(sc) = weak_sc.upgrade() else {

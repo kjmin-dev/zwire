@@ -649,6 +649,10 @@ where
     SkFn: Fn(&T) -> S + 'static,
     Flt: ItemFilter<T> + 'static,
 {
+    fn tracks_origin(&self) -> bool {
+        true
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,

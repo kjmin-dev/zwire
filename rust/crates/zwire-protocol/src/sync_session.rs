@@ -16,7 +16,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::hash::BuildHasher;
-use core::mem::DropGuard;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::hash::RandomState;
@@ -39,8 +38,8 @@ use crate::sync_bridge::{
     materialize_pending_patches,
 };
 use crate::threaded::{
-    apply_remote_sync_state_patches, sync_dehydrate, sync_delete_keyed, sync_encode_committed,
-    sync_hydrate,
+    ApplyingThreads, apply_remote_sync_state_patches, sync_dehydrate, sync_delete_keyed,
+    sync_encode_committed, sync_hydrate,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -695,7 +694,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
     )));
     let pending = Arc::new(Mutex::new(SyncSessionPending::default()));
     let disposed = Arc::new(AtomicBool::new(false));
-    let applying_remote = Arc::new(AtomicBool::new(false));
+    let applying_remote = Arc::new(ApplyingThreads::default());
     let token = scope.extension_token();
 
     let flush_fn: Arc<dyn Fn() + Send + Sync> = {
@@ -785,10 +784,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
         let pending = Arc::clone(&pending);
         let flush_fn = Arc::clone(&flush_fn);
         scope.observe_commits(move |event| {
-            if event.remote
-                || disposed.load(Ordering::Acquire)
-                || applying_remote.load(Ordering::Acquire)
-            {
+            if event.remote || disposed.load(Ordering::Acquire) || applying_remote.is_current() {
                 return;
             }
             let Some(sc) = weak_sc.upgrade() else {
@@ -835,10 +831,11 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
         let pending = Arc::clone(&pending);
         let flush_fn = Arc::clone(&flush_fn);
         let col_name = name.clone();
+        let tracks_origin = target.tracks_origin();
         let cleanup =
             target.subscribe_changes(Arc::new(move |deltas: &[CollectionWireDelta]| {
                 if disposed.load(Ordering::Acquire)
-                    || applying_remote.load(Ordering::Acquire)
+                    || (!tracks_origin && applying_remote.is_current())
                     || deltas.is_empty()
                 {
                     return;
@@ -903,8 +900,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
         let filter = filter.clone();
         let collections = Arc::clone(&collections);
         move |sc: &SyncScope, delivery: &Delivery<'_, dyn SyncOptimisticSettlement>| {
-            let prev = applying_remote.swap(true, Ordering::AcqRel);
-            let _guard = DropGuard::new(prev, |p| applying_remote.store(p, Ordering::Release));
+            let _applying = applying_remote.enter();
             let synced = |key: &str| filter.as_ref().is_none_or(|f| f(key));
             let state = || {
                 delivery
@@ -1144,9 +1140,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                 } => {
                     let mut committed = false;
                     held.guard(|| {
-                        let prev = applying_remote.swap(true, Ordering::AcqRel);
-                        let _guard =
-                            DropGuard::new(prev, |p| applying_remote.store(p, Ordering::Release));
+                        let _applying = applying_remote.enter();
                         sc.batch(|| {
                             let mut filtered = state.clone();
                             if let Some(f) = &filter {

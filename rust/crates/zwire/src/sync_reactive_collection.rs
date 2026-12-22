@@ -731,6 +731,10 @@ where
     Cmp: Fn(&T, &T) -> Ordering + Send + Sync + 'static,
     Flt: ItemFilter<T> + Send + Sync + 'static,
 {
+    fn tracks_origin(&self) -> bool {
+        true
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,
