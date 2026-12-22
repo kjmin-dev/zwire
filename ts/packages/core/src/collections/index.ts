@@ -1656,12 +1656,15 @@ export function createTransactionalCollection<T, K = number>(
   }
 
   function baseEntry(id: K): OverlayEntry<T> {
-    return base.has(id) ? (base.get(id) as T) : TOMBSTONE;
+    const row = base.get(id);
+    return row !== undefined || base.has(id) ? (row as T) : TOMBSTONE;
   }
 
-  function lookup(id: K, ...deltas: readonly ReadonlyMap<K, OverlayEntry<T>>[]): OverlayEntry<T> {
-    for (const d of deltas) if (d.has(id)) return d.get(id)!;
-    return baseEntry(id);
+  type Delta = ReadonlyMap<K, OverlayEntry<T>>;
+
+  function lookup(id: K, first: Delta, second?: Delta, third?: Delta): OverlayEntry<T> {
+    if (first.size > 0 && first.has(id)) return first.get(id)!;
+    return second === undefined ? baseEntry(id) : lookup(id, second, third);
   }
 
   /** The row as the caller sees it. */
@@ -1693,17 +1696,15 @@ export function createTransactionalCollection<T, K = number>(
     plan: (
       look: (id: K) => OverlayEntry<T>,
       put: (id: K, entry: OverlayEntry<T>) => void,
-      deltas: readonly ReadonlyMap<K, OverlayEntry<T>>[],
+      deltas: readonly Delta[],
     ) => void,
   ): boolean {
-    const collect = (
-      ...deltas: readonly ReadonlyMap<K, OverlayEntry<T>>[]
-    ): ReadonlyMap<K, OverlayEntry<T>> => {
+    const collect = (upper: Delta, lower: Delta = EMPTY_DELTA): Delta => {
       const edits = new Map<K, OverlayEntry<T>>();
       plan(
-        (id) => lookup(id, edits, ...deltas),
+        (id) => lookup(id, edits, upper, lower),
         (id, entry) => edits.set(id, entry),
-        deltas,
+        [upper, lower],
       );
       return edits;
     };
