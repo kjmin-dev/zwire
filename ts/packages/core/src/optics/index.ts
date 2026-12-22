@@ -19,6 +19,7 @@ import type {
   ComputedOptions,
   EqualityFn,
   ReactiveScope,
+  Unsubscribe,
   WritableSignal,
 } from '../core/types.ts';
 
@@ -124,14 +125,45 @@ const UNSET = /* @__PURE__ */ Symbol();
 const FOCUS_CACHE = /* @__PURE__ */ new WeakMap<WritableSignal<any>, FocusCacheRoot>();
 const MAX_FOCUS_CACHE = 256;
 
+interface IdleTimer {
+  id: ReturnType<typeof setTimeout>;
+  /** Used since the timer started: expire one more ttl later instead. */
+  hit: boolean;
+}
+
 function clearTimer<K, V>(m: AtomMapImpl<K, V>, key: K): void {
   const tm = m._tm;
-  if (tm === undefined) return;
-  const id = tm.get(key);
-  if (id !== undefined) {
-    clearTimeout(id);
-    tm.delete(key);
-  }
+  const t = tm?.get(key);
+  if (t === undefined) return;
+  clearTimeout(t.id);
+  tm!.delete(key);
+  if (tm!.size === 0) m._un!();
+}
+
+function touch<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
+  if ((atom.flags & F_WATCHING) !== 0) return;
+  const t = m._tm?.get(key);
+  if (t !== undefined) t.hit = true;
+  else startTimer(m, key, atom);
+}
+
+function startTimer<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
+  clearTimer(m, key);
+  const tm = (m._tm ??= new Map());
+  // Only pending timers need the scope: a map without them is garbage once dropped.
+  if (tm.size === 0) m._un = registerScopeCleanup(m._sc, () => m.clear());
+  const id = setTimeout(() => {
+    clearTimer(m, key);
+    if (t.hit || atom._ext?.intents?.length) {
+      startTimer(m, key, atom);
+      return;
+    }
+    tryEvict(m, key, atom);
+    enforceMaxEntries(m, UNSET);
+  }, m._tl);
+  (id as { unref?: () => void }).unref?.();
+  const t: IdleTimer = { id, hit: false };
+  tm.set(key, t);
 }
 
 function evictEntry<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
@@ -184,21 +216,13 @@ function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
       if (ev !== 'none') tryEvict(m, key, atom);
       enforceMaxEntries(m, UNSET);
     };
-    if (ev !== 'none' && m._tl > 0) {
+    if (m._tl > 0) {
       opts.onWatched = () => {
-        if (m._m.get(key) !== atom) return;
-        clearTimer(m, key);
+        if (m._m.get(key) === atom) clearTimer(m, key);
       };
       opts.onUnwatched = () => {
         if (m._m.get(key) !== atom) return;
-        clearTimer(m, key);
-        const id = setTimeout(() => {
-          if (m._m.get(key) !== atom) return;
-          m._tm?.delete(key);
-          onIdle();
-        }, m._tl);
-        (id as { unref?: () => void }).unref?.();
-        (m._tm ??= new Map()).set(key, id);
+        startTimer(m, key, atom);
         enforceMaxEntries(m, UNSET);
       };
     } else {
@@ -220,7 +244,9 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   declare _mx: number;
   declare _m: Map<K, AtomNode<V>>;
   declare _in: Map<K, V> | undefined;
-  declare _tm: Map<K, ReturnType<typeof setTimeout>> | undefined;
+  declare _tm: Map<K, IdleTimer> | undefined;
+  /** Unregisters the scope cleanup held while timers are pending. */
+  declare _un: Unsubscribe | undefined;
   declare _lk: K | typeof UNSET;
   declare _la: AtomNode<V> | undefined;
 
@@ -229,18 +255,14 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
     this._fn = fn;
     this._ev = opts?.eviction ?? 'unchanged';
     this._eq = opts?.equals;
-    this._tl = opts?.ttl !== undefined && opts.ttl > 0 ? opts.ttl : 0;
+    this._tl = this._ev !== 'none' && opts?.ttl !== undefined && opts.ttl > 0 ? opts.ttl : 0;
     this._mx = opts?.maxEntries ?? 0;
     this._m = new Map();
     this._in = undefined;
     this._tm = undefined;
+    this._un = undefined;
     this._lk = UNSET;
     this._la = undefined;
-    if (this._tl > 0) {
-      registerScopeCleanup(sc, () => {
-        this.clear();
-      });
-    }
   }
 
   get size(): number {
@@ -249,19 +271,19 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
 
   get(key: K): Atom<V> {
     if (this._la !== undefined && Object.is(this._lk, key)) {
-      if (this._tl > 0) clearTimer(this, key);
+      if (this._tl > 0) touch(this, key, this._la);
       return this._la;
     }
     let atom = this._m.get(key);
     if (atom === undefined) {
       atom = createMapEntry(this, key);
     } else {
-      if (this._tl > 0) clearTimer(this, key);
       if (this._mx > 0) {
         this._m.delete(key);
         this._m.set(key, atom);
       }
     }
+    if (this._tl > 0) touch(this, key, atom);
     this._lk = key;
     this._la = atom;
     return atom;
@@ -296,11 +318,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   }
 
   clear(): void {
-    const tm = this._tm;
-    if (tm !== undefined) {
-      for (const id of tm.values()) clearTimeout(id);
-      tm.clear();
-    }
+    if (this._tm !== undefined) for (const key of this._tm.keys()) clearTimer(this, key);
     this._m.clear();
     this._in?.clear();
     this._lk = UNSET;

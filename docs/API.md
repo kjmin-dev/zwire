@@ -241,7 +241,7 @@ TypeScript-specific fine-grained keyed atom maps and type-safe subscribable lens
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `set`, `delete`, `clear`, `keys`, `size`) with automatic unwatched-key eviction (`eviction: 'unchanged' \| 'unwatched' \| 'none'`, `ttl`, `maxEntries` LRU eviction). |
+| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `set`, `delete`, `clear`, `keys`, `size`) with automatic unwatched-key eviction (`eviction: 'unchanged' \| 'unwatched' \| 'none'`, `ttl`, `maxEntries` LRU eviction). With `ttl`, eviction of a key nobody watches waits until it has not been used through `get` or `set` for `ttl` to `2 * ttl` milliseconds; this includes keys that were never watched. |
 | `focus` | `focus<T extends object, const P extends DeepPath<T>>(root: WritableSignal<T>, ...path: P): Atom<DeepValue<T, P>>` | Recursive type-safe subscribable lens composable with `OptimisticLayer`, `Draft`, and `SyncBridge`. Handles arrays via immutable `Array.prototype.with`, null-prototype objects, and `__proto__` keys safely. |
 
 ---
