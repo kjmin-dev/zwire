@@ -8,7 +8,7 @@
 
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -16,16 +16,18 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::hash::BuildHasher;
+use core::mem::DropGuard;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::hash::RandomState;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
+use zwire_core::internal::{SyncOutbox, change_writer, with_sync_change_origin};
 use zwire_core::{ErrorSource, SyncCleanupFn, SyncHookGuard, SyncScope};
 
 use crate::collection::{
-    CollectionPatch, CollectionWireDelta, SyncCollectionBridgeTarget, coalesce_collection_deltas,
+    CollectionPatch, CollectionWireDelta, SyncCollectionBridgeTarget, local_patches,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
 use crate::session::{HeartbeatStatus, ReplayLog, WireSessionRole, WireSessionState};
@@ -37,6 +39,7 @@ use crate::sync_bridge::{
     PatchOp, PatchOrigin, PendingLocalPatch, StatePatch, diff_object_into_pending,
     materialize_pending_patches,
 };
+use crate::sync_collection::{DeltaBatch, UnsentDeltas, flush_after_batch};
 use crate::threaded::{
     ApplyingThreads, apply_remote_sync_state_patches, sync_dehydrate, sync_delete_keyed,
     sync_encode_committed, sync_hydrate,
@@ -284,14 +287,19 @@ type SyncSessionShared = SessionState<dyn SyncOptimisticSettlement>;
 
 #[derive(Default)]
 struct SyncSessionPending {
-    states: HashMap<ThreadId, BTreeMap<String, PendingLocalPatch>>,
-    collections: HashMap<ThreadId, BTreeMap<String, Vec<CollectionWireDelta>>>,
+    states: HashMap<ThreadId, StateBatch>,
+    collections: UnsentDeltas,
+    /// Local writes taken for sending, but not recorded as sent yet.
+    outgoing: VecDeque<Arc<StateBatch>>,
 }
+
+type StateBatch = BTreeMap<String, PendingLocalPatch>;
 
 impl SyncSessionPending {
     /// Values written locally, on any thread, whose patches are not sent yet.
     fn unsent(&self) -> BTreeMap<String, Unsent> {
-        unsent(self.states.values().flatten())
+        let outgoing = self.outgoing.iter().map(|states| &**states);
+        unsent(self.states.values().chain(outgoing).flatten())
     }
 }
 
@@ -309,7 +317,7 @@ pub struct SyncWireSession {
     mk_tx_id: Arc<dyn Fn() -> String + Send + Sync>,
     pending: Arc<Mutex<SyncSessionPending>>,
     token: u64,
-    flush_fn: Arc<dyn Fn() + Send + Sync>,
+    flush_fn: Arc<dyn Fn(ThreadId) + Send + Sync>,
     disposed: Arc<AtomicBool>,
     observer: SyncHookGuard,
     col_cleanups: Vec<SyncCleanupFn>,
@@ -361,13 +369,7 @@ impl SyncWireSession {
     pub fn pending_count(&self) -> usize {
         let p = lock(&self.pending);
         let state_count: usize = p.states.values().map(BTreeMap::len).sum();
-        let col_count: usize = p
-            .collections
-            .values()
-            .flat_map(BTreeMap::values)
-            .map(Vec::len)
-            .sum();
-        state_count + col_count
+        state_count + p.collections.len()
     }
 
     /// Initiates a v5 `hello` handshake, optionally requesting immediate resume from `after_seq`.
@@ -484,8 +486,8 @@ impl SyncWireSession {
                 .or_default()
                 .insert(key.to_owned(), PendingLocalPatch::Delete);
         }
-        self.scope
-            .after_batch(self.token, Arc::clone(&self.flush_fn));
+        let writer = thread::current().id();
+        flush_after_batch(&self.scope, self.token, writer, &self.flush_fn);
     }
 
     /// Binds a [`SyncOptimisticSettlement`] handler to `tx_id` so incoming `ack`/`nack` settles
@@ -620,7 +622,7 @@ impl SyncWireSession {
     /// Immediately flushes all pending local state and collection deltas queued by the current thread.
     pub fn flush(&self) {
         if !self.disposed.load(Ordering::Acquire) {
-            (self.flush_fn)();
+            (self.flush_fn)(thread::current().id());
         }
     }
 
@@ -696,82 +698,65 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
     let disposed = Arc::new(AtomicBool::new(false));
     let applying_remote = Arc::new(ApplyingThreads::default());
     let token = scope.extension_token();
+    let origin = Arc::as_ptr(&disposed).addr();
 
-    let flush_fn: Arc<dyn Fn() + Send + Sync> = {
+    let flush_fn: Arc<dyn Fn(ThreadId) + Send + Sync> = {
         let disposed = Arc::clone(&disposed);
         let pending = Arc::clone(&pending);
         let shared = Arc::clone(&shared);
         let replay_log = replay_log.clone();
         let adapter = Arc::clone(&adapter);
         let mk_tx_id = Arc::clone(&mk_tx_id);
-        Arc::new(move || {
+        let outbox = SyncOutbox::<(Arc<StateBatch>, DeltaBatch)>::default();
+        Arc::new(move |writer| {
             if disposed.load(Ordering::Acquire) {
                 return;
             }
-            let tid = thread::current().id();
-            let (state_entries, col_entries) = {
+            {
                 let mut p = lock(&pending);
-                (
-                    p.states.remove(&tid).unwrap_or_default(),
-                    p.collections.remove(&tid).unwrap_or_default(),
-                )
-            };
-            if state_entries.is_empty() && col_entries.is_empty() {
-                return;
-            }
-            let tx_id = mk_tx_id();
-            let patches = materialize_pending_patches(state_entries, &tx_id);
-            let mut col_patches = Vec::new();
-            for (name, deltas) in col_entries {
-                for delta in coalesce_collection_deltas(&deltas) {
-                    match delta {
-                        CollectionWireDelta::Upsert { item, .. } => {
-                            col_patches.push(CollectionPatch::upsert(
-                                name.clone(),
-                                item,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Delete(id) => {
-                            col_patches.push(CollectionPatch::delete(
-                                name.clone(),
-                                id,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Clear => {
-                            col_patches.push(CollectionPatch::clear(
-                                name.clone(),
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                    }
+                let states = p.states.remove(&writer).unwrap_or_default();
+                let collections = p.collections.take(writer);
+                if states.is_empty() && collections.is_empty() {
+                    return;
                 }
+                let states = Arc::new(states);
+                p.outgoing.push_back(Arc::clone(&states));
+                outbox.push((states, collections));
             }
-            if patches.is_empty() && col_patches.is_empty() {
-                return;
-            }
-            lock(&shared).sent_local(&tx_id, &patches);
-            let frame = replay_log.as_ref().map_or_else(
-                || WireFrame::Patch {
-                    tx_id: tx_id.clone(),
-                    seq: None,
-                    patches: patches.clone(),
-                    collections: col_patches.clone(),
-                    requires_ack: None,
-                },
-                |log| {
-                    lock(log).append_with_collections(
-                        tx_id.clone(),
-                        patches.clone(),
-                        col_patches.clone(),
-                    )
-                },
-            );
-            adapter.send(&frame);
+            outbox.drain(|(states, collections)| {
+                let taken = DropGuard::new(&pending, |pending| {
+                    let sent = lock(pending).outgoing.pop_front();
+                    drop(sent);
+                });
+                if disposed.load(Ordering::Acquire) {
+                    return;
+                }
+                let tx_id = mk_tx_id();
+                let patches = materialize_pending_patches((*states).clone(), &tx_id);
+                let col_patches = local_patches(collections, &tx_id);
+                if patches.is_empty() && col_patches.is_empty() {
+                    return;
+                }
+                lock(&shared).sent_local(&tx_id, &patches);
+                drop(taken);
+                let frame = replay_log.as_ref().map_or_else(
+                    || WireFrame::Patch {
+                        tx_id: tx_id.clone(),
+                        seq: None,
+                        patches: patches.clone(),
+                        collections: col_patches.clone(),
+                        requires_ack: None,
+                    },
+                    |log| {
+                        lock(log).append_with_collections(
+                            tx_id.clone(),
+                            patches.clone(),
+                            col_patches.clone(),
+                        )
+                    },
+                );
+                adapter.send(&frame);
+            });
         })
     };
 
@@ -817,7 +802,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                 }
             };
             if queued {
-                sc.after_batch(token, Arc::clone(&flush_fn));
+                flush_after_batch(&sc, token, thread::current().id(), &flush_fn);
             }
         })
     };
@@ -832,33 +817,26 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
         let flush_fn = Arc::clone(&flush_fn);
         let col_name = name.clone();
         let tracks_origin = target.tracks_origin();
-        let cleanup =
-            target.subscribe_changes(Arc::new(move |deltas: &[CollectionWireDelta]| {
-                if disposed.load(Ordering::Acquire)
-                    || (!tracks_origin && applying_remote.is_current())
-                    || deltas.is_empty()
-                {
-                    return;
-                }
-                let Some(sc) = weak_sc.upgrade() else {
-                    return;
-                };
-                if let Some(f) = &filter
-                    && !f(&col_name)
-                {
-                    return;
-                }
-                {
-                    let mut p = lock(&pending);
-                    p.collections
-                        .entry(thread::current().id())
-                        .or_default()
-                        .entry(col_name.clone())
-                        .or_default()
-                        .extend_from_slice(deltas);
-                }
-                sc.after_batch(token, Arc::clone(&flush_fn));
-            }));
+        let listener = Arc::new(move |deltas: &[CollectionWireDelta]| {
+            if disposed.load(Ordering::Acquire)
+                || (!tracks_origin && applying_remote.is_current())
+                || deltas.is_empty()
+            {
+                return;
+            }
+            let Some(sc) = weak_sc.upgrade() else {
+                return;
+            };
+            if let Some(f) = &filter
+                && !f(&col_name)
+            {
+                return;
+            }
+            let writer = change_writer();
+            lock(&pending).collections.push(writer, &col_name, deltas);
+            flush_after_batch(&sc, token, writer, &flush_fn);
+        });
+        let cleanup = with_sync_change_origin(origin, || target.subscribe_changes(listener));
         col_cleanups.push(cleanup);
     }
 
@@ -916,7 +894,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                 .filter(|c| synced(&c.collection))
             {
                 if let Some(target) = collections.get(&cp.collection)
-                    && let Err(err) = target.apply_patch(cp)
+                    && let Err(err) = with_sync_change_origin(origin, || target.apply_patch(cp))
                 {
                     sc.report_extension_error(
                         &format!(
@@ -1154,7 +1132,9 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                                     continue;
                                 }
                                 if let Some(target) = collections.get(name)
-                                    && let Err(err) = target.replace_snapshot(rows)
+                                    && let Err(err) = with_sync_change_origin(origin, || {
+                                        target.replace_snapshot(rows)
+                                    })
                                 {
                                     sc.report_extension_error(
                                         &format!(

@@ -18,6 +18,7 @@ pub struct CallbackPanics {
 
 impl CallbackPanics {
     /// Runs `f`, keeping its panic payload if no earlier callback panicked.
+    #[inline]
     pub fn run(&mut self, f: impl FnOnce()) {
         core::cfg_select! {
             feature = "std" => {
@@ -32,6 +33,7 @@ impl CallbackPanics {
     /// Resumes the first panic, unless the thread is already unwinding: a second panic would
     /// abort the process and mask the original failure.
     #[cfg(feature = "std")]
+    #[inline]
     pub fn finish(self) {
         if let Some(payload) = self.first
             && !thread::panicking()

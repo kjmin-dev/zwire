@@ -416,6 +416,7 @@ impl SyncBridgeOptions {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum PendingLocalPatch {
     Set(WireValue),
     Delete,

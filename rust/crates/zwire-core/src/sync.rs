@@ -16,12 +16,13 @@ use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
 use std::thread::{self, ThreadId};
 
+use crate::callbacks::run_callback;
 use crate::flags::{
     F_ATOM_INIT, F_CHECK_MASK, F_COMP_INIT, F_DIRTY, F_DISPOSED, F_ERROR, F_EXTERNAL, F_HAS_HOOKS,
     F_HAS_VALUE, F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED, F_UNWATCHED, F_USER_EFFECT,
     F_WATCHING,
 };
-use crate::panics::CallbackPanics;
+use crate::panics::{CallbackPanics, run_contained};
 use crate::types::{
     CoreError, ErrorSource, GraphNodeInfo, GraphNodeKind, GraphNodeState, NodeId, OwnerId,
     ScopeMode, WatchOptions,
@@ -196,10 +197,6 @@ type SyncErrorCallback = Arc<dyn Fn(&str, ErrorSource) + Send + Sync>;
 
 /// Optional thread-safe cleanup closure returned from `on_watched` or [`SyncScope::effect`].
 pub type SyncCleanupFn = Box<dyn FnOnce() + Send + Sync>;
-
-fn run_sync_unwatch_callback(cb: impl FnOnce()) {
-    drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(cb)));
-}
 
 /// Configuration options for creating a [`SyncAtom<T>`] via [`SyncScope::atom_with`] or
 /// [`SyncScope::atom_with_eq`].
@@ -1305,23 +1302,25 @@ impl SyncScopeInner {
 
 impl Drop for SyncScopeInner {
     fn drop(&mut self) {
+        let mut panics = CallbackPanics::default();
         let mut owners = core::mem::take(&mut self.owners);
         while let Some(slot) = owners.pop() {
             if let Some(mut owner) = slot.owner {
                 while let Some(mut sub) = owner.subs.pop() {
-                    run_sync_unwatch_callback(|| sub.unsubscribe());
+                    panics.run(|| sub.unsubscribe());
                 }
                 while let Some(cleanup) = owner.cleanups.pop() {
-                    run_sync_unwatch_callback(cleanup);
+                    panics.run(cleanup);
                 }
             }
         }
         let hooks = core::mem::take(&mut self.hooks);
         for (_, entry) in hooks {
             for cleanup in entry.cleanups {
-                run_sync_unwatch_callback(cleanup);
+                panics.run(cleanup);
             }
         }
+        panics.finish();
     }
 }
 
@@ -2545,7 +2544,7 @@ impl SyncScope {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
                     if let Some(c) = pending {
-                        run_sync_unwatch_callback(c);
+                        run_contained(c);
                     }
                 },
             );
@@ -2573,7 +2572,7 @@ impl SyncScope {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             if let Some(c) = pending {
-                run_sync_unwatch_callback(c);
+                run_contained(c);
             }
         }))
     }
@@ -2735,7 +2734,7 @@ impl SyncScope {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(c) = pending {
-                    run_sync_unwatch_callback(c);
+                    run_contained(c);
                 }
             }))
         };
@@ -2849,7 +2848,7 @@ impl SyncScope {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(c) = pending {
-                    run_sync_unwatch_callback(c);
+                    run_contained(c);
                 }
             }))
         };
@@ -3317,11 +3316,11 @@ impl SyncScope {
             ));
         });
         for cleanup in dispose_cleanups.into_iter().rev() {
-            run_sync_unwatch_callback(cleanup);
+            panics.run(cleanup);
         }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
-                run_sync_unwatch_callback(cleanup);
+                panics.run(cleanup);
             }
         }
         panics.finish();
@@ -3402,7 +3401,7 @@ impl SyncScope {
             }
         };
         if run_now {
-            run_sync_unwatch_callback(cleanup);
+            run_contained(cleanup);
         }
     }
 
@@ -3431,47 +3430,39 @@ impl SyncScope {
         };
 
         self.batch(|| {
+            let mut panics = CallbackPanics::default();
             let mut children = children;
             while let Some(child) = children.pop() {
-                self.dispose_owner(child);
+                panics.run(|| self.dispose_owner(child));
             }
-
-            let (subs, cleanups, nodes) = {
-                let mut inner = self.lock();
-                let sid = inner.scope_id;
-                let Some(slot) = inner.owners.get_mut(owner.index as usize) else {
-                    return;
-                };
-                if owner.scope_id != sid || slot.generation != owner.generation {
-                    return;
+            if let Some(mut retired) = self.retire_owner(owner) {
+                while let Some(mut sub) = retired.subs.pop() {
+                    panics.run(|| sub.unsubscribe());
                 }
-                let retired = slot.owner.take();
-                slot.generation = slot.generation.wrapping_add(1).max(1);
-                inner.free_owners.push(owner.index);
-                match retired {
-                    Some(o) => (o.subs, o.cleanups, o.nodes),
-                    None => return,
+                while let Some(cleanup) = retired.cleanups.pop() {
+                    panics.run(cleanup);
                 }
-            };
-
-            let drain_all =
-                |(s, c, n): &mut (Vec<SyncSubscription>, Vec<SyncCleanupFn>, Vec<NodeId>)| {
-                    while let Some(mut sub) = s.pop() {
-                        run_sync_unwatch_callback(|| sub.unsubscribe());
-                    }
-                    while let Some(cleanup) = c.pop() {
-                        run_sync_unwatch_callback(cleanup);
-                    }
-                    while let Some(nid) = n.pop() {
-                        let _ = self.dispose_id(nid);
-                    }
-                };
-            let mut guard = DropGuard::new((subs, cleanups, nodes), |mut items| {
-                drain_all(&mut items);
-            });
-            drain_all(&mut guard);
-            drop(DropGuard::dismiss(guard));
+                while let Some(id) = retired.nodes.pop() {
+                    panics.run(|| {
+                        let _ = self.dispose_id(id);
+                    });
+                }
+            }
+            panics.finish();
         });
+    }
+
+    fn retire_owner(&self, owner: OwnerId) -> Option<SyncOwnerNode> {
+        let mut inner = self.lock();
+        let sid = inner.scope_id;
+        let slot = inner.owners.get_mut(owner.index as usize)?;
+        if owner.scope_id != sid || slot.generation != owner.generation {
+            return None;
+        }
+        let retired = slot.owner.take();
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        inner.free_owners.push(owner.index);
+        retired
     }
 
     /// Returns the number of currently live nodes (atoms + computeds + active effects) in the
@@ -3497,6 +3488,7 @@ impl SyncScope {
     }
 
     fn fire_pending_hooks(&self, pending: Vec<(NodeId, bool)>) {
+        let mut panics = CallbackPanics::default();
         for (dep, is_watched) in pending {
             if is_watched {
                 let cbs: Vec<SyncWatchedCallback> = {
@@ -3532,13 +3524,14 @@ impl SyncScope {
                     }
                 };
                 for c in cleanups {
-                    run_sync_unwatch_callback(c);
+                    panics.run(c);
                 }
                 for u in unwatched {
-                    run_sync_unwatch_callback(|| u());
+                    panics.run(|| u());
                 }
             }
         }
+        panics.finish();
     }
 
     fn notify_error(&self, msg: &str, source: ErrorSource) {
@@ -4276,7 +4269,7 @@ impl SyncScope {
         let mut first_panic: Option<Box<dyn Any + Send>> = None;
         loop {
             let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                self.drain_once(&phase, &count);
+                run_callback(|| self.drain_once(&phase, &count));
             }));
             if let Err(payload) = res {
                 let source = phase.replace(ErrorSource::Effect);
@@ -4304,7 +4297,7 @@ impl SyncScope {
                 drop(inner);
                 let _ = DropGuard::dismiss(guard);
                 for observer in observers {
-                    observer(count.get());
+                    run_callback(|| observer(count.get()));
                 }
                 break;
             }

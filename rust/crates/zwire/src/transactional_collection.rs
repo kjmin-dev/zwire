@@ -5,249 +5,132 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use core::fmt;
-use core::mem::DropGuard;
 
-use zwire_collections::Collection;
 use zwire_core::internal::{
-    CallbackPanics, alloc_token, get_committed_val, has_active_draft, is_capturing_writes,
-    schedule_flush_hook, set_draft_commit,
+    CallbackPanics, alloc_token, change_origin, get_committed_val, has_active_draft,
+    is_capturing_writes, set_draft_commit,
 };
 use zwire_core::{Atom, CleanupFn, Computed, Scope};
-use zwire_tx::OptimisticLayer;
+use zwire_tx::{OptimisticLayer, on_settled};
 
 use crate::CollectionChange;
-use crate::change_feed::{ChangeFeed, LOCAL, Origin};
+use crate::change_feed::ChangeFeed;
+use crate::row_log::{Commit, Index, Policy, Rows, State};
 
 type DynIdFn<T, K> = Rc<dyn Fn(&T) -> K>;
 type DynCmpFn<T> = Rc<dyn Fn(&T, &T) -> Ordering>;
 type DynFltFn<T> = Rc<dyn Fn(&T) -> bool>;
-type BaseCol<T, K> = Collection<
-    T,
-    K,
-    Box<dyn Fn(&T) -> K>,
-    Box<dyn Fn(&T, &T) -> Ordering>,
-    Box<dyn Fn(&T) -> bool>,
->;
-
-/// Row edits by key. `None` deletes the row.
-type Edits<T, K> = BTreeMap<K, Option<T>>;
-
-/// Value of the overlay atom. The committed value never holds edits: `rev` names the state of
-/// the base index it belongs to. Optimistic layers and drafts add their edits on top.
-#[derive(Clone, PartialEq)]
-struct OverlayState<T, K: Ord> {
-    rev: u64,
-    cleared: bool,
-    edits: Edits<T, K>,
-    /// The part of `edits` a draft made itself, which is all that its commit applies.
-    staged: Option<(bool, Edits<T, K>)>,
+struct LocalCommit<T, K: Ord> {
+    origin: usize,
+    rows: RefCell<Option<Rows<T, K>>>,
 }
 
-impl<T, K: Ord> OverlayState<T, K> {
-    const fn committed(rev: u64) -> Self {
-        Self {
-            rev,
-            cleared: false,
-            edits: BTreeMap::new(),
-            staged: None,
-        }
+impl<T, K: Ord> Commit<T, K> for Rc<LocalCommit<T, K>> {
+    fn read<R>(&self, read: impl FnOnce(&Rows<T, K>) -> R) -> Option<R> {
+        self.rows.borrow().as_ref().map(read)
+    }
+
+    fn take(&self) -> Option<Rows<T, K>> {
+        self.rows.take()
     }
 }
 
-/// How to take one committed edit back out of the base index.
-struct Undo<T, K> {
-    rev: u64,
-    prev_rev: u64,
-    cleared: Vec<T>,
-    rows: Vec<(K, Option<T>)>,
-    origin: Origin,
-    changes: Vec<CollectionChange<T, K>>,
-}
+type LocalState<T, K> = State<T, K, Rc<LocalCommit<T, K>>>;
+type LocalIndex<T, K> =
+    Index<T, K, Box<dyn Fn(&T) -> K>, Box<dyn Fn(&T, &T) -> Ordering>, Box<dyn Fn(&T) -> bool>>;
 
-struct BaseIndex<T: 'static, K: Ord + 'static> {
-    col: BaseCol<T, K>,
-    /// Revision of the rows in `col`.
-    rev: u64,
-    /// Highest revision ever assigned. Revisions of rolled back edits are not reused.
-    last_rev: u64,
-    /// `col` is ahead of the overlay atom, which is being written right now.
-    in_flight: bool,
-    /// Edits an enclosing atomic write can still roll back, oldest first.
-    journal: Vec<Undo<T, K>>,
-}
-
-impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> BaseIndex<T, K> {
-    /// Applies `edits` and journals how to undo them. Returns the new revision.
-    fn apply(&mut self, cleared: bool, edits: Edits<T, K>, track: bool, origin: Origin) -> u64 {
-        let mut undo = Undo {
-            rev: self.last_rev + 1,
-            prev_rev: self.rev,
-            cleared: Vec::new(),
-            rows: Vec::with_capacity(edits.len()),
-            origin,
-            changes: Vec::new(),
-        };
-        if cleared && !self.col.is_empty() {
-            undo.cleared.extend(self.col.take_all());
-            if track {
-                undo.changes.push(CollectionChange::Clear);
-            }
-        }
-        for (id, row) in edits {
-            let previous = if let Some(row) = row {
-                if track && self.col.get(&id) != Some(&row) {
-                    undo.changes.push(CollectionChange::Upsert(row.clone()));
-                }
-                self.col.replace(row)
-            } else {
-                let Some(removed) = self.col.delete(&id) else {
-                    continue;
-                };
-                if track {
-                    undo.changes.push(CollectionChange::Delete(id.clone()));
-                }
-                Some(removed)
-            };
-            undo.rows.push((id, previous));
-        }
-        self.rev = undo.rev;
-        self.last_rev = undo.rev;
-        self.in_flight = true;
-        self.journal.push(undo);
-        self.rev
-    }
-
-    /// Rolls back every journaled edit newer than `rev`. Returns the discarded rows.
-    fn roll_back_to(&mut self, rev: u64) -> Vec<T> {
-        let mut discarded = Vec::new();
-        while let Some(undo) = self.journal.pop_if(|undo| undo.rev > rev) {
-            for (id, previous) in undo.rows.into_iter().rev() {
-                discarded.extend(match previous {
-                    Some(row) => self.col.replace(row),
-                    None => self.col.delete(&id),
-                });
-            }
-            if !undo.cleared.is_empty() {
-                self.col.upsert_many(undo.cleared);
-            }
-            discarded.extend(undo.changes.into_iter().filter_map(|change| match change {
-                CollectionChange::Upsert(row) => Some(row),
-                CollectionChange::Delete(_) | CollectionChange::Clear => None,
-            }));
-            self.rev = undo.prev_rev;
-        }
-        discarded
-    }
-}
-
-/// Committed rows and the change feed, shared by every handle, signal, and hook.
+/// State shared by every handle, signal, and hook of a collection.
 struct Shared<T: 'static, K: Ord + 'static> {
-    base: RefCell<BaseIndex<T, K>>,
-    overlay: Atom<OverlayState<T, K>>,
+    index: RefCell<LocalIndex<T, K>>,
+    overlay: Atom<LocalState<T, K>>,
     feed: Rc<ChangeFeed<CollectionChange<T, K>>>,
-    flush_token: u64,
+    /// Highest revision ever used. A rolled back commit does not free its revision.
+    last_rev: Cell<u64>,
+    token: u64,
 }
 
 impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
-    /// Rolls the base index back if an atomic write that edited it has failed since.
-    fn reconcile(&self, scope: &Scope) {
-        let Ok(committed) = get_committed_val(scope, self.overlay.id()) else {
-            return;
-        };
-        let Some(committed) = committed.downcast_ref::<OverlayState<T, K>>() else {
-            return;
-        };
-        let rev = {
-            let base = self.base.borrow();
-            if base.rev == committed.rev && !base.in_flight {
-                return;
-            }
-            base.rev
-        };
-        let mut base = self.base.borrow_mut();
-        if rev == committed.rev {
-            base.in_flight = false;
-        } else if !base.in_flight {
-            let discarded = base.roll_back_to(committed.rev);
-            drop(base);
-            drop(discarded);
-        }
+    /// Runs `read` with the committed state, unless the scope is disposed.
+    fn with_committed<R>(
+        &self,
+        scope: &Scope,
+        read: impl FnOnce(&LocalState<T, K>) -> R,
+    ) -> Option<R> {
+        let state = get_committed_val(scope, self.overlay.id()).ok()?;
+        state.downcast_ref().map(read)
     }
 
-    fn row(&self, id: &K) -> Option<T> {
-        self.base.borrow().col.get(id).cloned()
-    }
-
-    /// Applies `edits` to the base index and commits the matching overlay state with `write`.
-    ///
-    /// The index changes first so that optimistic layers rebase over the new rows. It follows
-    /// the overlay atom back if `write` fails or an enclosing atomic write rolls back.
+    /// Commits `rows` by passing the next state to `write`, and delivers the change unless an
+    /// enclosing atomic write can still roll it back.
     fn commit(
         self: &Rc<Self>,
         scope: &Scope,
-        cleared: bool,
-        edits: Edits<T, K>,
-        write: impl FnOnce(OverlayState<T, K>),
+        rows: Rows<T, K>,
+        write: impl FnOnce(LocalState<T, K>),
     ) {
-        let track = self.feed.is_active();
-        let origin = self.feed.origin();
-        let rev = self.base.borrow_mut().apply(cleared, edits, track, origin);
-        let landed = Cell::new(false);
-        let mut panics = CallbackPanics::default();
-        panics.run(|| {
-            let _landed = DropGuard::new(self, |this| this.base.borrow_mut().in_flight = false);
-            self.feed
-                .with_origin(LOCAL, || write(OverlayState::committed(rev)));
-            landed.set(true);
+        let commit = Rc::new(LocalCommit {
+            origin: change_origin(scope),
+            rows: RefCell::new(Some(rows)),
         });
-        if !landed.get() {
-            // `write` may have failed before it reached the overlay atom.
-            self.reconcile(scope);
+        self.last_rev.update(|rev| rev + 1);
+        let next = self
+            .with_committed(scope, |state| {
+                let absorbed = self.index.borrow().absorbed;
+                state.committed_with(absorbed, self.last_rev.get(), &[commit])
+            })
+            .unwrap_or_default();
+        let mut panics = CallbackPanics::default();
+        // The batch makes signals wait until the index has absorbed the rows.
+        panics.run(|| {
+            scope.batch(|| {
+                write(next);
+                self.absorb(scope);
+            });
+        });
+        if !is_capturing_writes(scope) {
+            panics.run(|| self.feed.drain());
         }
-        panics.run(|| self.settle(scope));
         panics.finish();
     }
 
-    /// Delivers journaled changes once no enclosing atomic write can roll them back.
-    fn settle(self: &Rc<Self>, scope: &Scope) {
+    /// Moves committed rows into the index once they can no longer be rolled back.
+    fn absorb(self: &Rc<Self>, scope: &Scope) {
         if is_capturing_writes(scope) {
             let this = Rc::clone(self);
             let weak = scope.downgrade();
-            schedule_flush_hook(
-                scope,
-                self.flush_token,
-                Rc::new(move || {
-                    if let Some(scope) = weak.upgrade() {
-                        this.reconcile(&scope);
-                        this.settle(&scope);
-                    }
-                }),
-            );
+            on_settled(scope, self.token, move || {
+                if let Some(scope) = weak.upgrade() {
+                    this.absorb(&scope);
+                    this.feed.drain();
+                }
+            });
             return;
         }
-        let mut settled = core::mem::take(&mut self.base.borrow_mut().journal);
-        for undo in &mut settled {
-            self.feed
-                .push_from(undo.origin, core::mem::take(&mut undo.changes));
-        }
-        drop(settled);
-        self.feed.drain();
+        let mut removed = Vec::new();
+        self.with_committed(scope, |state| {
+            self.index.borrow_mut().absorb(
+                state,
+                self.feed.is_active(),
+                &mut removed,
+                |commit, changes| self.feed.push_from(commit.origin, changes),
+            );
+        });
     }
 }
 
 /// A detached edit of a keyed collection. Updating an item's key replaces any displaced row.
 pub struct RowEdit<'a, T, K: Ord> {
-    base_lookup: &'a dyn Fn(&K) -> Option<T>,
-    cleared: &'a mut bool,
-    edits: &'a mut Edits<T, K>,
+    /// Reads a row this edit has not touched.
+    lookup: &'a dyn Fn(&K) -> Option<T>,
+    rows: &'a mut Rows<T, K>,
     get_id: &'a dyn Fn(&T) -> K,
 }
 
 impl<T, K: Ord> fmt::Debug for RowEdit<'_, T, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RowEdit")
-            .field("edits", &self.edits.len())
-            .field("cleared", &self.cleared)
+            .field("edits", &self.rows.edits.len())
+            .field("cleared", &self.rows.cleared)
             .finish_non_exhaustive()
     }
 }
@@ -255,19 +138,16 @@ impl<T, K: Ord> fmt::Debug for RowEdit<'_, T, K> {
 impl<T: Clone, K: Clone + Ord> RowEdit<'_, T, K> {
     /// Reads a row within this edit, returning a cloned copy if present.
     pub fn get(&self, id: &K) -> Option<T> {
-        if let Some(entry) = self.edits.get(id) {
-            return entry.clone();
-        }
-        if *self.cleared {
-            return None;
-        }
-        (self.base_lookup)(id)
+        self.rows
+            .row(id)
+            .cloned()
+            .unwrap_or_else(|| (self.lookup)(id))
     }
 
     /// Inserts or replaces a row.
     pub fn upsert(&mut self, item: T) {
         let key = (self.get_id)(&item);
-        self.edits.insert(key, Some(item));
+        self.rows.edits.insert(key, Some(item));
     }
 
     /// Updates the row, returning `false` when it was absent at replay time.
@@ -278,9 +158,9 @@ impl<T: Clone, K: Clone + Ord> RowEdit<'_, T, K> {
         let next = change(&prev);
         let next_id = (self.get_id)(&next);
         if &next_id != id {
-            self.edits.insert(id.clone(), None);
+            self.rows.edits.insert(id.clone(), None);
         }
-        self.edits.insert(next_id, Some(next));
+        self.rows.edits.insert(next_id, Some(next));
         true
     }
 
@@ -288,15 +168,21 @@ impl<T: Clone, K: Clone + Ord> RowEdit<'_, T, K> {
     pub fn delete(&mut self, id: &K) -> Option<T> {
         let prev = self.get(id);
         if prev.is_some() {
-            self.edits.insert(id.clone(), None);
+            self.rows.edits.insert(id.clone(), None);
         }
         prev
     }
 
     /// Clears all rows within this edit.
     pub fn clear(&mut self) {
-        *self.cleared = true;
-        self.edits.clear();
+        self.rows.cleared = true;
+        self.rows.edits.clear();
+    }
+
+    /// Removes a row without reading it.
+    #[cfg(feature = "protocol")]
+    fn remove(&mut self, id: K) {
+        self.rows.edits.insert(id, None);
     }
 }
 
@@ -328,123 +214,15 @@ impl<T: 'static, K: Ord + 'static> Clone for TransactionalCollection<T, K> {
 impl<T, K: Clone + Ord> fmt::Debug for TransactionalCollection<T, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("TransactionalCollection");
-        if let Ok(base) = self.shared.base.try_borrow() {
-            s.field("base_len", &base.col.len())
-                .field("base_rev", &base.rev);
+        if let Ok(index) = self.shared.index.try_borrow() {
+            s.field("base_len", &index.col.len())
+                .field("base_rev", &index.absorbed);
         } else {
             s.field("state", &"<borrowed>");
         }
         s.field("overlay", &self.shared.overlay.id())
             .finish_non_exhaustive()
     }
-}
-
-fn read_effective_row<T: Clone + 'static, K: Clone + Ord + 'static>(
-    base: &BaseIndex<T, K>,
-    ov: &OverlayState<T, K>,
-    id: &K,
-) -> Option<T> {
-    if let Some(entry) = ov.edits.get(id) {
-        return entry.clone();
-    }
-    if ov.cleared {
-        return None;
-    }
-    base.col.get(id).cloned()
-}
-
-fn compute_effective_len<T: Clone + 'static, K: Clone + Ord + 'static>(
-    base: &BaseIndex<T, K>,
-    ov: &OverlayState<T, K>,
-) -> usize {
-    if ov.cleared {
-        return ov.edits.values().filter(|v| v.is_some()).count();
-    }
-    if ov.edits.is_empty() {
-        return base.col.len();
-    }
-    let mut len = base.col.len();
-    for (k, v) in &ov.edits {
-        let existed = base.col.contains_key(k);
-        match (existed, v.is_some()) {
-            (false, true) => len += 1,
-            (true, false) => len = len.saturating_sub(1),
-            _ => {}
-        }
-    }
-    len
-}
-
-fn compute_effective_indexed_len<T: Clone + 'static, K: Clone + Ord + 'static>(
-    base: &BaseIndex<T, K>,
-    ov: &OverlayState<T, K>,
-    filter: &dyn Fn(&T) -> bool,
-) -> usize {
-    if ov.cleared {
-        return ov
-            .edits
-            .values()
-            .filter(|v| v.as_ref().is_some_and(filter))
-            .count();
-    }
-    if ov.edits.is_empty() {
-        return base.col.indexed_len();
-    }
-    let mut len = base.col.indexed_len();
-    for (k, v) in &ov.edits {
-        let was_indexed = base.col.get(k).is_some_and(filter);
-        let now_indexed = v.as_ref().is_some_and(filter);
-        match (was_indexed, now_indexed) {
-            (false, true) => len += 1,
-            (true, false) => len = len.saturating_sub(1),
-            _ => {}
-        }
-    }
-    len
-}
-
-fn compute_effective_range<T: Clone + 'static, K: Clone + Ord + 'static>(
-    base: &BaseIndex<T, K>,
-    ov: &OverlayState<T, K>,
-    get_id: &dyn Fn(&T) -> K,
-    compare: &dyn Fn(&T, &T) -> Ordering,
-    filter: &dyn Fn(&T) -> bool,
-    offset: usize,
-    limit: usize,
-) -> Vec<T> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    if ov.edits.is_empty() && !ov.cleared {
-        return if offset == 0 {
-            base.col.top_k(limit)
-        } else {
-            base.col.range(offset, limit).into_iter().cloned().collect()
-        };
-    }
-    let mut rows: Vec<(K, T)> = Vec::new();
-    if !ov.cleared {
-        for item in base.col.iter_sorted() {
-            let key = get_id(item);
-            if !ov.edits.contains_key(&key) {
-                rows.push((key, item.clone()));
-            }
-        }
-    }
-    for (k, v) in &ov.edits {
-        if let Some(item) = v
-            && filter(item)
-        {
-            rows.push((k.clone(), item.clone()));
-        }
-    }
-    rows.sort_unstable_by(|(ka, a), (kb, b)| compare(a, b).then_with(|| ka.cmp(kb)));
-    let start = offset.min(rows.len());
-    let end = start.saturating_add(limit).min(rows.len());
-    rows[start..end]
-        .iter()
-        .map(|(_, item)| item.clone())
-        .collect()
 }
 
 impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalCollection<T, K> {
@@ -480,21 +258,14 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
             let f = Rc::clone(&filter);
             Box::new(move |t| f(t))
         };
-        let col = Collection::with_filter(id_box, cmp_box, flt_box);
-        let overlay = scope.atom(OverlayState::<T, K>::committed(0));
         Self {
             scope: scope.clone(),
             shared: Rc::new(Shared {
-                base: RefCell::new(BaseIndex {
-                    col,
-                    rev: 0,
-                    last_rev: 0,
-                    in_flight: false,
-                    journal: Vec::new(),
-                }),
-                overlay,
-                feed: ChangeFeed::new(),
-                flush_token: alloc_token(scope),
+                index: RefCell::new(Index::new(id_box, cmp_box, flt_box)),
+                overlay: scope.atom(State::default()),
+                feed: ChangeFeed::new(scope),
+                last_rev: Cell::new(0),
+                token: alloc_token(scope),
             }),
             get_id,
             compare,
@@ -506,39 +277,40 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     ///
     /// Every listener sees changes in commit order: a write made while a change is being
     /// delivered is queued behind it. A panicking listener does not stop the others. Edits made
-    /// by a settlement or a draft commit are delivered when the enclosing batch ends, and not at
-    /// all if the settlement fails.
+    /// in a settlement are delivered once the outermost one has succeeded, and not at all if it
+    /// fails.
     pub fn subscribe_changes(
         &self,
         listener: impl Fn(&[CollectionChange<T, K>]) + 'static,
     ) -> CleanupFn {
-        let token = alloc_token(&self.scope);
-        self.shared.feed.subscribe(token, LOCAL, Rc::new(listener))
+        self.shared.feed.subscribe(&self.scope, listener)
     }
 
-    /// Reads the overlay visible in the current transaction context over the committed rows.
-    fn read<R>(&self, read: impl FnOnce(&BaseIndex<T, K>, &OverlayState<T, K>) -> R) -> R {
-        self.shared.reconcile(&self.scope);
-        self.scope.with(self.shared.overlay, |ov| {
-            read(&self.shared.base.borrow(), ov)
+    /// Reads the rows visible in the current transaction context.
+    fn read<R>(&self, read: impl FnOnce(&LocalIndex<T, K>, &Rows<T, K>) -> R) -> R {
+        self.scope.with(self.shared.overlay, |state| {
+            let index = self.shared.index.borrow();
+            read(&index, &state.view(index.absorbed, &mut Vec::new()))
         })
     }
 
     /// Derives a signal from the same view as [`Self::read`].
     fn derive<R: PartialEq + 'static>(
         &self,
-        read: impl Fn(&BaseIndex<T, K>, &OverlayState<T, K>) -> R + 'static,
+        read: impl Fn(&LocalIndex<T, K>, &Rows<T, K>) -> R + 'static,
     ) -> Computed<R> {
         let shared = Rc::clone(&self.shared);
         self.scope.computed(move |cx| {
-            shared.reconcile(cx.scope());
-            cx.with(shared.overlay, |ov| read(&shared.base.borrow(), ov))
+            cx.with(shared.overlay, |state| {
+                let index = shared.index.borrow();
+                read(&index, &state.view(index.absorbed, &mut Vec::new()))
+            })
         })
     }
 
     /// Reads a row, including filtered rows, from the current transaction context.
     pub fn get(&self, id: &K) -> Option<T> {
-        self.read(|base, ov| read_effective_row(base, ov, id))
+        self.read(|index, view| index.row(view, id))
     }
 
     /// Returns `true` if `id` exists in the current transaction context.
@@ -548,7 +320,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
 
     /// Total number of rows in the current transaction context.
     pub fn len(&self) -> usize {
-        self.read(compute_effective_len)
+        self.read(LocalIndex::len)
     }
 
     /// Returns `true` when there are no rows in the current transaction context.
@@ -558,7 +330,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
 
     /// Number of indexed (filter-passing) rows in the current transaction context.
     pub fn indexed_len(&self) -> usize {
-        self.read(|base, ov| compute_effective_indexed_len(base, ov, &*self.filter))
+        self.read(|index, view| index.indexed_len(view, &*self.filter))
     }
 
     /// Returns a snapshot of the top `k` sorted rows.
@@ -568,17 +340,12 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
 
     /// Returns a snapshot of a sorted window.
     pub fn get_range(&self, offset: usize, limit: usize) -> Vec<T> {
-        self.read(|base, ov| {
-            compute_effective_range(
-                base,
-                ov,
-                &*self.get_id,
-                &*self.compare,
-                &*self.filter,
-                offset,
-                limit,
-            )
-        })
+        let policy = Policy {
+            get_id: &*self.get_id,
+            compare: &*self.compare,
+            filter: &*self.filter,
+        };
+        self.read(|index, view| index.range(view, &policy, offset, limit))
     }
 
     /// Tracks the top `k` sorted rows, including optimistic and draft changes.
@@ -591,30 +358,35 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
         let get_id = Rc::clone(&self.get_id);
         let compare = Rc::clone(&self.compare);
         let filter = Rc::clone(&self.filter);
-        self.derive(move |base, ov| {
-            compute_effective_range(base, ov, &*get_id, &*compare, &*filter, offset, limit)
+        self.derive(move |index, view| {
+            let policy = Policy {
+                get_id: &*get_id,
+                compare: &*compare,
+                filter: &*filter,
+            };
+            index.range(view, &policy, offset, limit)
         })
     }
 
     /// Reactive signal tracking one row by key (`Option<T>`).
     pub fn get_signal(&self, id: K) -> Computed<Option<T>> {
-        self.derive(move |base, ov| read_effective_row(base, ov, &id))
+        self.derive(move |index, view| index.row(view, &id))
     }
 
     /// Reactive signal tracking whether `id` exists.
     pub fn has_signal(&self, id: K) -> Computed<bool> {
-        self.derive(move |base, ov| read_effective_row(base, ov, &id).is_some())
+        self.derive(move |index, view| index.row(view, &id).is_some())
     }
 
     /// Reactive signal tracking total row count.
     pub fn len_signal(&self) -> Computed<usize> {
-        self.derive(compute_effective_len)
+        self.derive(LocalIndex::len)
     }
 
     /// Reactive signal tracking indexed (filter-passing) row count.
     pub fn indexed_len_signal(&self) -> Computed<usize> {
         let filter = Rc::clone(&self.filter);
-        self.derive(move |base, ov| compute_effective_indexed_len(base, ov, &*filter))
+        self.derive(move |index, view| index.indexed_len(view, &*filter))
     }
 
     /// Derives a reactive aggregate value over all indexed rows.
@@ -658,23 +430,22 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
 
     /// Applies a batch of row changes to the committed or active draft snapshot.
     pub fn edit(&self, edit: impl FnOnce(&mut RowEdit<'_, T, K>)) {
-        self.shared.reconcile(&self.scope);
         if has_active_draft(&self.scope) {
             self.stage(edit);
             return;
         }
-
-        let mut cleared = false;
-        let mut edits = BTreeMap::new();
+        let shared = &self.shared;
+        let mut rows = Rows::default();
         edit(&mut RowEdit {
-            base_lookup: &|id| self.shared.row(id),
-            cleared: &mut cleared,
-            edits: &mut edits,
+            lookup: &|id| {
+                let read = |state: &_| shared.index.borrow().committed_row(state, id);
+                shared.with_committed(&self.scope, read).flatten()
+            },
+            rows: &mut rows,
             get_id: &*self.get_id,
         });
-        let overlay = self.shared.overlay;
-        self.shared.commit(&self.scope, cleared, edits, |next| {
-            self.scope.set(overlay, next);
+        shared.commit(&self.scope, rows, |next| {
+            self.scope.set(shared.overlay, next);
         });
     }
 
@@ -687,36 +458,31 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
             shared.overlay.id(),
             Rc::new(move |scope, value, write| {
                 let staged = value
-                    .downcast_ref::<OverlayState<T, K>>()
-                    .and_then(|ov| ov.staged.clone());
-                let (Some(shared), Some((cleared, edits))) = (weak.upgrade(), staged) else {
-                    write(Rc::clone(value));
-                    return;
-                };
-                shared.reconcile(scope);
-                shared.commit(scope, cleared, edits, |next| write(Rc::new(next)));
+                    .downcast_ref::<LocalState<T, K>>()
+                    .and_then(|state| state.staged.clone());
+                match (weak.upgrade(), staged) {
+                    (Some(shared), Some(rows)) => {
+                        shared.commit(scope, rows, |next| write(Rc::new(next)));
+                    }
+                    _ => write(Rc::clone(value)),
+                }
             }),
         );
-        self.scope.update(shared.overlay, |ov| {
-            let (mut cleared, mut edits) = ov.staged.clone().unwrap_or_default();
+        self.scope.update(shared.overlay, |state| {
+            let mut own = Rows::default();
             edit(&mut RowEdit {
-                base_lookup: &|id| read_effective_row(&shared.base.borrow(), ov, id),
-                cleared: &mut cleared,
-                edits: &mut edits,
+                lookup: &|id| {
+                    let index = shared.index.borrow();
+                    let row = state.rows.row(id).cloned();
+                    row.unwrap_or_else(|| index.committed_row(state, id))
+                },
+                rows: &mut own,
                 get_id: &*self.get_id,
             });
-            let mut visible = if cleared {
-                BTreeMap::new()
-            } else {
-                ov.edits.clone()
-            };
-            visible.extend(edits.iter().map(|(id, row)| (id.clone(), row.clone())));
-            OverlayState {
-                rev: ov.rev,
-                cleared: cleared || ov.cleared,
-                edits: visible,
-                staged: Some((cleared, edits)),
-            }
+            let mut next = state.clone();
+            drop(next.rows.apply(own.clone()));
+            drop(next.staged.get_or_insert_default().apply(own));
+            next
         });
     }
 
@@ -728,12 +494,11 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     ) {
         let shared = Rc::clone(&self.shared);
         let get_id = Rc::clone(&self.get_id);
-        layer.update(self.shared.overlay, move |ov| {
-            let mut next = ov.clone();
+        layer.update(self.shared.overlay, move |state| {
+            let mut next = state.clone();
             edit(&mut RowEdit {
-                base_lookup: &|id| shared.row(id),
-                cleared: &mut next.cleared,
-                edits: &mut next.edits,
+                lookup: &|id| shared.index.borrow().committed_row(state, id),
+                rows: &mut next.rows,
                 get_id: &*get_id,
             });
             next
@@ -741,8 +506,6 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     }
 }
 
-#[cfg(feature = "protocol")]
-use crate::change_feed::origin_of;
 #[cfg(feature = "protocol")]
 impl<T, K> zwire_protocol::CollectionBridgeTarget for TransactionalCollection<T, K>
 where
@@ -757,34 +520,30 @@ where
         &self,
         patch: &zwire_protocol::CollectionPatch,
     ) -> Result<(), zwire_protocol::WireError> {
-        self.shared
-            .feed
-            .with_origin(origin_of(self), || match patch.op {
-                zwire_protocol::CollectionPatchOp::Upsert => {
-                    let wire = patch
-                        .item
-                        .as_ref()
-                        .ok_or(zwire_protocol::WireError::MissingField("item"))?;
-                    let item = T::from_wire(wire)?;
-                    self.edit(|e| e.upsert(item));
-                    Ok(())
-                }
-                zwire_protocol::CollectionPatchOp::Delete => {
-                    let wire = patch
-                        .id
-                        .as_ref()
-                        .ok_or(zwire_protocol::WireError::MissingField("id"))?;
-                    let id = K::from_wire(wire)?;
-                    self.edit(|e| {
-                        e.delete(&id);
-                    });
-                    Ok(())
-                }
-                zwire_protocol::CollectionPatchOp::Clear => {
-                    self.clear();
-                    Ok(())
-                }
-            })
+        match patch.op {
+            zwire_protocol::CollectionPatchOp::Upsert => {
+                let wire = patch
+                    .item
+                    .as_ref()
+                    .ok_or(zwire_protocol::WireError::MissingField("item"))?;
+                let item = T::from_wire(wire)?;
+                self.edit(|e| e.upsert(item));
+                Ok(())
+            }
+            zwire_protocol::CollectionPatchOp::Delete => {
+                let wire = patch
+                    .id
+                    .as_ref()
+                    .ok_or(zwire_protocol::WireError::MissingField("id"))?;
+                let id = K::from_wire(wire)?;
+                self.edit(|e| e.remove(id));
+                Ok(())
+            }
+            zwire_protocol::CollectionPatchOp::Clear => {
+                self.clear();
+                Ok(())
+            }
+        }
     }
 
     fn subscribe_changes(
@@ -792,11 +551,9 @@ where
         listener: Rc<dyn Fn(&[zwire_protocol::CollectionWireDelta])>,
     ) -> CleanupFn {
         let get_id = Rc::clone(&self.get_id);
-        let token = alloc_token(&self.scope);
-        self.shared.feed.subscribe(
-            token,
-            origin_of(self),
-            Rc::new(move |changes: &[CollectionChange<T, K>]| {
+        self.shared
+            .feed
+            .subscribe(&self.scope, move |changes: &[CollectionChange<T, K>]| {
                 let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
                     .iter()
                     .map(|c| match c {
@@ -813,8 +570,7 @@ where
                     })
                     .collect();
                 listener(&wire_deltas);
-            }),
-        )
+            })
     }
 
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
@@ -832,13 +588,11 @@ where
         for row in rows {
             decoded.push(T::from_wire(row)?);
         }
-        self.shared.feed.with_origin(origin_of(self), || {
-            self.edit(|e| {
-                e.clear();
-                for item in decoded {
-                    e.upsert(item);
-                }
-            });
+        self.edit(|e| {
+            e.clear();
+            for item in decoded {
+                e.upsert(item);
+            }
         });
         Ok(())
     }
@@ -852,22 +606,42 @@ mod sync_tx_collection {
     use alloc::vec::Vec;
     use core::cmp::Ordering;
     use core::fmt;
-    use core::mem::DropGuard;
-    use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 
-    use zwire_collections::Collection;
+    use zwire_core::internal::{CallbackPanics, SyncVal};
     use zwire_core::{SyncAtom, SyncCleanupFn, SyncComputed, SyncScope};
-    use zwire_tx::{SyncOptimisticLayer, on_settled, settlement_stack};
+    use zwire_tx::{SyncOptimisticLayer, SyncStagedWrite, SyncStages};
 
-    use super::{Edits, OverlayState, RowEdit};
+    use super::RowEdit;
     use crate::CollectionChange;
-    use crate::change_feed::{LOCAL, Origin, SyncChangeFeed};
+    use crate::change_feed::{Changes, Source, SyncChangeFeed};
+    use crate::row_log::{Commit, Index, Policy, Rows, State};
 
     type SyncIdFn<T, K> = Arc<dyn Fn(&T) -> K + Send + Sync>;
     type SyncCmpFn<T> = Arc<dyn Fn(&T, &T) -> Ordering + Send + Sync>;
     type SyncFltFn<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
-    type SyncBaseCol<T, K> = Collection<
+
+    struct SyncCommit<T, K: Ord> {
+        source: Source,
+        rows: Mutex<Option<Rows<T, K>>>,
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl<T, K: Ord> Commit<T, K> for Arc<SyncCommit<T, K>> {
+        fn read<R>(&self, read: impl FnOnce(&Rows<T, K>) -> R) -> Option<R> {
+            lock(&self.rows).as_ref().map(read)
+        }
+
+        fn take(&self) -> Option<Rows<T, K>> {
+            lock(&self.rows).take()
+        }
+    }
+
+    type SyncState<T, K> = State<T, K, Arc<SyncCommit<T, K>>>;
+    type SyncIndex<T, K> = Index<
         T,
         K,
         Box<dyn Fn(&T) -> K + Send + Sync>,
@@ -875,113 +649,192 @@ mod sync_tx_collection {
         Box<dyn Fn(&T) -> bool + Send + Sync>,
     >;
 
-    struct SyncBaseIndex<T: Send + Sync + 'static, K: Ord + Send + Sync + 'static> {
-        col: SyncBaseCol<T, K>,
-        rev: u64,
-    }
-
-    /// Edits made while a settlement is being staged, applied when it publishes.
-    struct Staged<T, K: Ord> {
-        settlement: u64,
-        cleared: bool,
-        edits: Edits<T, K>,
-        origin: Origin,
-    }
-
     struct Shared<T: Send + Sync + 'static, K: Ord + Send + Sync + 'static> {
-        base: RwLock<SyncBaseIndex<T, K>>,
-        overlay: SyncAtom<OverlayState<T, K>>,
-        feed: Arc<SyncChangeFeed<CollectionChange<T, K>, Vec<CollectionChange<T, K>>>>,
-        staged: Mutex<Vec<Staged<T, K>>>,
-        /// Length of `staged`, so that reads outside a settlement skip the lookup.
-        staging: AtomicUsize,
+        index: RwLock<SyncIndex<T, K>>,
+        overlay: SyncAtom<SyncState<T, K>>,
+        feed: Arc<SyncChangeFeed<CollectionChange<T, K>, Changes<CollectionChange<T, K>>>>,
+        stages: Arc<SyncStages>,
     }
 
     impl<T: Clone + PartialEq + Send + Sync + 'static, K: Clone + Ord + Send + Sync + 'static>
         Shared<T, K>
     {
-        fn base(&self) -> RwLockReadGuard<'_, SyncBaseIndex<T, K>> {
-            self.base.read().unwrap_or_else(PoisonError::into_inner)
+        fn index(&self) -> RwLockReadGuard<'_, SyncIndex<T, K>> {
+            self.index.read().unwrap_or_else(PoisonError::into_inner)
         }
 
-        fn staged(&self) -> MutexGuard<'_, Vec<Staged<T, K>>> {
-            self.staged.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        fn take_staged(&self, settlement: u64) -> Option<Staged<T, K>> {
-            let mut staged = self.staged();
-            let at = staged.iter().position(|s| s.settlement == settlement)?;
-            self.staging.fetch_sub(1, AtomicOrdering::SeqCst);
-            Some(staged.swap_remove(at))
-        }
-
-        /// Adds the edits staged by the current thread's settlements to `ov`.
-        fn with_staged(
+        /// Runs `read` on the rows of `state`, plus those staged by the current settlement.
+        fn read<R>(
             &self,
-            scope: &SyncScope,
-            ov: &OverlayState<T, K>,
-        ) -> Option<OverlayState<T, K>> {
-            if self.staging.load(AtomicOrdering::SeqCst) == 0 {
-                return None;
+            state: &SyncState<T, K>,
+            staged: Option<&StagedRows<T, K>>,
+            read: impl FnOnce(&SyncIndex<T, K>, &Rows<T, K>) -> R,
+        ) -> R {
+            // Cloned rows are declared before the guard, so they are dropped after it.
+            let mut displaced = Vec::new();
+            let mut view;
+            let index = self.index();
+            view = state.view(index.absorbed, &mut displaced);
+            if let Some(staged) = staged {
+                staged.overlay(view.to_mut(), &mut displaced);
             }
-            let settlements = settlement_stack(scope);
-            let mut view: Option<OverlayState<T, K>> = None;
-            for settlement in settlements {
-                let own = self
-                    .staged()
-                    .iter()
-                    .find(|s| s.settlement == settlement)
-                    .map(|s| (s.cleared, s.edits.clone()));
-                if let Some((cleared, edits)) = own {
-                    let view = view.get_or_insert_with(|| ov.clone());
-                    if cleared {
-                        view.cleared = true;
-                        view.edits.clear();
-                    }
-                    view.edits.extend(edits);
-                }
-            }
-            view
+            read(&index, &view)
         }
 
-        /// Commits `edits` to the rows, then to the overlay atom, and delivers the changes.
-        fn commit(&self, scope: &SyncScope, origin: Origin, cleared: bool, edits: Edits<T, K>) {
-            // Rows that leave the index are dropped after the lock is released.
-            let mut removed = Vec::new();
-            let rev = {
-                let mut base = self.base.write().unwrap_or_else(PoisonError::into_inner);
-                let track = self.feed.is_active();
-                let mut changes = Vec::new();
-                if cleared && !base.col.is_empty() {
-                    removed.extend(base.col.take_all());
-                    if track {
-                        changes.push(CollectionChange::Clear);
-                    }
-                }
-                for (id, row) in edits {
-                    if let Some(row) = row {
-                        if track && base.col.get(&id) != Some(&row) {
-                            changes.push(CollectionChange::Upsert(row.clone()));
-                        }
-                        removed.extend(base.col.replace(row));
-                    } else if let Some(row) = base.col.delete(&id) {
-                        removed.push(row);
-                        if track {
-                            changes.push(CollectionChange::Delete(id));
-                        }
-                    }
-                }
-                if !changes.is_empty() {
-                    self.feed.push(origin, changes);
-                }
-                base.rev += 1;
-                base.rev
+        fn committed_row(&self, scope: &SyncScope, id: &K) -> Option<T> {
+            let snapshot = scope.atom_snapshot(self.overlay.id()).ok()?;
+            let state: &SyncState<T, K> = snapshot.committed().downcast_ref()?;
+            self.index().committed_row(state, id)
+        }
+
+        /// The state that appends `commits` to `committed`.
+        fn next(&self, committed: &SyncVal, commits: &[Arc<SyncCommit<T, K>>]) -> Option<SyncVal> {
+            let state: &SyncState<T, K> = committed.downcast_ref()?;
+            let absorbed = self.index().absorbed;
+            Some(Arc::new(state.committed_with(absorbed, 0, commits)))
+        }
+
+        /// Moves the commits of a published state into the index and queues their changes.
+        /// Every state lists all commits that are not in the index yet, so the order in which
+        /// writers get here does not matter.
+        fn absorb(&self, published: &SyncVal) {
+            let Some(state) = published.downcast_ref::<SyncState<T, K>>() else {
+                return;
             };
-            drop(removed);
-            self.feed.deliver_after(
-                || scope.set(self.overlay, OverlayState::committed(rev)),
-                |changes| changes,
-            );
+            let mut removed = Vec::new();
+            let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
+            let track = self.feed.is_active();
+            index.absorb(state, track, &mut removed, |commit, changes| {
+                self.feed.push(commit.source, changes);
+            });
+            drop(index);
+        }
+
+        fn commit(&self, scope: &SyncScope, rows: Rows<T, K>) {
+            let commit = Arc::new(SyncCommit {
+                source: Source::current(),
+                rows: Mutex::new(Some(rows)),
+            });
+            let mut installed = false;
+            let mut panics = CallbackPanics::default();
+            panics.run(|| {
+                while !installed {
+                    let Ok(snapshot) = scope.atom_snapshot(self.overlay.id()) else {
+                        return;
+                    };
+                    let next = self.next(snapshot.committed(), core::slice::from_ref(&commit));
+                    let Some(next) = next else { return };
+                    let Ok(change) = snapshot.with_base(Arc::clone(&next)) else {
+                        return;
+                    };
+                    let published = scope.publish_atoms_with(
+                        core::slice::from_ref(&change),
+                        &[],
+                        false,
+                        || {
+                            installed = true;
+                            self.absorb(&next);
+                        },
+                    );
+                    if published.is_err() {
+                        return;
+                    }
+                }
+            });
+            if installed && self.feed.is_active() {
+                panics.run(|| self.feed.drain(|changes| changes));
+            }
+            panics.finish();
+        }
+    }
+
+    /// Edits made by a settlement that has not published yet.
+    struct StagedRows<T: Send + Sync + 'static, K: Ord + Send + Sync + 'static> {
+        shared: Arc<Shared<T, K>>,
+        log: Mutex<StagedLog<T, K>>,
+    }
+
+    struct StagedLog<T, K: Ord> {
+        /// Committed rows the edits depend on.
+        reads: BTreeMap<K, Option<T>>,
+        /// One commit for each run of edits from the same source.
+        commits: Vec<Arc<SyncCommit<T, K>>>,
+    }
+
+    impl<T: Clone + PartialEq + Send + Sync + 'static, K: Clone + Ord + Send + Sync + 'static>
+        StagedRows<T, K>
+    {
+        fn overlay(&self, view: &mut Rows<T, K>, displaced: &mut Vec<Option<T>>) {
+            for commit in &lock(&self.log).commits {
+                if let Some(rows) = commit.read(Rows::clone) {
+                    displaced.extend(view.apply(rows));
+                }
+            }
+        }
+
+        /// Reads a row for an edit, whose outcome then depends on it.
+        fn row(&self, scope: &SyncScope, id: &K) -> Option<T> {
+            {
+                let log = lock(&self.log);
+                let staged = log.commits.iter().rev();
+                let mut staged =
+                    staged.filter_map(|c| c.read(|rows| rows.row(id).cloned()).flatten());
+                if let Some(row) = staged.next().or_else(|| log.reads.get(id).cloned()) {
+                    return row;
+                }
+            }
+            let row = self.shared.committed_row(scope, id);
+            let replaced = lock(&self.log).reads.insert(id.clone(), row.clone());
+            drop(replaced);
+            row
+        }
+
+        fn push(&self, rows: Rows<T, K>) {
+            let source = Source::current();
+            let mut log = lock(&self.log);
+            let last = log.commits.last().filter(|c| c.source == source);
+            let displaced = if let Some(last) = last {
+                lock(&last.rows).as_mut().map(|own| own.apply(rows))
+            } else {
+                log.commits.push(Arc::new(SyncCommit {
+                    source,
+                    rows: Mutex::new(Some(rows)),
+                }));
+                None
+            };
+            drop(log);
+            drop(displaced);
+        }
+    }
+
+    impl<T: Clone + PartialEq + Send + Sync + 'static, K: Clone + Ord + Send + Sync + 'static>
+        SyncStagedWrite for StagedRows<T, K>
+    {
+        fn merge(&self, committed: &SyncVal) -> Option<SyncVal> {
+            let reads = core::mem::take(&mut lock(&self.log).reads);
+            let state: &SyncState<T, K> = committed.downcast_ref()?;
+            let valid = reads.iter().all(|(id, read)| {
+                let row = self.shared.index().committed_row(state, id);
+                row == *read
+            });
+            let commits = {
+                let mut log = lock(&self.log);
+                log.reads = reads;
+                log.commits.clone()
+            };
+            if valid {
+                self.shared.next(committed, &commits)
+            } else {
+                None
+            }
+        }
+
+        fn installed(&self, value: &SyncVal) {
+            self.shared.absorb(value);
+        }
+
+        fn settled(&self) {
+            self.shared.feed.drain(|changes| changes);
         }
     }
 
@@ -1014,126 +867,15 @@ mod sync_tx_collection {
     {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let mut s = f.debug_struct("SyncTransactionalCollection");
-            if let Ok(base) = self.shared.base.try_read() {
-                s.field("base_len", &base.col.len())
-                    .field("base_rev", &base.rev);
+            if let Ok(index) = self.shared.index.try_read() {
+                s.field("base_len", &index.col.len())
+                    .field("base_rev", &index.absorbed);
             } else {
                 s.field("state", &"<locked>");
             }
             s.field("overlay", &self.shared.overlay.id())
                 .finish_non_exhaustive()
         }
-    }
-
-    fn read_row<T: Clone + Send + Sync + 'static, K: Clone + Ord + Send + Sync + 'static>(
-        base: &SyncBaseIndex<T, K>,
-        ov: &OverlayState<T, K>,
-        id: &K,
-    ) -> Option<T> {
-        if let Some(entry) = ov.edits.get(id) {
-            return entry.clone();
-        }
-        if ov.cleared {
-            return None;
-        }
-        base.col.get(id).cloned()
-    }
-
-    fn effective_len<T: Clone + Send + Sync + 'static, K: Clone + Ord + Send + Sync + 'static>(
-        base: &SyncBaseIndex<T, K>,
-        ov: &OverlayState<T, K>,
-    ) -> usize {
-        if ov.cleared {
-            return ov.edits.values().filter(|v| v.is_some()).count();
-        }
-        if ov.edits.is_empty() {
-            return base.col.len();
-        }
-        let mut len = base.col.len();
-        for (k, v) in &ov.edits {
-            let existed = base.col.contains_key(k);
-            match (existed, v.is_some()) {
-                (false, true) => len += 1,
-                (true, false) => len = len.saturating_sub(1),
-                _ => {}
-            }
-        }
-        len
-    }
-
-    fn effective_indexed_len<
-        T: Clone + Send + Sync + 'static,
-        K: Clone + Ord + Send + Sync + 'static,
-    >(
-        base: &SyncBaseIndex<T, K>,
-        ov: &OverlayState<T, K>,
-        filter: &dyn Fn(&T) -> bool,
-    ) -> usize {
-        if ov.cleared {
-            return ov
-                .edits
-                .values()
-                .filter(|v| v.as_ref().is_some_and(filter))
-                .count();
-        }
-        if ov.edits.is_empty() {
-            return base.col.indexed_len();
-        }
-        let mut len = base.col.indexed_len();
-        for (k, v) in &ov.edits {
-            let was_indexed = base.col.get(k).is_some_and(filter);
-            let now_indexed = v.as_ref().is_some_and(filter);
-            match (was_indexed, now_indexed) {
-                (false, true) => len += 1,
-                (true, false) => len = len.saturating_sub(1),
-                _ => {}
-            }
-        }
-        len
-    }
-
-    fn effective_range<T: Clone + Send + Sync + 'static, K: Clone + Ord + Send + Sync + 'static>(
-        base: &SyncBaseIndex<T, K>,
-        ov: &OverlayState<T, K>,
-        get_id: &dyn Fn(&T) -> K,
-        compare: &dyn Fn(&T, &T) -> Ordering,
-        filter: &dyn Fn(&T) -> bool,
-        offset: usize,
-        limit: usize,
-    ) -> Vec<T> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        if ov.edits.is_empty() && !ov.cleared {
-            return if offset == 0 {
-                base.col.top_k(limit)
-            } else {
-                base.col.range(offset, limit).into_iter().cloned().collect()
-            };
-        }
-        let mut rows: Vec<(K, T)> = Vec::new();
-        if !ov.cleared {
-            for item in base.col.iter_sorted() {
-                let key = get_id(item);
-                if !ov.edits.contains_key(&key) {
-                    rows.push((key, item.clone()));
-                }
-            }
-        }
-        for (k, v) in &ov.edits {
-            if let Some(item) = v
-                && filter(item)
-            {
-                rows.push((k.clone(), item.clone()));
-            }
-        }
-        rows.sort_unstable_by(|(ka, a), (kb, b)| compare(a, b).then_with(|| ka.cmp(kb)));
-        let start = offset.min(rows.len());
-        let end = start.saturating_add(limit).min(rows.len());
-        rows[start..end]
-            .iter()
-            .map(|(_, item)| item.clone())
-            .collect()
     }
 
     impl<T: Clone + PartialEq + Send + Sync + 'static, K: Clone + Ord + Send + Sync + 'static>
@@ -1171,16 +913,13 @@ mod sync_tx_collection {
                 let f = Arc::clone(&filter);
                 Box::new(move |t| f(t))
             };
-            let col = Collection::with_filter(id_box, cmp_box, flt_box);
-            let overlay = scope.atom(OverlayState::<T, K>::committed(0));
             Self {
                 scope: scope.clone(),
                 shared: Arc::new(Shared {
-                    base: RwLock::new(SyncBaseIndex { col, rev: 0 }),
-                    overlay,
+                    index: RwLock::new(Index::new(id_box, cmp_box, flt_box)),
+                    overlay: scope.atom(State::default()),
                     feed: SyncChangeFeed::new(),
-                    staged: Mutex::new(Vec::new()),
-                    staging: AtomicUsize::new(0),
+                    stages: SyncStages::of(scope),
                 }),
                 get_id,
                 compare,
@@ -1192,38 +931,44 @@ mod sync_tx_collection {
         ///
         /// Every listener sees changes in commit order, across threads as well: a change
         /// committed while another one is being delivered is queued behind it, and the thread
-        /// that is already delivering passes it on. A panicking listener does not stop the
-        /// others. Edits staged in a settlement are delivered only if it publishes.
+        /// that is already delivering passes it on. Once that thread has done its share, or too
+        /// many changes are waiting, the writer waits for its turn to deliver instead, so do not
+        /// hold a lock that a listener needs while writing. A panicking listener does not stop
+        /// the others. Edits staged in a settlement are delivered only if it publishes.
         pub fn subscribe_changes(
             &self,
             listener: impl Fn(&[CollectionChange<T, K>]) + Send + Sync + 'static,
         ) -> SyncCleanupFn {
-            let token = self.scope.extension_token();
-            self.shared.feed.subscribe(token, LOCAL, Arc::new(listener))
+            self.shared.feed.subscribe(&self.scope, listener)
         }
 
-        /// Reads the visible overlay over the committed rows. Inside a settlement this includes
-        /// the edits the current thread has staged.
-        fn read<R>(&self, read: impl FnOnce(&SyncBaseIndex<T, K>, &OverlayState<T, K>) -> R) -> R {
-            self.scope.with(self.shared.overlay, |ov| {
-                let staged = self.shared.with_staged(&self.scope, ov);
-                read(&self.shared.base(), staged.as_ref().unwrap_or(ov))
+        fn staged(&self) -> Option<Arc<StagedRows<T, K>>> {
+            let stage = self.shared.stages.current()?;
+            stage.get(self.shared.overlay.id())
+        }
+
+        /// Reads the visible rows. Inside a settlement they include what it has staged.
+        fn read<R>(&self, read: impl FnOnce(&SyncIndex<T, K>, &Rows<T, K>) -> R) -> R {
+            let staged = self.staged();
+            self.scope.with(self.shared.overlay, |state| {
+                self.shared.read(state, staged.as_deref(), read)
             })
         }
 
-        /// Derives a signal from the published view.
+        /// Derives a signal from the published rows.
         fn derive<R: PartialEq + Send + Sync + 'static>(
             &self,
-            read: impl Fn(&SyncBaseIndex<T, K>, &OverlayState<T, K>) -> R + Send + Sync + 'static,
+            read: impl Fn(&SyncIndex<T, K>, &Rows<T, K>) -> R + Send + Sync + 'static,
         ) -> SyncComputed<R> {
             let shared = Arc::clone(&self.shared);
-            self.scope
-                .computed(move |cx| cx.with(shared.overlay, |ov| read(&shared.base(), ov)))
+            self.scope.computed(move |cx| {
+                cx.with(shared.overlay, |state| shared.read(state, None, &read))
+            })
         }
 
         /// Reads a row from the current effective view.
         pub fn get(&self, id: &K) -> Option<T> {
-            self.read(|base, ov| read_row(base, ov, id))
+            self.read(|index, view| index.row(view, id))
         }
 
         /// Returns `true` if `id` exists in the current effective view.
@@ -1233,7 +978,7 @@ mod sync_tx_collection {
 
         /// Total number of rows in the current effective view.
         pub fn len(&self) -> usize {
-            self.read(effective_len)
+            self.read(SyncIndex::len)
         }
 
         /// Returns `true` if there are no rows in the current effective view.
@@ -1243,7 +988,7 @@ mod sync_tx_collection {
 
         /// Number of indexed (filter-passing) rows in the current effective view.
         pub fn indexed_len(&self) -> usize {
-            self.read(|base, ov| effective_indexed_len(base, ov, &*self.filter))
+            self.read(|index, view| index.indexed_len(view, &*self.filter))
         }
 
         /// Returns a snapshot of the top `k` sorted rows.
@@ -1253,17 +998,12 @@ mod sync_tx_collection {
 
         /// Returns a snapshot of a sorted window.
         pub fn get_range(&self, offset: usize, limit: usize) -> Vec<T> {
-            self.read(|base, ov| {
-                effective_range(
-                    base,
-                    ov,
-                    &*self.get_id,
-                    &*self.compare,
-                    &*self.filter,
-                    offset,
-                    limit,
-                )
-            })
+            let policy = Policy {
+                get_id: &*self.get_id,
+                compare: &*self.compare,
+                filter: &*self.filter,
+            };
+            self.read(|index, view| index.range(view, &policy, offset, limit))
         }
 
         /// Tracks the top `k` sorted rows, including optimistic overlays.
@@ -1276,30 +1016,35 @@ mod sync_tx_collection {
             let get_id = Arc::clone(&self.get_id);
             let compare = Arc::clone(&self.compare);
             let filter = Arc::clone(&self.filter);
-            self.derive(move |base, ov| {
-                effective_range(base, ov, &*get_id, &*compare, &*filter, offset, limit)
+            self.derive(move |index, view| {
+                let policy = Policy {
+                    get_id: &*get_id,
+                    compare: &*compare,
+                    filter: &*filter,
+                };
+                index.range(view, &policy, offset, limit)
             })
         }
 
         /// Reactive signal tracking one row by key.
         pub fn get_signal(&self, id: K) -> SyncComputed<Option<T>> {
-            self.derive(move |base, ov| read_row(base, ov, &id))
+            self.derive(move |index, view| index.row(view, &id))
         }
 
         /// Reactive signal tracking whether `id` exists.
         pub fn has_signal(&self, id: K) -> SyncComputed<bool> {
-            self.derive(move |base, ov| read_row(base, ov, &id).is_some())
+            self.derive(move |index, view| index.row(view, &id).is_some())
         }
 
         /// Reactive signal tracking total row count.
         pub fn len_signal(&self) -> SyncComputed<usize> {
-            self.derive(effective_len)
+            self.derive(SyncIndex::len)
         }
 
         /// Reactive signal tracking indexed (filter-passing) row count.
         pub fn indexed_len_signal(&self) -> SyncComputed<usize> {
             let filter = Arc::clone(&self.filter);
-            self.derive(move |base, ov| effective_indexed_len(base, ov, &*filter))
+            self.derive(move |index, view| index.indexed_len(view, &*filter))
         }
 
         /// Derives a reactive aggregate value over all indexed rows.
@@ -1348,59 +1093,33 @@ mod sync_tx_collection {
         ///
         /// Inside [`SyncOptimisticLayer::settle_with`] the edit is staged: this thread reads it
         /// through the collection's getters, and it commits together with the settlement or not
-        /// at all.
+        /// at all. If another thread meanwhile changes a row that [`RowEdit::get`],
+        /// [`RowEdit::update`], or [`RowEdit::delete`] has read, the settlement returns
+        /// [`StmConflict`](zwire_tx::DraftError::StmConflict). Effects and listeners that run
+        /// during the closure are not part of it, and their edits commit at once.
         pub fn edit(&self, edit: impl FnOnce(&mut RowEdit<'_, T, K>)) {
-            self.edit_from(LOCAL, edit);
-        }
-
-        fn edit_from(&self, origin: Origin, edit: impl FnOnce(&mut RowEdit<'_, T, K>)) {
             let shared = &self.shared;
-            let settlement = settlement_stack(&self.scope).last().copied();
-            let mut cleared = false;
-            let mut edits = BTreeMap::new();
-            let earlier = settlement.and_then(|token| {
-                let staged = shared.staged();
-                let own = staged.iter().find(|s| s.settlement == token)?;
-                Some((own.cleared, own.edits.clone()))
+            let staged = shared.stages.current().map(|stage| {
+                stage.get_or_stage(shared.overlay.id(), || StagedRows {
+                    shared: Arc::clone(shared),
+                    log: Mutex::new(StagedLog {
+                        reads: BTreeMap::new(),
+                        commits: Vec::new(),
+                    }),
+                })
             });
-            let first = earlier.is_none();
-            if let Some(earlier) = earlier {
-                (cleared, edits) = earlier;
-            }
+            let mut rows = Rows::default();
             edit(&mut RowEdit {
-                base_lookup: &|id| shared.base().col.get(id).cloned(),
-                cleared: &mut cleared,
-                edits: &mut edits,
+                lookup: &|id| match &staged {
+                    Some(staged) => staged.row(&self.scope, id),
+                    None => shared.committed_row(&self.scope, id),
+                },
+                rows: &mut rows,
                 get_id: &*self.get_id,
             });
-            let Some(settlement) = settlement else {
-                shared.commit(&self.scope, origin, cleared, edits);
-                return;
-            };
-            let replaced = if first {
-                None
-            } else {
-                shared.take_staged(settlement)
-            };
-            shared.staged().push(Staged {
-                settlement,
-                cleared,
-                edits,
-                origin,
-            });
-            shared.staging.fetch_add(1, AtomicOrdering::SeqCst);
-            drop(replaced);
-            if first {
-                let pending = DropGuard::new(Arc::clone(shared), move |shared| {
-                    drop(shared.take_staged(settlement));
-                });
-                let weak = self.scope.downgrade();
-                on_settled(&self.scope, move || {
-                    let staged = pending.take_staged(settlement);
-                    if let (Some(scope), Some(staged)) = (weak.upgrade(), staged) {
-                        pending.commit(&scope, staged.origin, staged.cleared, staged.edits);
-                    }
-                });
+            match staged {
+                Some(staged) => staged.push(rows),
+                None => shared.commit(&self.scope, rows),
             }
         }
 
@@ -1412,12 +1131,11 @@ mod sync_tx_collection {
         ) {
             let shared = Arc::clone(&self.shared);
             let get_id = Arc::clone(&self.get_id);
-            layer.update(self.shared.overlay, move |ov| {
-                let mut next = ov.clone();
+            layer.update(self.shared.overlay, move |state| {
+                let mut next = state.clone();
                 edit(&mut RowEdit {
-                    base_lookup: &|id| shared.base().col.get(id).cloned(),
-                    cleared: &mut next.cleared,
-                    edits: &mut next.edits,
+                    lookup: &|id| shared.index().committed_row(state, id),
+                    rows: &mut next.rows,
                     get_id: &*get_id,
                 });
                 next
@@ -1425,8 +1143,6 @@ mod sync_tx_collection {
         }
     }
 
-    #[cfg(feature = "protocol")]
-    use crate::change_feed::origin_of;
     #[cfg(feature = "protocol")]
     impl<T, K> zwire_protocol::SyncCollectionBridgeTarget for SyncTransactionalCollection<T, K>
     where
@@ -1448,7 +1164,7 @@ mod sync_tx_collection {
                         .as_ref()
                         .ok_or(zwire_protocol::WireError::MissingField("item"))?;
                     let item = T::from_wire(wire)?;
-                    self.edit_from(origin_of(self), |e| e.upsert(item));
+                    self.edit(|e| e.upsert(item));
                     Ok(())
                 }
                 zwire_protocol::CollectionPatchOp::Delete => {
@@ -1457,15 +1173,11 @@ mod sync_tx_collection {
                         .as_ref()
                         .ok_or(zwire_protocol::WireError::MissingField("id"))?;
                     let id = K::from_wire(wire)?;
-                    self.edit_from(origin_of(self), |e| {
-                        e.delete(&id);
-                    });
+                    self.edit(|e| e.remove(id));
                     Ok(())
                 }
                 zwire_protocol::CollectionPatchOp::Clear => {
-                    self.edit_from(origin_of(self), |e| {
-                        e.clear();
-                    });
+                    self.clear();
                     Ok(())
                 }
             }
@@ -1476,11 +1188,9 @@ mod sync_tx_collection {
             listener: Arc<dyn Fn(&[zwire_protocol::CollectionWireDelta]) + Send + Sync>,
         ) -> SyncCleanupFn {
             let get_id = Arc::clone(&self.get_id);
-            let token = self.scope.extension_token();
-            self.shared.feed.subscribe(
-                token,
-                origin_of(self),
-                Arc::new(move |changes: &[CollectionChange<T, K>]| {
+            self.shared
+                .feed
+                .subscribe(&self.scope, move |changes: &[CollectionChange<T, K>]| {
                     let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
                         .iter()
                         .map(|c| match c {
@@ -1497,8 +1207,7 @@ mod sync_tx_collection {
                         })
                         .collect();
                     listener(&wire_deltas);
-                }),
-            )
+                })
         }
 
         fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
@@ -1516,7 +1225,7 @@ mod sync_tx_collection {
             for row in rows {
                 decoded.push(T::from_wire(row)?);
             }
-            self.edit_from(origin_of(self), |e| {
+            self.edit(|e| {
                 e.clear();
                 for item in decoded {
                     e.upsert(item);

@@ -15,7 +15,9 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use std::panic::catch_unwind;
+use std::thread::ThreadId;
 
+use crate::callbacks::run_callback;
 use crate::panics::CallbackPanics;
 
 pub(super) type ComputeObserver = Arc<dyn Fn(NodeId, &SyncVal, bool, u64) + Send + Sync>;
@@ -664,7 +666,7 @@ impl SyncScope {
                 let mut listeners = CallbackPanics::default();
                 for event in events {
                     for observe in observers {
-                        listeners.run(|| observe(event));
+                        listeners.run(|| run_callback(|| observe(event)));
                     }
                 }
                 listeners.finish();
@@ -752,18 +754,30 @@ impl SyncScope {
 
     /// Runs a deduplicated callback at the current thread's outermost batch boundary.
     pub fn after_batch(&self, token: u64, callback: Arc<dyn Fn() + Send + Sync>) {
-        if !self.has_active_batches() {
+        if let Some(callback) = self.after_batch_of(thread::current().id(), token, callback) {
             callback();
-            return;
+        }
+    }
+
+    /// Registers a deduplicated callback to run on `thread` at its outermost batch boundary.
+    /// Hands it back if that thread is not batching.
+    pub fn after_batch_of(
+        &self,
+        thread: ThreadId,
+        token: u64,
+        callback: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        if !self.has_active_batches() {
+            return Some(callback);
         }
         let mut inner = self.lock();
-        if let Some(batch) = inner.thread_batches.get_mut(&thread::current().id()) {
-            let retired = batch.after_batch.insert(token, callback);
+        let Some(batch) = inner.thread_batches.get_mut(&thread) else {
             drop(inner);
-            drop(retired);
-        } else {
-            drop(inner);
-            callback();
-        }
+            return Some(callback);
+        };
+        let retired = batch.after_batch.insert(token, callback);
+        drop(inner);
+        drop(retired);
+        None
     }
 }
