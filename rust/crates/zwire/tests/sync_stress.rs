@@ -2,8 +2,8 @@
 //! STM drafts, `SyncReactiveCollection` aggregates/group-by, `ThreadSyncBridge`,
 //! re-entrant subscriptions, and concurrent disposal.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
 
 use zwire::prelude::*;
@@ -243,5 +243,144 @@ fn sync_scope_reentrant_subscribe_and_concurrent_dispose() {
         writer.join().expect("writer panicked during dispose");
         reader.join().expect("reader panicked during dispose");
         assert!(scope.is_disposed());
+    }
+}
+
+type Body = Arc<dyn Fn(i64) + Send + Sync>;
+type Start = fn(&SyncScope, SyncSignal<i64>, Body) -> SyncSubscription;
+type Write = Box<dyn Fn(i64) + Send + Sync>;
+
+/// A signal over every kind of source, and how to write to it.
+fn sources(scope: &SyncScope) -> Vec<(&'static str, SyncSignal<i64>, Write)> {
+    let id = |row: &(u32, i64)| row.0;
+    let by_value = |a: &(u32, i64), b: &(u32, i64)| b.1.cmp(&a.1);
+    let first = |rows: &[(u32, i64)]| rows.first().map_or(0, |row| row.1);
+
+    let atom = scope.atom(0i64);
+    let input = scope.atom(0i64);
+    let doubled = scope.computed(move |cx| cx.get(input) * 2);
+    let halved = scope.computed(move |cx| cx.get(doubled) / 2);
+    let tracked = scope.atom(0i64);
+    let projection = scope.projection(0i64, move |cx, draft| {
+        let next = cx.get(tracked);
+        core::mem::replace(draft, next) != next
+    });
+    let rows = SyncReactiveCollection::new(scope, id, by_value);
+    let top = rows.top_k_signal(1);
+    let top = scope.computed(move |cx| cx.get(top).first().map_or(0, |row| row.1));
+    let pure = SyncPureReactiveCollection::new(scope, id, |row| core::cmp::Reverse(row.1));
+    let pure_top = pure.top_k_signal(1);
+    let pure_top = scope.computed(move |cx| cx.with(pure_top, |rows| first(rows)));
+    let tx_rows = SyncTransactionalCollection::new(scope, id, by_value);
+    let tx_top = tx_rows.top_k_signal(1);
+    let tx_top = scope.computed(move |cx| cx.with(tx_top, |rows| first(rows)));
+    let map = SyncMapStore::<u32, i64>::new(scope);
+    let field = map.field(1);
+    // A field disposes itself when its last subscriber leaves.
+    let keep = scope.subscribe(field, |_| {});
+    let field = scope.computed(move |cx| cx.get(field).unwrap_or(0));
+
+    let write = |atom: SyncAtom<i64>| -> Write {
+        let scope = scope.clone();
+        Box::new(move |v| scope.set(atom, v))
+    };
+    vec![
+        ("atom", atom.into(), write(atom)),
+        ("computed", halved.into(), write(input)),
+        ("projection", projection.into(), write(tracked)),
+        (
+            "collection",
+            top.into(),
+            Box::new(move |v| rows.upsert((1, v))),
+        ),
+        (
+            "pure collection",
+            pure_top.into(),
+            Box::new(move |v| pure.upsert((1, v))),
+        ),
+        (
+            "transactional collection",
+            tx_top.into(),
+            Box::new(move |v| tx_rows.edit(|e| e.upsert((1, v)))),
+        ),
+        (
+            "map store",
+            field.into(),
+            Box::new(move |v| {
+                let _ = &keep;
+                map.set_key(1, v);
+            }),
+        ),
+    ]
+}
+
+/// Every kind of effect that runs once when it starts.
+const STARTS: [(&str, Start); 3] = [
+    ("effect", |scope, signal, body| {
+        scope.effect(move |cx| {
+            body(cx.get(signal));
+            None
+        })
+    }),
+    ("split_effect", |scope, signal, body| {
+        let run = move |v: &i64, _: Option<&i64>| {
+            body(*v);
+            None
+        };
+        scope.split_effect(move |cx| cx.get(signal), run)
+    }),
+    ("watch", |scope, signal, body| {
+        let run = move |_: Option<&i64>, v: &i64| {
+            body(*v);
+            None
+        };
+        scope.watch(signal, run, WatchOptions { immediate: true })
+    }),
+];
+
+/// The value changes while the effect subscribes, and again during the run that follows, which
+/// another thread then overtakes with a newer one.
+#[test]
+fn an_effect_that_is_overtaken_while_it_starts_ends_with_the_last_value() {
+    let scope = SyncScope::new();
+    for (source, signal, write) in sources(&scope) {
+        let write: Arc<dyn Fn(i64) + Send + Sync> = write.into();
+        for (kind, start) in STARTS {
+            // A new signal, so that the hook runs for every effect.
+            let own = scope.computed(move |cx| cx.get(signal));
+            let changed = Arc::new(AtomicBool::new(false));
+            let (in_hook, change) = (Arc::clone(&changed), Arc::clone(&write));
+            let _hook = scope.on_watched(own, move || {
+                change(1);
+                in_hook.store(true, Ordering::SeqCst);
+                None
+            });
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (written_tx, written_rx) = mpsc::channel::<()>();
+            let written_rx = Mutex::new(written_rx);
+            let seen = Arc::new(AtomicI64::new(-1));
+            let sink = Arc::clone(&seen);
+            let starter = thread::current().id();
+            let body: Body = Arc::new(move |value| {
+                if thread::current().id() == starter && changed.swap(false, Ordering::SeqCst) {
+                    entered_tx.send(()).unwrap();
+                    written_rx.lock().unwrap().recv().unwrap();
+                }
+                sink.store(value, Ordering::SeqCst);
+            });
+            let _effect = thread::scope(|s| {
+                let write = &write;
+                s.spawn(move || {
+                    entered_rx.recv().unwrap();
+                    write(2);
+                    written_tx.send(()).unwrap();
+                });
+                // In a batch, the starting thread does not flush what the hook has written.
+                scope.batch(|| start(&scope, own.into(), body))
+            });
+            let seen = seen.load(Ordering::SeqCst);
+            assert_eq!(seen, 2, "stale {kind} over a {source}");
+        }
+        write(0);
     }
 }

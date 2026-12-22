@@ -683,3 +683,52 @@ fn sync_cleanup_panics_surface_after_the_teardown() {
     assert_eq!(*log.lock().unwrap(), ["second", "first"]);
     assert!(scope.is_disposed());
 }
+
+// ---------------------------------------------------------------------------
+// Overlapping runs of one effect
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_effect_whose_run_was_overtaken_runs_again() {
+    with_watchdog(|| {
+        let scope = SyncScope::new();
+        let a = scope.atom(0i64);
+        let b = scope.atom(0i64);
+        // Changing `a` once the effect is linked makes `effect` run the body a second time. The
+        // batch keeps that run out of a flush, so that another thread can flush meanwhile.
+        let weak = scope.downgrade();
+        let _hook = scope.on_watched(a, move || {
+            weak.upgrade().unwrap().set(a, 1);
+            None
+        });
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel::<()>();
+        let resume_rx = Mutex::new(resume_rx);
+        let suspended = AtomicBool::new(false);
+        let seen = Arc::new(Mutex::new((0, 0)));
+        let sink = Arc::clone(&seen);
+        let starting = {
+            let scope = scope.clone();
+            thread::spawn(move || {
+                scope.batch(|| {
+                    scope.effect(move |cx| {
+                        let inputs = (cx.get(a), cx.get(b));
+                        if inputs.0 == 1 && !suspended.swap(true, Ordering::SeqCst) {
+                            entered_tx.send(()).unwrap();
+                            resume_rx.lock().unwrap().recv().unwrap();
+                        }
+                        *sink.lock().unwrap() = inputs;
+                        None
+                    })
+                })
+            })
+        };
+        entered_rx.recv().unwrap();
+        // This thread runs the whole effect while the earlier run is still suspended.
+        scope.set(b, 7);
+        assert_eq!(*seen.lock().unwrap(), (1, 7));
+        resume_tx.send(()).unwrap();
+        let _effect = starting.join().unwrap();
+        assert_eq!(*seen.lock().unwrap(), (1, 7));
+    });
+}

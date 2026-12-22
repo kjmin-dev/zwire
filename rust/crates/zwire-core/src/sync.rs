@@ -3566,9 +3566,13 @@ impl SyncScope {
                 let inner = self.read_lock();
                 let node = inner.node(id).ok_or(CoreError::Disposed)?;
                 match &node.kind {
-                    // An overlapping evaluation already committed the current inputs.
+                    // An overlapping evaluation already committed the current inputs. An effect
+                    // that was overtaken must run again all the same: its older run has finished
+                    // last, so what it did is what the outside world is left with.
                     SyncNodeKind::Computed(SyncComputedData { val: Some(val), .. })
-                        if parent_frame.is_none() && (node.flags & F_CHECK_MASK) == 0 =>
+                        if parent_frame.is_none()
+                            && (node.flags & F_CHECK_MASK) == 0
+                            && (retries == 0 || (node.flags & F_USER_EFFECT) == 0) =>
                     {
                         return Ok((val.clone(), node.version));
                     }
