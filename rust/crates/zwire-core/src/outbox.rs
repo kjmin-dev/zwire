@@ -58,6 +58,8 @@ struct State<Q> {
 ///    next thread that calls `drain`.
 ///
 /// A callback may write back: threads inside a delivery only queue their entries.
+/// A caller must not hold a lock that the callback needs, because it may have to deliver entries
+/// of other threads.
 pub struct SyncOutbox<Q> {
     state: Mutex<State<Q>>,
 }
