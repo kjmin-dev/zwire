@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use core::fmt;
@@ -17,6 +18,7 @@ use zwire_tx::OptimisticLayer;
 
 use crate::CollectionChange;
 use crate::change_feed::{ChangeFeed, LOCAL, Origin};
+use crate::owned::Owned;
 
 type DynIdFn<T, K> = Rc<dyn Fn(&T) -> K>;
 type DynCmpFn<T> = Rc<dyn Fn(&T, &T) -> Ordering>;
@@ -35,15 +37,27 @@ type Edits<T, K> = BTreeMap<K, Option<T>>;
 /// Value of the overlay atom. The committed value never holds edits: `rev` names the state of
 /// the base index it belongs to. Optimistic layers and drafts add their edits on top.
 #[derive(Clone, PartialEq)]
-struct OverlayState<T, K: Ord> {
+struct OverlayState<T, K: Ord, G = ()> {
     rev: u64,
     cleared: bool,
     edits: Edits<T, K>,
     /// The part of `edits` a draft made itself, which is all that its commit applies.
-    staged: Option<(bool, Edits<T, K>)>,
+    staged: Option<(bool, Edits<T, K>, G)>,
 }
 
-impl<T, K: Ord> OverlayState<T, K> {
+/// Keeps the overlay atom alive until a draft that staged edits has finished.
+#[derive(Clone)]
+struct KeepAlive(#[expect(dead_code, reason = "held for its destructor")] Rc<dyn Any>);
+
+impl PartialEq for KeepAlive {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+type LocalOverlay<T, K> = OverlayState<T, K, KeepAlive>;
+
+impl<T, K: Ord, G> OverlayState<T, K, G> {
     const fn committed(rev: u64) -> Self {
         Self {
             rev,
@@ -143,7 +157,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> BaseIndex<T, K> {
 /// Committed rows and the change feed, shared by every handle, signal, and hook.
 struct Shared<T: 'static, K: Ord + 'static> {
     base: RefCell<BaseIndex<T, K>>,
-    overlay: Atom<OverlayState<T, K>>,
+    overlay: Owned<Atom<LocalOverlay<T, K>>>,
     feed: Rc<ChangeFeed<CollectionChange<T, K>>>,
     flush_token: u64,
 }
@@ -151,10 +165,10 @@ struct Shared<T: 'static, K: Ord + 'static> {
 impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
     /// Rolls the base index back if an atomic write that edited it has failed since.
     fn reconcile(&self, scope: &Scope) {
-        let Ok(committed) = get_committed_val(scope, self.overlay.id()) else {
+        let Ok(committed) = get_committed_val(scope, self.overlay.handle().id()) else {
             return;
         };
-        let Some(committed) = committed.downcast_ref::<OverlayState<T, K>>() else {
+        let Some(committed) = committed.downcast_ref::<LocalOverlay<T, K>>() else {
             return;
         };
         let rev = {
@@ -187,7 +201,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
         scope: &Scope,
         cleared: bool,
         edits: Edits<T, K>,
-        write: impl FnOnce(OverlayState<T, K>),
+        write: impl FnOnce(LocalOverlay<T, K>),
     ) {
         let track = self.feed.is_active();
         let origin = self.feed.origin();
@@ -334,14 +348,14 @@ impl<T, K: Clone + Ord> fmt::Debug for TransactionalCollection<T, K> {
         } else {
             s.field("state", &"<borrowed>");
         }
-        s.field("overlay", &self.shared.overlay.id())
+        s.field("overlay", &self.shared.overlay.handle().id())
             .finish_non_exhaustive()
     }
 }
 
 fn read_effective_row<T: Clone + 'static, K: Clone + Ord + 'static>(
     base: &BaseIndex<T, K>,
-    ov: &OverlayState<T, K>,
+    ov: &LocalOverlay<T, K>,
     id: &K,
 ) -> Option<T> {
     if let Some(entry) = ov.edits.get(id) {
@@ -355,7 +369,7 @@ fn read_effective_row<T: Clone + 'static, K: Clone + Ord + 'static>(
 
 fn compute_effective_len<T: Clone + 'static, K: Clone + Ord + 'static>(
     base: &BaseIndex<T, K>,
-    ov: &OverlayState<T, K>,
+    ov: &LocalOverlay<T, K>,
 ) -> usize {
     if ov.cleared {
         return ov.edits.values().filter(|v| v.is_some()).count();
@@ -377,7 +391,7 @@ fn compute_effective_len<T: Clone + 'static, K: Clone + Ord + 'static>(
 
 fn compute_effective_indexed_len<T: Clone + 'static, K: Clone + Ord + 'static>(
     base: &BaseIndex<T, K>,
-    ov: &OverlayState<T, K>,
+    ov: &LocalOverlay<T, K>,
     filter: &dyn Fn(&T) -> bool,
 ) -> usize {
     if ov.cleared {
@@ -405,7 +419,7 @@ fn compute_effective_indexed_len<T: Clone + 'static, K: Clone + Ord + 'static>(
 
 fn compute_effective_range<T: Clone + 'static, K: Clone + Ord + 'static>(
     base: &BaseIndex<T, K>,
-    ov: &OverlayState<T, K>,
+    ov: &LocalOverlay<T, K>,
     get_id: &dyn Fn(&T) -> K,
     compare: &dyn Fn(&T, &T) -> Ordering,
     filter: &dyn Fn(&T) -> bool,
@@ -481,7 +495,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
             Box::new(move |t| f(t))
         };
         let col = Collection::with_filter(id_box, cmp_box, flt_box);
-        let overlay = scope.atom(OverlayState::<T, K>::committed(0));
+        let overlay = scope.atom(LocalOverlay::<T, K>::committed(0));
         Self {
             scope: scope.clone(),
             shared: Rc::new(Shared {
@@ -492,7 +506,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
                     in_flight: false,
                     journal: Vec::new(),
                 }),
-                overlay,
+                overlay: Owned::new(scope, overlay),
                 feed: ChangeFeed::new(),
                 flush_token: alloc_token(scope),
             }),
@@ -517,9 +531,9 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     }
 
     /// Reads the overlay visible in the current transaction context over the committed rows.
-    fn read<R>(&self, read: impl FnOnce(&BaseIndex<T, K>, &OverlayState<T, K>) -> R) -> R {
+    fn read<R>(&self, read: impl FnOnce(&BaseIndex<T, K>, &LocalOverlay<T, K>) -> R) -> R {
         self.shared.reconcile(&self.scope);
-        self.scope.with(self.shared.overlay, |ov| {
+        self.scope.with(self.shared.overlay.handle(), |ov| {
             read(&self.shared.base.borrow(), ov)
         })
     }
@@ -527,12 +541,14 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     /// Derives a signal from the same view as [`Self::read`].
     fn derive<R: PartialEq + 'static>(
         &self,
-        read: impl Fn(&BaseIndex<T, K>, &OverlayState<T, K>) -> R + 'static,
+        read: impl Fn(&BaseIndex<T, K>, &LocalOverlay<T, K>) -> R + 'static,
     ) -> Computed<R> {
         let shared = Rc::clone(&self.shared);
         self.scope.computed(move |cx| {
             shared.reconcile(cx.scope());
-            cx.with(shared.overlay, |ov| read(&shared.base.borrow(), ov))
+            cx.with(shared.overlay.handle(), |ov| {
+                read(&shared.base.borrow(), ov)
+            })
         })
     }
 
@@ -622,9 +638,9 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     where
         R: PartialEq + 'static,
     {
-        let rows = self.range_signal(0, usize::MAX);
+        let rows = Owned::new(&self.scope, self.range_signal(0, usize::MAX));
         self.scope
-            .computed(move |cx| cx.with(rows, |slice| reducer(slice)))
+            .computed(move |cx| cx.with(rows.handle(), |slice| reducer(slice)))
     }
 
     /// Groups all indexed rows by `key_of` in collection sort order.
@@ -635,9 +651,9 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     where
         G: Ord + 'static,
     {
-        let rows = self.range_signal(0, usize::MAX);
+        let rows = Owned::new(&self.scope, self.range_signal(0, usize::MAX));
         self.scope.computed(move |cx| {
-            cx.with(rows, |slice| {
+            cx.with(rows.handle(), |slice| {
                 let mut map: BTreeMap<G, Vec<T>> = BTreeMap::new();
                 for item in slice {
                     map.entry(key_of(item)).or_default().push(item.clone());
@@ -672,7 +688,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
             edits: &mut edits,
             get_id: &*self.get_id,
         });
-        let overlay = self.shared.overlay;
+        let overlay = self.shared.overlay.handle();
         self.shared.commit(&self.scope, cleared, edits, |next| {
             self.scope.set(overlay, next);
         });
@@ -684,12 +700,12 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
         let weak = Rc::downgrade(shared);
         set_draft_commit(
             &self.scope,
-            shared.overlay.id(),
+            shared.overlay.handle().id(),
             Rc::new(move |scope, value, write| {
                 let staged = value
-                    .downcast_ref::<OverlayState<T, K>>()
+                    .downcast_ref::<LocalOverlay<T, K>>()
                     .and_then(|ov| ov.staged.clone());
-                let (Some(shared), Some((cleared, edits))) = (weak.upgrade(), staged) else {
+                let (Some(shared), Some((cleared, edits, _))) = (weak.upgrade(), staged) else {
                     write(Rc::clone(value));
                     return;
                 };
@@ -697,8 +713,11 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
                 shared.commit(scope, cleared, edits, |next| write(Rc::new(next)));
             }),
         );
-        self.scope.update(shared.overlay, |ov| {
-            let (mut cleared, mut edits) = ov.staged.clone().unwrap_or_default();
+        self.scope.update(shared.overlay.handle(), |ov| {
+            let (mut cleared, mut edits) = ov
+                .staged
+                .as_ref()
+                .map_or_default(|(cleared, edits, _)| (*cleared, edits.clone()));
             edit(&mut RowEdit {
                 base_lookup: &|id| read_effective_row(&shared.base.borrow(), ov, id),
                 cleared: &mut cleared,
@@ -715,7 +734,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
                 rev: ov.rev,
                 cleared: cleared || ov.cleared,
                 edits: visible,
-                staged: Some((cleared, edits)),
+                staged: Some((cleared, edits, KeepAlive(Rc::<Shared<T, K>>::clone(shared)))),
             }
         });
     }
@@ -728,7 +747,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     ) {
         let shared = Rc::clone(&self.shared);
         let get_id = Rc::clone(&self.get_id);
-        layer.update(self.shared.overlay, move |ov| {
+        layer.update(self.shared.overlay.handle(), move |ov| {
             let mut next = ov.clone();
             edit(&mut RowEdit {
                 base_lookup: &|id| shared.row(id),
@@ -859,6 +878,7 @@ mod sync_tx_collection {
     use super::{Edits, OverlayState, RowEdit};
     use crate::CollectionChange;
     use crate::change_feed::{LOCAL, Origin, SyncChangeFeed};
+    use crate::owned::SyncOwned;
 
     type SyncIdFn<T, K> = Arc<dyn Fn(&T) -> K + Send + Sync>;
     type SyncCmpFn<T> = Arc<dyn Fn(&T, &T) -> Ordering + Send + Sync>;
@@ -886,7 +906,7 @@ mod sync_tx_collection {
 
     struct Shared<T: Send + Sync + 'static, K: Ord + Send + Sync + 'static> {
         base: RwLock<SyncBaseIndex<T, K>>,
-        overlay: SyncAtom<OverlayState<T, K>>,
+        overlay: SyncOwned<SyncAtom<OverlayState<T, K>>>,
         feed: Arc<SyncChangeFeed<CollectionChange<T, K>, Vec<CollectionChange<T, K>>>>,
         staged: Mutex<Vec<Staged<T, K>>>,
         /// Length of `staged`, so that reads outside a settlement skip the lookup.
@@ -975,7 +995,7 @@ mod sync_tx_collection {
             };
             drop(removed);
             self.feed.deliver_after(
-                || scope.set(self.overlay, OverlayState::committed(rev)),
+                || scope.set(self.overlay.handle(), OverlayState::committed(rev)),
                 |changes| changes,
             );
         }
@@ -1016,7 +1036,7 @@ mod sync_tx_collection {
             } else {
                 s.field("state", &"<locked>");
             }
-            s.field("overlay", &self.shared.overlay.id())
+            s.field("overlay", &self.shared.overlay.handle().id())
                 .finish_non_exhaustive()
         }
     }
@@ -1173,7 +1193,7 @@ mod sync_tx_collection {
                 scope: scope.clone(),
                 shared: Arc::new(Shared {
                     base: RwLock::new(SyncBaseIndex { col, rev: 0 }),
-                    overlay,
+                    overlay: SyncOwned::new(scope, overlay),
                     feed: SyncChangeFeed::new(),
                     staged: Mutex::new(Vec::new()),
                     staging: AtomicUsize::new(0),
@@ -1201,7 +1221,7 @@ mod sync_tx_collection {
         /// Reads the visible overlay over the committed rows. Inside a settlement this includes
         /// the edits the current thread has staged.
         fn read<R>(&self, read: impl FnOnce(&SyncBaseIndex<T, K>, &OverlayState<T, K>) -> R) -> R {
-            self.scope.with(self.shared.overlay, |ov| {
+            self.scope.with(self.shared.overlay.handle(), |ov| {
                 let staged = self.shared.with_staged(&self.scope, ov);
                 read(&self.shared.base(), staged.as_ref().unwrap_or(ov))
             })
@@ -1214,7 +1234,7 @@ mod sync_tx_collection {
         ) -> SyncComputed<R> {
             let shared = Arc::clone(&self.shared);
             self.scope
-                .computed(move |cx| cx.with(shared.overlay, |ov| read(&shared.base(), ov)))
+                .computed(move |cx| cx.with(shared.overlay.handle(), |ov| read(&shared.base(), ov)))
         }
 
         /// Reads a row from the current effective view.
@@ -1306,9 +1326,9 @@ mod sync_tx_collection {
         where
             R: PartialEq + Send + Sync + 'static,
         {
-            let rows = self.range_signal(0, usize::MAX);
+            let rows = SyncOwned::new(&self.scope, self.range_signal(0, usize::MAX));
             self.scope
-                .computed(move |cx| cx.with(rows, |slice| reducer(slice)))
+                .computed(move |cx| cx.with(rows.handle(), |slice| reducer(slice)))
         }
 
         /// Groups all indexed rows by `key_of` in collection sort order.
@@ -1319,9 +1339,9 @@ mod sync_tx_collection {
         where
             G: Ord + Send + Sync + 'static,
         {
-            let rows = self.range_signal(0, usize::MAX);
+            let rows = SyncOwned::new(&self.scope, self.range_signal(0, usize::MAX));
             self.scope.computed(move |cx| {
-                cx.with(rows, |slice| {
+                cx.with(rows.handle(), |slice| {
                     let mut map: BTreeMap<G, Vec<T>> = BTreeMap::new();
                     for item in slice {
                         map.entry(key_of(item)).or_default().push(item.clone());
@@ -1408,7 +1428,7 @@ mod sync_tx_collection {
         ) {
             let shared = Arc::clone(&self.shared);
             let get_id = Arc::clone(&self.get_id);
-            layer.update(self.shared.overlay, move |ov| {
+            layer.update(self.shared.overlay.handle(), move |ov| {
                 let mut next = ov.clone();
                 edit(&mut RowEdit {
                     base_lookup: &|id| shared.base().col.get(id).cloned(),

@@ -1,8 +1,8 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::cmp::Ordering;
 use core::marker::PhantomData;
 #[path = "reactive_index.rs"]
@@ -17,6 +17,7 @@ use zwire_core::internal::{
 use zwire_core::{Atom, CleanupFn, Computed, NodeId, Scope, WeakScope};
 
 use crate::change_feed::{ChangeFeed, LOCAL};
+use crate::owned::Owned;
 
 /// Row-level change emitted by [`ReactiveCollection::subscribe_changes`],
 /// [`crate::SyncReactiveCollection::subscribe_changes`], and
@@ -41,6 +42,25 @@ impl Drop for FlushTokenGuard {
         if let Some(scope) = self.scope.upgrade() {
             remove_flush_hook(&scope, self.token);
         }
+    }
+}
+
+type KeyRevisions<K> = RefCell<BTreeMap<K, (Atom<u64>, Weak<KeyRevision<K>>)>>;
+
+/// Revision of one row, shared by the signals of its key and listed while any of them lives.
+struct KeyRevision<K: Ord + 'static> {
+    atom: Owned<Atom<u64>>,
+    id: K,
+    listed: Weak<KeyRevisions<K>>,
+}
+
+impl<K: Ord + 'static> Drop for KeyRevision<K> {
+    fn drop(&mut self) {
+        let Some(listed) = self.listed.upgrade() else {
+            return;
+        };
+        let removed = listed.borrow_mut().remove_entry(&self.id);
+        drop(removed);
     }
 }
 
@@ -100,8 +120,9 @@ where
     views: Rc<RefCell<Vec<WatchedTopK>>>,
     filtered_views: Rc<RefCell<Vec<WatchedFilteredTopK<T, K>>>>,
     cached_top_k: Rc<RefCell<BTreeMap<usize, Computed<Vec<T>>>>>,
-    query_revision: Rc<Cell<Option<Atom<u64>>>>,
-    key_revisions: Rc<RefCell<BTreeMap<K, Atom<u64>>>>,
+    /// Shared with the signals that read it.
+    query_revision: Rc<OnceCell<Rc<Owned<Atom<u64>>>>>,
+    key_revisions: Rc<KeyRevisions<K>>,
     feed: Rc<ChangeFeed<CollectionChange<T, K>>>,
     flush_guard: Rc<FlushTokenGuard>,
     flush_scheduled: Rc<Cell<bool>>,
@@ -199,7 +220,7 @@ where
             views: Rc::new(RefCell::new(Vec::new())),
             filtered_views: Rc::new(RefCell::new(Vec::new())),
             cached_top_k: Rc::new(RefCell::new(BTreeMap::new())),
-            query_revision: Rc::new(Cell::new(None)),
+            query_revision: Rc::new(OnceCell::new()),
             key_revisions: Rc::new(RefCell::new(BTreeMap::new())),
             feed: ChangeFeed::new(),
             flush_guard: Rc::new(FlushTokenGuard {
@@ -297,14 +318,13 @@ where
     where
         R: PartialEq + 'static,
     {
-        let revision = self.query_revision.get().unwrap_or_else(|| {
-            let revision = self.scope.atom(self.inner.data.borrow().version());
-            self.query_revision.set(Some(revision));
-            revision
-        });
+        let revision = Rc::clone(self.query_revision.get_or_init(|| {
+            let atom = self.scope.atom(self.inner.data.borrow().version());
+            Rc::new(Owned::new(&self.scope, atom))
+        }));
         let inner = Rc::clone(&self.inner);
         self.scope.computed(move |cx| {
-            let _ = cx.get(revision);
+            let _ = cx.get(revision.handle());
             read(&inner)
         })
     }
@@ -354,37 +374,41 @@ where
         self.query(|index| index.data.borrow().indexed_len())
     }
 
-    fn key_revision_atom(&self, id: &K) -> Atom<u64> {
-        if let Some(&atom) = self.key_revisions.borrow().get(id)
-            && is_node_alive(&self.scope, atom.id())
-        {
-            return atom;
+    fn key_revision(&self, id: &K) -> Rc<KeyRevision<K>> {
+        let listed = {
+            let listed = self.key_revisions.borrow();
+            listed.get(id).and_then(|(_, revision)| revision.upgrade())
+        };
+        if let Some(revision) = listed {
+            return revision;
         }
         let atom = self.scope.atom(0u64);
-        let mut key_revs = self.key_revisions.borrow_mut();
-        if key_revs.len() >= 64 {
-            key_revs.retain(|_, a| is_node_alive(&self.scope, a.id()));
-        }
-        key_revs.insert(id.clone(), atom);
-        atom
+        let revision = Rc::new(KeyRevision {
+            atom: Owned::new(&self.scope, atom),
+            id: id.clone(),
+            listed: Rc::downgrade(&self.key_revisions),
+        });
+        let entry = (atom, Rc::downgrade(&revision));
+        self.key_revisions.borrow_mut().insert(id.clone(), entry);
+        revision
     }
 
     /// Tracks one row in `O(1)` per write, including insertions and deletions.
     pub fn get_signal(&self, id: K) -> Computed<Option<T>> {
-        let key_rev = self.key_revision_atom(&id);
+        let key_rev = self.key_revision(&id);
         let inner = Rc::clone(&self.inner);
         self.scope.computed(move |cx| {
-            let _ = cx.get(key_rev);
+            let _ = cx.get(key_rev.atom.handle());
             inner.get(&id)
         })
     }
 
     /// Tracks membership in `O(1)` per write independently of the current index filter.
     pub fn has_signal(&self, id: K) -> Computed<bool> {
-        let key_rev = self.key_revision_atom(&id);
+        let key_rev = self.key_revision(&id);
         let inner = Rc::clone(&self.inner);
         self.scope.computed(move |cx| {
-            let _ = cx.get(key_rev);
+            let _ = cx.get(key_rev.atom.handle());
             inner.data.borrow().contains_key(&id)
         })
     }
@@ -846,13 +870,13 @@ where
         let mut out = Vec::new();
         for delta in deltas {
             if let Some(old) = &delta.old
-                && let Some(&atom) = key_revs.get(&old.id)
+                && let Some(&(atom, _)) = key_revs.get(&old.id)
                 && !out.contains(&atom)
             {
                 out.push(atom);
             }
             if let Some(new) = &delta.new
-                && let Some(&atom) = key_revs.get(&new.id)
+                && let Some(&(atom, _)) = key_revs.get(&new.id)
                 && !out.contains(&atom)
             {
                 out.push(atom);
@@ -862,7 +886,7 @@ where
     }
 
     fn notify_views_no_key_deltas(&self) {
-        let Some(rev) = self.query_revision.get() else {
+        let Some(rev) = self.query_revision.get().map(|rev| rev.handle()) else {
             self.notify_top_k();
             return;
         };
@@ -874,7 +898,7 @@ where
     }
 
     fn notify_views_delta(&self, deltas: &[RowDelta<T, K>]) {
-        let revision = self.query_revision.get();
+        let revision = self.query_revision.get().map(|rev| rev.handle());
         let key_atoms = self.collect_key_atoms_for_deltas(deltas);
         if revision.is_none() && key_atoms.is_empty() {
             self.notify_top_k();
@@ -893,13 +917,13 @@ where
     }
 
     fn notify_views_all(&self) {
-        let revision = self.query_revision.get();
+        let revision = self.query_revision.get().map(|rev| rev.handle());
         let key_atoms: Vec<Atom<u64>> = {
             let key_revs = self.key_revisions.borrow();
             if key_revs.is_empty() {
                 Vec::new()
             } else {
-                key_revs.values().copied().collect()
+                key_revs.values().map(|&(atom, _)| atom).collect()
             }
         };
         if revision.is_none() && key_atoms.is_empty() {

@@ -26,6 +26,7 @@ use zwire_core::{SyncAtom, SyncCleanupFn, SyncComputed, SyncScope, SyncSignal, W
 
 use crate::CollectionChange;
 use crate::change_feed::{LOCAL, Origin, SyncChangeFeed};
+use crate::owned::SyncOwned;
 use crate::sync_reactive_collection::{SharedChanges, expand_shared};
 use crate::sync_top_k::{DirtyView, TopKView};
 
@@ -56,6 +57,23 @@ where
     scope: WeakSyncScope,
     state: RwLock<SyncPureState<T, K, S>>,
     feed: Arc<SyncChangeFeed<CollectionChange<T, K>, SharedChanges<T, K>>>,
+}
+
+impl<T, K, S> Drop for SyncPureInner<T, K, S>
+where
+    T: Send + Sync + 'static,
+    K: Send + Sync + 'static,
+    S: Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        let revision = state.unwrap_or_else(PoisonError::into_inner).revision;
+        if let Some(revision) = revision
+            && let Some(scope) = self.scope.upgrade()
+        {
+            scope.dispose(revision);
+        }
+    }
 }
 
 impl<T, K, S> SyncPureInner<T, K, S>
@@ -412,9 +430,9 @@ where
     where
         R: PartialEq + Send + Sync + 'static,
     {
-        let rows = self.range_signal(0, usize::MAX);
+        let rows = SyncOwned::new(&self.scope, self.range_signal(0, usize::MAX));
         self.scope
-            .computed(move |cx| cx.with(rows, |slice| reducer(slice)))
+            .computed(move |cx| cx.with(rows.handle(), |slice| reducer(slice)))
     }
 
     /// Groups all indexed rows by `key_of` in collection sort order.
@@ -425,9 +443,9 @@ where
     where
         G: Ord + Send + Sync + 'static,
     {
-        let rows = self.range_signal(0, usize::MAX);
+        let rows = SyncOwned::new(&self.scope, self.range_signal(0, usize::MAX));
         self.scope.computed(move |cx| {
-            cx.with(rows, |slice| {
+            cx.with(rows.handle(), |slice| {
                 let mut map: BTreeMap<G, Vec<T>> = BTreeMap::new();
                 for item in slice {
                     map.entry(key_of(item)).or_default().push(item.clone());
