@@ -555,6 +555,8 @@ struct DraftState {
     read_snapshots: BTreeMap<NodeId, AnyVal>,
     computed_memo: BTreeMap<NodeId, AnyVal>,
     memo_depth: usize,
+    /// Owners of the atoms that were read. A signal or collection may end before the draft.
+    guards: BTreeMap<NodeId, Rc<dyn Any>>,
 }
 
 struct DraftOverlay {
@@ -562,6 +564,13 @@ struct DraftOverlay {
 }
 
 impl DraftOverlay {
+    fn retain(&self, id: NodeId, guard: &dyn Fn() -> Rc<dyn Any>) {
+        let mut st = self.state.borrow_mut();
+        if !st.closed {
+            st.guards.entry(id).or_insert_with(guard);
+        }
+    }
+
     fn read_atom_raw(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, DraftError> {
         {
             let st = self.state.borrow();
@@ -692,6 +701,10 @@ impl DraftInterceptor for RcDraftInterceptor {
             .insert(id, Rc::clone(&val));
         Ok(val)
     }
+
+    fn retain(&self, id: NodeId, guard: &dyn Fn() -> Rc<dyn Any>) {
+        self.0.retain(id, guard);
+    }
 }
 
 /// Detached speculative transaction with copy-on-write staging and STM read-set conflict
@@ -737,6 +750,7 @@ impl Draft {
                     read_snapshots: BTreeMap::new(),
                     computed_memo: BTreeMap::new(),
                     memo_depth: 0,
+                    guards: BTreeMap::new(),
                 }),
             }),
         }
@@ -898,13 +912,17 @@ impl Draft {
             }
         }
 
-        let writes = {
+        // The guards go away last, once the commit is done and outside of the borrow.
+        let (_guards, writes) = {
             let mut st = self.overlay.state.borrow_mut();
             st.closed = true;
             st.read_versions.clear();
             st.read_snapshots.clear();
             st.computed_memo.clear();
-            core::mem::take(&mut st.writes)
+            (
+                core::mem::take(&mut st.guards),
+                core::mem::take(&mut st.writes),
+            )
         };
 
         if writes.is_empty() {
@@ -942,6 +960,9 @@ impl Draft {
         st.read_snapshots.clear();
         st.computed_memo.clear();
         st.memo_depth = 0;
+        let guards = core::mem::take(&mut st.guards);
+        drop(st);
+        drop(guards);
     }
 }
 

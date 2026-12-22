@@ -8,7 +8,7 @@ use core::fmt;
 
 use zwire_core::internal::{
     CallbackPanics, alloc_token, change_origin, get_committed_val, has_active_draft,
-    is_capturing_writes, set_draft_commit,
+    is_capturing_writes, retain_in_draft, set_draft_commit,
 };
 use zwire_core::{Atom, CleanupFn, Computed, Scope};
 use zwire_tx::{OptimisticLayer, on_settled};
@@ -311,6 +311,8 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
 
     /// Reads the rows visible in the current transaction context.
     fn read<R>(&self, read: impl FnOnce(&LocalIndex<T, K>, &Rows<T, K>) -> R) -> R {
+        let atom = self.shared.overlay.handle().id();
+        retain_in_draft(&self.scope, atom, || Rc::new(Rc::clone(&self.shared)));
         self.scope.with(self.shared.overlay.handle(), |state| {
             let index = self.shared.index.borrow();
             read(&index, &state.view(index.absorbed, &mut Vec::new()))
