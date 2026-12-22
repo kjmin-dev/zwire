@@ -1,4 +1,4 @@
-import { ComputedNode, linkDep } from './computed.ts';
+import { ComputedNode, linkDep, linkFailed } from './computed.ts';
 import { F_IS_EFFECT } from './flags.ts';
 import { NotReady, isNotReady } from './not_ready.ts';
 import { runDetached } from './owner.ts';
@@ -44,6 +44,7 @@ export {
   isDepNode,
   isNotReady,
   linkDep,
+  linkFailed,
   linkSub,
   propagate,
   registerScopeCleanup,

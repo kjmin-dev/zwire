@@ -588,13 +588,14 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
           res = selector(rootProxy);
         } finally {
           activeCtx = prev;
-        }
-        if (ctx.a0 !== undefined) {
-          if (!isTraversed(ctx, ctx.a0)) ctx.a0._sig.get();
-          if (ctx.as !== undefined) {
-            for (let i = 0; i < ctx.as.length; i++) {
-              const n = ctx.as[i]!;
-              if (!isTraversed(ctx, n)) n._sig.get();
+          // Also when the selector threw: the error is cached until one of these changes.
+          if (ctx.a0 !== undefined) {
+            if (!isTraversed(ctx, ctx.a0)) ctx.a0._sig.get();
+            if (ctx.as !== undefined) {
+              for (let i = 0; i < ctx.as.length; i++) {
+                const n = ctx.as[i]!;
+                if (!isTraversed(ctx, n)) n._sig.get();
+              }
             }
           }
         }

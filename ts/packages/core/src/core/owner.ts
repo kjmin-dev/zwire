@@ -1,4 +1,5 @@
 import {
+  NO_ERR,
   ScopeImpl,
   defaultScope,
   getSyncEvalScope,
@@ -23,7 +24,6 @@ export interface OwnerNode extends Owner {
   _od: CleanupFn | undefined;
 }
 
-const NO_ERR = {};
 let _activeOwnerScope: ScopeImpl | undefined;
 
 export function runDetached<R>(scope: ScopeImpl, fn: () => R): R {

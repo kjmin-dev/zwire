@@ -7,6 +7,8 @@ import {
   F_IS_COMPUTED,
   F_PENDING,
   F_RECURSED_CHECK,
+  F_RETRY,
+  F_TAINTED,
   F_UNWATCHED,
   F_USER_EFFECT,
 } from './flags.ts';
@@ -19,19 +21,28 @@ import {
   getSyncEvalScope,
   linkSub,
   mkLink,
+  propagate,
   registerComputedFallback,
-  runUntracked,
   safeOnError,
   setSyncEvalScope,
   unlinkSub,
   type DepNode,
   type Link,
 } from './scope.ts';
-import type { Computed, ComputedOptions, EqualityFn, ReactiveScope } from './types.ts';
+import type { Computed, ComputedOptions, ReactiveScope } from './types.ts';
 
 const F_COMP_INIT = F_IS_COMPUTED | F_UNWATCHED | F_DIRTY;
-const F_CHECK_MASK = F_UNWATCHED | F_DIRTY | F_PENDING;
+const F_PULL_MASK = F_DIRTY | F_PENDING | F_ERROR;
+const F_CHECK_MASK = F_UNWATCHED | F_PULL_MASK;
+const F_STALE = F_DIRTY | F_RETRY;
 const F_ATOM_EXT = F_IS_ATOM | F_EXTERNAL;
+
+/** Held in `_val` while F_ERROR is set, so the last good value and version survive the failure. */
+interface Failure {
+  e: unknown;
+  v: any;
+  n: number;
+}
 
 function mergeRoot(dep: DepNode, sub: ComputedNode<any>): void {
   const df = dep.flags;
@@ -102,12 +113,14 @@ export function linkDep(dep: DepNode, sub: ComputedNode<any>): void {
       else sub._deps = next;
       if (next !== undefined) next.p = prev;
       sub._u = prev;
+      sub.flags |= F_TAINTED;
       throw err;
     }
   }
 }
 
-function cleanupStaleLinks(node: ComputedNode<any>, unlink: boolean): unknown {
+function cleanupStaleLinks(node: ComputedNode<any>): unknown {
+  const unlink = (node.flags & F_UNWATCHED) === 0;
   const tail = node._u;
   let stale: Link | undefined = tail !== undefined ? tail.n : node._deps;
   let staleErr: unknown = NO_ERR;
@@ -130,132 +143,109 @@ function cleanupStaleLinks(node: ComputedNode<any>, unlink: boolean): unknown {
   return staleErr;
 }
 
-function eqSafe<T>(node: ComputedNode<T>, scope: ScopeImpl, eq: EqualityFn<T>, next: T): boolean {
-  try {
-    return !eq(node._val, next);
-  } catch (err) {
-    node._r = undefined;
-    safeOnError(scope, err, 'compute', true);
-    throw err;
-  }
-}
-
-function updateComputedWatched<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
-  const pf = node.flags;
-  if ((pf & F_RECURSED_CHECK) !== 0) throw new Error('Cycle');
-  const prevSub = scope._sub;
-  const prevEval = getSyncEvalScope();
-  const inst = scope._inst;
-  const onComp = inst !== undefined && (pf & F_USER_EFFECT) === 0 ? inst.onCompute : undefined;
-  const t0 = onComp !== undefined ? performance.now() : 0;
-
-  scope._sub = node;
-  setSyncEvalScope(scope);
-  node._c = ++scope._c;
-  node._u = undefined;
-  node.flags = (pf & ~(F_PENDING | F_EXTERNAL)) | F_DIRTY | F_ERROR | F_RECURSED_CHECK;
-
-  let next: T;
-  try {
-    next = node._f(node._val);
-  } catch (err) {
-    cleanupStaleLinks(node, (node.flags & F_UNWATCHED) === 0);
-    if ((node.flags & F_UNWATCHED) !== 0) node._r = undefined;
-    if (!isNotReady(err)) {
-      safeOnError(scope, err, (pf & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
-    }
-    throw err;
-  } finally {
-    scope._sub = prevSub;
-    setSyncEvalScope(prevEval);
-    node.flags &= ~F_RECURSED_CHECK;
-  }
-
-  if ((node.flags & F_UNWATCHED) !== 0) node._r = undefined;
-  const eq = node._eq;
-  const changed =
-    (pf & F_HAS_VALUE) === 0 ||
-    (eq === undefined ? !Object.is(node._val, next) : eqSafe(node, scope, eq, next));
-
-  node.flags &= ~(F_DIRTY | F_ERROR);
-  if (changed) {
-    node.flags |= F_HAS_VALUE;
-    node._val = next;
-    node._version++;
-    for (let l = node._subs; l !== undefined; l = l.b) {
-      const sf = l.s.flags;
-      if ((sf & (F_PENDING | F_DIRTY)) === F_PENDING) {
-        l.s.flags = (sf & ~F_PENDING) | F_DIRTY;
-      }
-    }
-  }
-
-  const staleErr = cleanupStaleLinks(node, (node.flags & F_UNWATCHED) === 0);
-
-  if (onComp !== undefined) onComp(node, changed, performance.now() - t0);
-  if (staleErr !== NO_ERR) throw staleErr;
-}
-
-function updateComputedUnwatched<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
-  const pf = node.flags;
-  if ((pf & F_RECURSED_CHECK) !== 0) throw new Error('Cycle');
-  const prevSub = scope._sub;
-  const prevEval = getSyncEvalScope();
-  const inst = scope._inst;
-  const onComp = inst !== undefined && (pf & F_USER_EFFECT) === 0 ? inst.onCompute : undefined;
-  const t0 = onComp !== undefined ? performance.now() : 0;
-
-  scope._sub = node;
-  setSyncEvalScope(scope);
-  node._c = ++scope._c;
-  node._u = undefined;
+/**
+ * Caches `err` as the node's versioned result until a dependency changes. Errors that are not a
+ * function of the dependencies stay F_DIRTY | F_RETRY and are recomputed by the next outer read.
+ */
+function fail(node: ComputedNode<any>, scope: ScopeImpl, err: any, retry: number): void {
+  cleanupStaleLinks(node);
   node._r = undefined;
-  node.flags = (pf & ~(F_PENDING | F_EXTERNAL)) | F_DIRTY | F_ERROR | F_RECURSED_CHECK;
+  node._val = { e: err, v: node._val, n: node._version } satisfies Failure;
+  // Good versions count up from 0, so a negated evaluation id never collides with one.
+  node._version = -node._c;
+  const f = node.flags;
+  node.flags =
+    (f & ~(F_STALE | F_HAS_VALUE)) |
+    F_ERROR |
+    (retry | (f & F_TAINTED) || isNotReady(err) || typeof err?.then === 'function' ? F_STALE : 0);
+  safeOnError(scope, err, (f & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
+}
 
-  let next: T;
-  try {
-    next = node._f(node._val);
-  } catch (err) {
-    cleanupStaleLinks(node, (node.flags & F_UNWATCHED) === 0);
-    node._r = undefined;
-    if (!isNotReady(err)) {
-      safeOnError(scope, err, (pf & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
-    }
-    throw err;
-  } finally {
-    scope._sub = prevSub;
-    setSyncEvalScope(prevEval);
-    node.flags &= ~F_RECURSED_CHECK;
+/** Restores the last good value before a re-run. True if the node already failed in this pull. */
+function thaw(node: ComputedNode<any>, scope: ScopeImpl): boolean {
+  const f = node.flags;
+  if ((f & F_RECURSED_CHECK) !== 0) {
+    const sub = scope._sub;
+    if (sub) sub.flags |= F_TAINTED;
+    throw new Error('Cycle');
   }
+  if ((f & F_RETRY) !== 0 && node._c > scope._ep) return true;
+  const box = node._val as Failure;
+  node._val = box.v;
+  node._version = box.n;
+  return false;
+}
 
-  const eq = node._eq;
-  const changed =
-    (pf & F_HAS_VALUE) === 0 ||
-    (eq === undefined ? !Object.is(node._val, next) : eqSafe(node, scope, eq, next));
-
-  node.flags &= ~(F_DIRTY | F_ERROR);
-  if ((node._r as DepNode | undefined) === node) node._r = undefined;
-  if (changed) {
-    node.flags |= F_HAS_VALUE;
-    node._val = next;
-    node._version++;
-    for (let l = node._subs; l !== undefined; l = l.b) {
-      const sf = l.s.flags;
-      if ((sf & (F_PENDING | F_DIRTY)) === F_PENDING) {
-        l.s.flags = (sf & ~F_PENDING) | F_DIRTY;
-      }
-    }
+/** For a source whose own read threw: links the evaluating consumer, which stays retryable. */
+export function linkFailed(dep: DepNode): void {
+  const sub = dep._scope._sub;
+  if (sub !== undefined) {
+    sub.flags |= F_TAINTED;
+    linkDep(dep, sub);
   }
-
-  const staleErr = cleanupStaleLinks(node, (node.flags & F_UNWATCHED) === 0);
-
-  if (onComp !== undefined) onComp(node, changed, performance.now() - t0);
-  if (staleErr !== NO_ERR) throw staleErr;
+  // Bumped after linking: the source may recover to the very value it had before.
+  dep._version++;
 }
 
 function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
-  if ((node.flags & F_UNWATCHED) === 0) updateComputedWatched(node, scope);
-  else updateComputedUnwatched(node, scope);
+  const pf = node.flags;
+  if ((pf & (F_RECURSED_CHECK | F_ERROR)) !== 0 && thaw(node, scope)) return;
+  const prevSub = scope._sub;
+  const prevEval = getSyncEvalScope();
+  const inst = scope._inst;
+  const onComp = inst !== undefined && (pf & F_USER_EFFECT) === 0 ? inst.onCompute : undefined;
+  const t0 = onComp !== undefined ? performance.now() : 0;
+
+  scope._sub = node;
+  setSyncEvalScope(scope);
+  node._c = ++scope._c;
+  node._u = node._r = undefined;
+  node.flags = (pf & ~(F_PENDING | F_EXTERNAL | F_TAINTED | F_ERROR)) | F_STALE | F_RECURSED_CHECK;
+
+  const eq = node._eq;
+  let next: T;
+  let same: boolean | undefined;
+  let retry = 0;
+  try {
+    next = node._f(node._val);
+    if (eq !== undefined && node._version) {
+      // `equals` is not a dependency: its reads are not tracked here, its errors are not cached.
+      scope._sub = prevSub;
+      retry = F_RETRY;
+      same = eq(node._val, next);
+    }
+  } catch (err) {
+    fail(node, scope, err, retry);
+    return;
+  } finally {
+    scope._sub = prevSub;
+    setSyncEvalScope(prevEval);
+    node.flags &= ~F_RECURSED_CHECK;
+  }
+
+  const changed = node._version === 0 || !(eq === undefined ? Object.is(node._val, next) : same);
+  node.flags = (node.flags & ~F_STALE) | F_HAS_VALUE;
+  // A root merged by only part of the run (unwatched midway) is as unusable as a multi-root one.
+  if ((pf & F_UNWATCHED) === 0 || (node._r as DepNode | undefined) === node) node._r = undefined;
+  if (changed) {
+    node._val = next;
+    node._version++;
+  }
+  if (changed || (pf & F_RETRY) !== 0) {
+    for (let l = node._subs; l !== undefined; l = l.b) {
+      if ((pf & F_RETRY) !== 0) {
+        // No write announced this recovery, so tell the watchers that saw the failure from here.
+        if (l.v !== node._version) propagate(node, { ...l, b: undefined }, scope);
+      } else if ((l.s.flags & (F_PENDING | F_DIRTY)) === F_PENDING) {
+        l.s.flags ^= F_PENDING | F_DIRTY;
+      }
+    }
+  }
+
+  const staleErr = cleanupStaleLinks(node);
+
+  if (onComp !== undefined) onComp(node, changed, performance.now() - t0);
+  if (staleErr !== NO_ERR) fail(node, scope, staleErr, F_RETRY);
 }
 
 // Fast-path watched-only Pull (zero _m/_r/F_EXTERNAL/try-catch overhead in hot loop)
@@ -315,7 +305,14 @@ function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void
     while (l !== undefined) {
       const dep = l.d;
       const df = dep.flags;
-      if ((df & F_ATOM_EXT) === F_ATOM_EXT) runUntracked(scope, () => dep.get());
+      if ((df & F_ATOM_EXT) === F_ATOM_EXT) {
+        try {
+          dep.peek();
+        } catch {
+          // The consumer re-runs and meets the error where it can catch it.
+          break;
+        }
+      }
       if (dep._version !== l.v) break;
       if ((df & F_DIRTY) !== 0) {
         updateComputed(dep as ComputedNode<any>, scope);
@@ -360,21 +357,6 @@ function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void
   }
 }
 
-function pull(root: ComputedNode<any>, f: number, scope: ScopeImpl): void {
-  if ((f & F_DIRTY) !== 0) {
-    updateComputed(root, scope);
-    return;
-  }
-  const base = scope._stk.length;
-  try {
-    if ((f & (F_UNWATCHED | F_EXTERNAL)) === 0) checkWatched(root, scope, base);
-    else pullSlow(root, scope, base);
-  } catch (e) {
-    scope._stk.length = base;
-    throw e;
-  }
-}
-
 export class ComputedNode<T = any> extends BaseNode<T> implements Computed<T> {
   declare _f: (prev?: T) => T;
   declare _deps: Link | undefined;
@@ -395,7 +377,27 @@ export class ComputedNode<T = any> extends BaseNode<T> implements Computed<T> {
   }
 
   _pull(f: number, scope: ScopeImpl): void {
-    pull(this, f, scope);
+    const sub = scope._sub;
+    if (sub === undefined) scope._ep = scope._c;
+    if ((f & F_DIRTY) !== 0) {
+      updateComputed(this, scope);
+    } else {
+      const base = scope._stk.length;
+      try {
+        if ((f & (F_UNWATCHED | F_EXTERNAL)) === 0) checkWatched(this, scope, base);
+        else pullSlow(this, scope, base);
+      } catch (e) {
+        scope._stk.length = base;
+        throw e;
+      }
+    }
+    if ((this.flags & F_ERROR) !== 0) {
+      if (sub) {
+        sub.flags |= (this.flags & F_RETRY) << 1; // F_TAINTED
+        linkDep(this, sub);
+      }
+      throw (this._val as Failure).e;
+    }
   }
 
   _linkDep(dep: DepNode): void {
@@ -406,11 +408,8 @@ export class ComputedNode<T = any> extends BaseNode<T> implements Computed<T> {
     const sc = this._scope;
     if (sc._draft) return sc._draft.readComputed(this);
     const f = this.flags;
-    if (
-      f & F_CHECK_MASK &&
-      (f & (F_DIRTY | F_PENDING) || !this._r || this._r._version !== this._rv)
-    ) {
-      pull(this, f, sc);
+    if (f & F_CHECK_MASK && (f & F_PULL_MASK || !this._r || this._r._version !== this._rv)) {
+      this._pull(f, sc);
     }
     if (sc._sub) linkDep(this, sc._sub);
     return this._val;
