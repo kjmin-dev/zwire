@@ -383,8 +383,9 @@ impl Teardown {
 }
 
 struct OwnerNode {
-    parent: Option<OwnerId>,
-    children: Vec<OwnerId>,
+    /// Parent owner and the key of this owner in its `children`.
+    parent: Option<(OwnerId, u32)>,
+    children: Teardowns<OwnerId>,
     nodes: Vec<NodeId>,
     subs: Vec<Subscription>,
     cleanups: Vec<CleanupFn>,
@@ -3080,17 +3081,18 @@ impl Scope {
             };
         }
         let oid = inner.alloc_owner_node(OwnerNode {
-            parent,
-            children: Vec::new(),
+            parent: None,
+            children: Teardowns::default(),
             nodes: Vec::new(),
             subs: Vec::new(),
             cleanups: Vec::new(),
             disposed: false,
         });
         if let Some(pid) = parent
-            && let Some(p) = inner.owner_mut(pid)
+            && let Some(key) = inner.owner_mut(pid).map(|p| p.children.push(oid))
+            && let Some(o) = inner.owner_mut(oid)
         {
-            p.children.push(oid);
+            o.parent = Some((pid, key));
         }
         oid
     }
@@ -3185,10 +3187,10 @@ impl Scope {
                 o.disposed = true;
                 o.parent.take()
             };
-            if let Some(pid) = parent
+            if let Some((pid, key)) = parent
                 && let Some(p) = inner.owner_mut(pid)
             {
-                p.children.retain(|&c| c != owner);
+                let _ = p.children.remove(key);
             }
             match inner.owner_mut(owner) {
                 Some(o) => core::mem::take(&mut o.children),
