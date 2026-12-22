@@ -55,6 +55,8 @@ fn bench_scope_rw(quick: bool) {
     });
 }
 
+/// 50 layers of a pair and its join: 150 computeds, see [`ts_diamond_50`] for the graph of the
+/// TypeScript suite.
 fn bench_diamond_50(quick: bool) {
     let scope = Scope::new();
     let root = scope.atom(1i64);
@@ -329,6 +331,206 @@ fn bench_wire_json_roundtrip(quick: bool) {
     });
 }
 
+/// The graph of the TypeScript suite's `B3a`/`B3b`: one entry, 49 pairs and one leaf, which makes 100
+/// computeds. `B2a`/`B2b` evaluate 150 and must not be compared with it.
+fn ts_diamond_50(scope: &Scope, entry: impl Fn(i64) -> i64 + 'static) -> (Atom<i64>, Signal<i64>) {
+    let root = scope.atom(0i64);
+    let entry = scope.computed(move |cx| entry(cx.get(root))).as_signal();
+    let mut left = scope.computed(move |cx| cx.get(entry) + 1).as_signal();
+    let mut right = scope.computed(move |cx| cx.get(entry) + 2).as_signal();
+    for _ in 2..=49 {
+        let (l, r) = (left, right);
+        left = scope
+            .computed(move |cx| ((cx.get(l) + cx.get(r)) >> 1) + 1)
+            .as_signal();
+        right = scope
+            .computed(move |cx| ((cx.get(l) + cx.get(r)) >> 1) + 2)
+            .as_signal();
+    }
+    let leaf = scope.computed(move |cx| ((cx.get(left) + cx.get(right)) >> 1) + 1);
+    (root, leaf.as_signal())
+}
+
+fn bench_ts_diamond_50(quick: bool) {
+    let iters = if quick { 200 } else { 5_000 };
+    let scope = Scope::new();
+    let (root, leaf) = ts_diamond_50(&scope, |v| v + 1);
+    let _sub = scope.subscribe(leaf, |&v| {
+        black_box(v);
+    });
+    run_timed("B2c Scope TS B3a diamond-50 propagate", iters, |i| {
+        scope.set(root, i64::from(i) + 1);
+    });
+    let (root, leaf) = ts_diamond_50(&scope, |v| v.min(0));
+    let _sub = scope.subscribe(leaf, |&v| {
+        black_box(v);
+    });
+    run_timed("B2d Scope TS B3b diamond-50 cutoff", iters, |i| {
+        scope.set(root, i64::from(i) + 1);
+    });
+}
+
+/// 50 layers over two atoms, read without a subscriber: nothing, an unrelated atom or one of the two
+/// atoms is written before each read.
+macro_rules! bench_unwatched_layers {
+    ($scope:expr, $iters:expr, $names:expr) => {{
+        let scope = $scope;
+        let a = scope.atom(1i64);
+        let b = scope.atom(2i64);
+        let unrelated = scope.atom(0i64);
+        let mut cur = scope.computed(move |cx| cx.get(a) + cx.get(b)).as_signal();
+        for _ in 0..50 {
+            let prev = cur;
+            let l = scope.computed(move |cx| cx.get(prev) + 1);
+            let r = scope.computed(move |cx| cx.get(prev) + 2);
+            cur = scope
+                .computed(move |cx| (cx.get(l) + cx.get(r)) >> 1)
+                .as_signal();
+        }
+        let [reread, after_unrelated, after_write] = $names;
+        run_timed(reread, $iters, |_| {
+            black_box(scope.get(cur));
+        });
+        run_timed(after_unrelated, $iters, |i| {
+            scope.set(unrelated, i64::from(i) + 1);
+            black_box(scope.get(cur));
+        });
+        run_timed(after_write, $iters, |i| {
+            scope.set(a, i64::from(i) + 2);
+            black_box(scope.get(cur));
+        });
+    }};
+}
+
+fn bench_unwatched_reads(quick: bool) {
+    let iters = if quick { 20 } else { 2_000 };
+    bench_unwatched_layers!(
+        Scope::new(),
+        iters,
+        [
+            "B7a Scope unwatched 50 layers re-read",
+            "B7b Scope unwatched, unrelated write+read",
+            "B7c Scope unwatched, write+read",
+        ]
+    );
+    bench_unwatched_layers!(
+        SyncScope::new(),
+        iters,
+        [
+            "B7d SyncScope unwatched 50 layers re-read",
+            "B7e SyncScope unwatched, unrelated write+read",
+            "B7f SyncScope unwatched, write+read",
+        ]
+    );
+}
+
+fn bench_wide_computed(quick: bool) {
+    let scope = SyncScope::new();
+    let atoms: Vec<_> = (0..256).map(|_| scope.atom(1i64)).collect();
+    let first = atoms[0];
+    let sum = scope.computed(move |cx| atoms.iter().map(|&a| cx.get(a)).sum::<i64>());
+    let _sub = scope.subscribe(sum, |&v| {
+        black_box(v);
+    });
+    let iters = if quick { 200 } else { 10_000 };
+    run_timed("B8  SyncScope write, computed over 256 atoms", iters, |i| {
+        scope.set(first, i64::from(i) + 2);
+    });
+}
+
+/// Writes one row while 1,000 other rows are watched through `get_signal`.
+fn bench_watched_rows(quick: bool) {
+    let row = |id, score| Row {
+        id,
+        score,
+        active: true,
+    };
+    let iters = if quick { 50 } else { 5_000 };
+
+    let scope = Scope::new();
+    let col = PureReactiveCollection::new(&scope, |r: &Row| r.id, |r: &Row| Reverse(r.score));
+    col.upsert_many((0..5_000).map(|id| row(id, 0)));
+    let _subs: Vec<_> = (0..1_000)
+        .map(|id| {
+            scope.subscribe(col.get_signal(id), |r| {
+                black_box(r.is_some());
+            })
+        })
+        .collect();
+    run_timed(
+        "B9a PureReactive upsert, 1k other rows watched",
+        iters,
+        |i| {
+            col.upsert(row(4_000, i.cast_signed() + 1));
+        },
+    );
+
+    let scope = SyncScope::new();
+    let col = SyncReactiveCollection::new(&scope, |r: &Row| r.id, |a, b| b.score.cmp(&a.score));
+    col.upsert_many((0..5_000).map(|id| row(id, 0)));
+    let _subs: Vec<_> = (0..1_000)
+        .map(|id| {
+            scope.subscribe(col.get_signal(id), |r| {
+                black_box(r.is_some());
+            })
+        })
+        .collect();
+    run_timed(
+        "B9b SyncReactive upsert, 1k other rows watched",
+        iters,
+        |i| {
+            col.upsert(row(4_000, i.cast_signed() + 1));
+        },
+    );
+}
+
+/// Replaces the oldest of 5,000 child owners, as a list does when a row goes and another comes.
+fn bench_child_owners(quick: bool) {
+    let scope = Scope::new();
+    let list = scope.owner();
+    let mut children: Vec<_> = (0..5_000).map(|_| list.child()).collect();
+    let iters = if quick { 1_000 } else { 100_000 };
+    run_timed("B10 Owner replace one of 5k children", iters, |i| {
+        let slot = i as usize % children.len();
+        children[slot].dispose();
+        children[slot] = list.child();
+    });
+}
+
+fn bench_large_transactions(quick: bool) {
+    let iters = if quick { 5 } else { 300 };
+
+    let scope = Scope::new();
+    let atoms: Vec<_> = (0..1_000).map(|_| scope.atom(0i64)).collect();
+    run_timed("B11 OptimisticLayer settle writing 1k atoms", iters, |i| {
+        let mut layer = OptimisticLayer::new(&scope);
+        layer.settle_with(|| {
+            for &atom in &atoms {
+                scope.set(atom, i64::from(i) + 1);
+            }
+        });
+    });
+
+    let rows = TransactionalCollection::new(&scope, |r: &Row| r.id, |a, b| b.score.cmp(&a.score));
+    run_timed("B12 Draft with 1k separate collection edits", iters, |_| {
+        let mut draft = Draft::new(&scope);
+        draft
+            .run(|| {
+                for id in 0..1_000 {
+                    rows.edit(|edit| {
+                        edit.upsert(Row {
+                            id,
+                            score: 1,
+                            active: true,
+                        });
+                    });
+                }
+            })
+            .expect("draft is open");
+        draft.discard();
+    });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     // Run fast smoke mode under `cargo test --all-targets` (no `--bench`) or explicit `--quick`.
@@ -339,10 +541,16 @@ fn main() {
     );
     bench_scope_rw(quick);
     bench_diamond_50(quick);
+    bench_ts_diamond_50(quick);
     bench_sync_scope_contention(quick);
     bench_optimistic_rebase(quick);
     bench_collection_top_k(quick);
     bench_pure_collection_top_k(quick);
     bench_sync_pure_collection_top_k(quick);
     bench_wire_json_roundtrip(quick);
+    bench_unwatched_reads(quick);
+    bench_wide_computed(quick);
+    bench_watched_rows(quick);
+    bench_child_owners(quick);
+    bench_large_transactions(quick);
 }

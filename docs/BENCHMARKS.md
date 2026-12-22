@@ -139,13 +139,37 @@ Run `cargo bench --bench engine_bench` and `cargo bench -p zwire-collections --b
 | Benchmark | Workload | Latency (Apple M1, Rust 1.100 release) |
 | :--- | :--- | ---: |
 | **B1** | `Scope` atom set + watched computed | **`80.6 ns/op`** |
-| **B2a** | `Scope` 50-layer diamond propagate | **`8,341.4 ns/op`** |
-| **B2b** | `Scope` 50-layer diamond early cutoff | **`2,273.4 ns/op`** |
+| **B2a** | `Scope` 50-layer diamond propagate (150 computeds, see below) | **`8,341.4 ns/op`** |
+| **B2b** | `Scope` 50-layer diamond early cutoff (150 computeds) | **`2,273.4 ns/op`** |
 | **B3** | `SyncScope` 4-thread concurrent R/W (`RwLock`) | **`623.9 ns/op`** |
 | **B4** | `OptimisticLayer` rebase + revert + settle | **`1,003.7 ns/op`** |
 | **B5** | `ReactiveCollection` 50k upsert + Top-50 (re-entrant safe) | **`600.4 ns/op`** |
 | **B5b** | `PureReactiveCollection` (`KeyedCollection` `BTreeSet`, 50k + Top-50) | **`171.9 ns/op`** |
 | **B5c** | `SyncPureReactiveCollection` (`RwLock<KeyedCollection>`, 50k 4-thread + Top-50) | **`535.7 ns/op`** |
 | **B6** | `WireValue` JSON parse + serialize | **`661.0 ns/op`** |
+
+`B2a` and `B2b` build 50 layers of a pair and its join and evaluate 150 computeds per write. The TypeScript `B3a` and `B3b` evaluate 100, so those pairs of numbers must not be compared. `B2c` and `B2d` build the TypeScript graph.
+
+The table above predates the changes measured below and was not taken again. This one compares commit `e05c863` with the current code in the same benchmark binary: the minimum of 9 processes per version, run alternately on an Apple M1 that was busy with other work (load average 8 to 10) and ran about a third slower than for the table above. Read the ratios, not the absolute times.
+
+| Benchmark | Workload | Before (`ns/op`) | After (`ns/op`) |
+| :--- | :--- | ---: | ---: |
+| **B2c** | `Scope` graph of the TypeScript `B3a` (100 computeds), propagate | 9,266 | 9,016 |
+| **B2d** | `Scope` graph of the TypeScript `B3b` (100 computeds), early cutoff | 2,248 | 2,281 |
+| **B5** | `ReactiveCollection` 50k upsert + Top-50 | 651 | **413** |
+| **B7a** | `Scope` unwatched 50 layers over 2 atoms, re-read | 2,636 | **12.6** |
+| **B7b** | `Scope` same, unrelated write before every read | 2,661 | **2,096** |
+| **B7c** | `Scope` same, write to one of the 2 atoms before every read | 226,761 | **10,494** |
+| **B7d** | `SyncScope` unwatched 50 layers over 2 atoms, re-read | 30,703 | **22.4** |
+| **B7e** | `SyncScope` same, unrelated write before every read | 30,018 | **16,622** |
+| **B7f** | `SyncScope` same, write to one of the 2 atoms before every read | 1,615,432 | **31,202** |
+| **B8** | `SyncScope` write, watched computed over 256 atoms | 58,660 | **24,750** |
+| **B9a** | `PureReactiveCollection` upsert, 1,000 other rows watched by `get_signal` | 148,317 | **337** |
+| **B9b** | `SyncReactiveCollection` upsert, 1,000 other rows watched by `get_signal` | 413,880 | **173** |
+| **B10** | Replace one of 5,000 child owners | 2,841 | **43.6** |
+| **B11** | `OptimisticLayer::settle_with` writing 1,000 atoms | 314,475 | **205,759** |
+| **B12** | One `Draft` with 1,000 separate `TransactionalCollection` edits | 5,552,614 | **345,211** |
+
+`B1`, `B2a`, `B2b`, `B5b` and `B6` stayed within the noise of that machine, and so did the multi-threaded `B3` and `B5c`, whose times varied by up to a factor of two between runs. `B4` executes about 4% more instructions than before. `get_signal` of `TransactionalCollection` and `SyncTransactionalCollection` still checks every watched row on each edit.
 
 In `collection_churn` (200,000 deterministic rank changes across 100k / 1M rows, 5-round medians): `Collection` chunks took `80 ms` / `223 ms`, `Collection::with_sort_key` took `68 ms` / `157 ms`, `KeyedCollection` (`BTreeSet<(S, K, u32)>`) took **`59 ms` / `158 ms`** (min `56 ms` / `140 ms`), vs raw `BTreeMap + BTreeSet` `57 ms` / `113 ms`.
