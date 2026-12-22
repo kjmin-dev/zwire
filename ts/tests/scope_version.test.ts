@@ -428,7 +428,7 @@ function testAgainstModel(): void {
   }
 }
 
-export function test35ScopeVersion(): void {
+export function test36ScopeVersion(): void {
   testEverySite();
   testExternalSources();
   testReadsStayFlat();

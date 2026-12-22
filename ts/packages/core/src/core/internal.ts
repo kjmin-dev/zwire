@@ -29,6 +29,7 @@ import {
   type EffectNode,
   type Link,
   type ScopeInstrumentation,
+  type StoreKeyWrite,
   type SubNode,
 } from './scope.ts';
 import type { EqualityFn, ReactiveScope, WritableSignal } from './types.ts';
@@ -66,6 +67,7 @@ export {
   type EffectNode,
   type Link,
   type ScopeInstrumentation,
+  type StoreKeyWrite,
   type SubNode,
 };
 
@@ -353,12 +355,46 @@ export function resolveScope(scope?: ReactiveScope): ScopeImpl {
   return (scope as ScopeImpl | undefined) ?? (defaultScope as ScopeImpl);
 }
 
+/** `prevBaseVer` is negative for a store. Below -1 it only asks whether a snapshot is needed. */
 export type WriteCaptureFn = (
   target: AtomNode<any> | DraftStoreTarget<any>,
   prevBase: unknown,
   nextBase: unknown,
   prevBaseVer: number,
-) => void;
+  key?: StoreKeyWrite,
+) => boolean | void;
+
+export function needsSnapshot(inst: ScopeInstrumentation, store: DraftStoreTarget<any>): boolean {
+  return inst.onStoreWrite !== undefined && (inst.needsSnapshot?.(store) ?? true);
+}
+
+/** Whether a coming write to one key of `store`, which holds `data`, needs no snapshots. */
+export function skipsSnapshot(
+  inst: ScopeInstrumentation,
+  store: DraftStoreTarget<any>,
+  data: object,
+): boolean {
+  if (needsSnapshot(inst, store)) return false;
+  const proto: unknown = Object.getPrototypeOf(data);
+  return proto === Object.prototype || proto === null;
+}
+
+/** A copy of the store data with `writes` applied, or undone if `undo`. */
+export function patchKeys<T extends object>(
+  data: T,
+  writes: readonly StoreKeyWrite[],
+  undo?: boolean,
+): T {
+  const out: any = Object.assign(
+    Object.getPrototypeOf(data) === null ? Object.create(null) : {},
+    data,
+  );
+  for (const w of writes) {
+    if (undo ? w.had : w.has) defineProp(out, w.k, undo ? w.prev : w.next);
+    else delete out[w.k];
+  }
+  return out;
+}
 
 export interface WriteCaptureHandle {
   base: ScopeInstrumentation | undefined;
@@ -418,10 +454,16 @@ export function pushWriteCapture(sc: CaptureScope, capture: WriteCaptureFn): Wri
           if (c !== undefined) c(a, p, n, v);
           else m.base?.onWrite?.(a, p, n, v);
         },
-        onStoreWrite(s, p, n) {
+        onStoreWrite(s, p, n, k) {
           const c = captures[captures.length - 1];
-          if (c !== undefined) c(s, p, n, -1);
-          else m.base?.onStoreWrite?.(s, p, n);
+          if (c !== undefined) c(s, p, n, -1, k);
+          else m.base?.onStoreWrite?.(s, p, n, k);
+        },
+        needsSnapshot(s) {
+          return (
+            captures[captures.length - 1]?.(s, undefined, undefined, -2) === true ||
+            (m.base !== undefined && needsSnapshot(m.base, s))
+          );
         },
         onCompute: undefined,
         onFlush: undefined,
@@ -465,10 +507,11 @@ export function emitCapturedWrite(
   prevBase: unknown,
   nextBase: unknown,
   prevBaseVer: number,
+  key?: StoreKeyWrite,
 ): void {
   const c = mux.captures[mux.captures.length - 1];
-  if (c !== undefined) c(target, prevBase, nextBase, prevBaseVer);
+  if (c !== undefined) c(target, prevBase, nextBase, prevBaseVer, key);
   else if (prevBaseVer < 0)
-    mux.base?.onStoreWrite?.(target as DraftStoreTarget<any>, prevBase, nextBase);
+    mux.base?.onStoreWrite?.(target as DraftStoreTarget<any>, prevBase, nextBase, key);
   else mux.base?.onWrite?.(target as AtomNode<any>, prevBase, nextBase, prevBaseVer);
 }

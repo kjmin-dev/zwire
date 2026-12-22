@@ -5,6 +5,7 @@ import {
   createAtom,
   emitAtom,
   endBatch,
+  ensureAtomExt,
   getCommittedVersion,
   linkDep,
   linkFailed,
@@ -1222,7 +1223,10 @@ type ChangeListener<T, K> = (changes: readonly CollectionChange<T, K>[]) => void
 class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCollection<T, K> {
   declare _revision?: AtomNode<number>;
   declare _ksMap?: Map<K, WeakRef<AtomNode<number>>>;
-  declare _ch?: Set<ChangeListener<T, K>>;
+  /** Size at which collected entries of `_ksMap` are swept, a quarter above what was in use. */
+  declare _ksLim: number;
+  /** Replaced, never changed, so that a queued change keeps the listeners it was made under. */
+  declare _ch?: readonly ChangeListener<T, K>[];
   declare _cq?: (readonly [
     changes: readonly CollectionChange<T, K>[],
     listeners: readonly ChangeListener<T, K>[],
@@ -1235,7 +1239,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   private _emit(changes: readonly CollectionChange<T, K>[]): void {
     const sc = this._sc;
     const { _origin: own, _changeOrigin: outer } = sc;
-    const entry = [changes, [...this._ch!], own] as const;
+    const entry = [changes, this._ch!, own] as const;
     if (this._cq !== undefined) {
       this._cq.push(entry);
       return;
@@ -1246,7 +1250,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
       sc._origin = undefined;
       sc._changeOrigin = origin;
       for (const listener of listeners) {
-        if (!this._ch?.has(listener)) continue;
+        if (listeners !== this._ch && !this._ch?.includes(listener)) continue;
         try {
           listener(batch);
         } catch (err) {
@@ -1276,11 +1280,13 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   }
 
   subscribeChanges(listener: (changes: readonly CollectionChange<T, K>[]) => void): Unsubscribe {
-    const ch = (this._ch ??= new Set());
-    ch.add(listener);
+    if (!this._ch?.includes(listener)) this._ch = [...(this._ch ?? []), listener];
+    let active = true;
     return () => {
-      ch.delete(listener);
-      if (ch.size === 0 && this._ch === ch) this._ch = undefined;
+      if (!active) return;
+      active = false;
+      const rest = this._ch?.filter((l) => l !== listener);
+      this._ch = rest?.length ? rest : undefined;
     };
   }
 
@@ -1346,24 +1352,25 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
       );
   }
 
-  private _keyAtom(id: K): AtomNode<number> {
+  _keyAtom(id: K): AtomNode<number> {
     let map = this._ksMap;
     const hit = map?.get(id)?.deref();
     if (hit !== undefined) return hit;
     if (map === undefined) {
-      map = new Map();
-      this._ksMap = map;
-    } else if (map.size >= 128) {
+      map = this._ksMap = new Map();
+      this._ksLim = 128;
+    } else if (map.size >= this._ksLim) {
       for (const [k, ref] of map) {
         if (ref.deref() === undefined) map.delete(k);
       }
+      this._ksLim = map.size + Math.max(128, map.size >> 2);
     }
     const atom = createAtom(this._sc, 0);
     map.set(id, new WeakRef(atom));
     return atom;
   }
 
-  private _bumpKey(id: K): void {
+  _bumpKey(id: K): void {
     const map = this._ksMap;
     if (map === undefined) return;
     const ref = map.get(id);
@@ -1566,12 +1573,27 @@ export function createTransactionalCollection<T, K = number>(
   });
   const EMPTY_DELTA: ReadonlyMap<K, OverlayEntry<T>> = new Map();
   const overlay = createAtom<OverlayState<T, K>>(scope, { rev: base._ver, delta: EMPTY_DELTA });
+  /** The delta that row signals last heard of. */
+  let shown = EMPTY_DELTA;
+
+  /** Row signals follow their own key, so a change of the overlay only reaches the rows in it. */
+  function syncRows(_a: unknown, { delta }: OverlayState<T, K>): void {
+    const prev = shown;
+    shown = delta;
+    if (delta === prev || base._ksMap === undefined) return;
+    runBatch(scope, () => {
+      for (const [k, v] of delta) {
+        if (!prev.has(k) || !Object.is(prev.get(k), v)) base._bumpKey(k);
+      }
+      for (const k of prev.keys()) if (!delta.has(k)) base._bumpKey(k);
+    });
+  }
 
   function captureUndo(keys: Iterable<K>): void {
     const onStoreWrite = scope._inst?.onStoreWrite;
     if (onStoreWrite === undefined) return;
     const undo = new Map<K, OverlayEntry<T>>();
-    for (const k of keys) undo.set(k, lookupInDelta(EMPTY_DELTA, k));
+    for (const k of keys) undo.set(k, baseEntry(k));
     onStoreWrite(draftTarget, undo, undo);
   }
 
@@ -1586,19 +1608,11 @@ export function createTransactionalCollection<T, K = number>(
     });
   }
 
+  /** Rows under the draft, and the rows it staged, which nothing else refers to. */
   type DraftOverlayState = readonly [
     base: ReadonlyMap<K, OverlayEntry<T>>,
     writes: Map<K, OverlayEntry<T>>,
   ];
-
-  function mergedDraftDelta(state: DraftOverlayState): ReadonlyMap<K, OverlayEntry<T>> {
-    const [b, w] = state;
-    if (w.size === 0) return b;
-    if (b.size === 0) return w;
-    const merged = new Map(b);
-    for (const [k, v] of w) merged.set(k, v);
-    return merged;
-  }
 
   const draftTarget: DraftStoreTarget<DraftOverlayState | ReadonlyMap<K, OverlayEntry<T>>> = {
     _dep: overlay as unknown as AtomNode<number>,
@@ -1627,25 +1641,92 @@ export function createTransactionalCollection<T, K = number>(
   };
 
   function readDraftState(draft: NonNullable<ScopeImpl['_draft']>): DraftOverlayState {
-    const raw = draft.readStore(draftTarget);
-    return Array.isArray(raw)
-      ? (raw as DraftOverlayState)
-      : [EMPTY_DELTA, new Map(raw as ReadonlyMap<K, OverlayEntry<T>>)];
+    return draft.readStore(draftTarget) as DraftOverlayState;
   }
 
   function currentDelta(): ReadonlyMap<K, OverlayEntry<T>> {
     const draft = scope._draft;
-    if (draft !== undefined) {
-      return mergedDraftDelta(readDraftState(draft));
-    }
-    return overlay.get().delta;
+    if (draft === undefined) return overlay.get().delta;
+    const [b, w] = readDraftState(draft);
+    if (w.size === 0) return b;
+    if (b.size === 0) return w;
+    const merged = new Map(b);
+    for (const [k, v] of w) merged.set(k, v);
+    return merged;
   }
 
-  function lookupInDelta(delta: ReadonlyMap<K, OverlayEntry<T>>, id: K): OverlayEntry<T> {
-    if (delta.size > 0 && delta.has(id)) {
-      return delta.get(id)!;
+  function baseEntry(id: K): OverlayEntry<T> {
+    const row = base.get(id);
+    return row !== undefined || base.has(id) ? (row as T) : TOMBSTONE;
+  }
+
+  type Delta = ReadonlyMap<K, OverlayEntry<T>>;
+
+  function lookup(id: K, first: Delta, second?: Delta, third?: Delta): OverlayEntry<T> {
+    if (first.size > 0 && first.has(id)) return first.get(id)!;
+    return second === undefined ? baseEntry(id) : lookup(id, second, third);
+  }
+
+  /** The row as the caller sees it. */
+  function read(id: K): OverlayEntry<T> {
+    const draft = scope._draft;
+    if (draft === undefined) return lookup(id, overlay.get().delta);
+    const [b, w] = readDraftState(draft);
+    return lookup(id, w, b);
+  }
+
+  function rowSignal<R>(id: K, pick: (entry: OverlayEntry<T>) => R): Computed<R> {
+    if (overlay._ext?.onValueChange === undefined) {
+      shown = overlay._val.delta;
+      ensureAtomExt(overlay).onValueChange = syncRows;
     }
-    return base.has(id) ? (base.get(id) as T) : TOMBSTONE;
+    return new ComputedNode(scope, () => {
+      if (scope._draft !== undefined) return pick(read(id));
+      base._keyAtom(id).get();
+      return pick(lookup(id, overlay._val.delta));
+    });
+  }
+
+  /**
+   * Records an edit in `layer` or the running draft; false if it has to be committed instead.
+   * `plan` stages rows with `put`, which takes effect once it returns.
+   */
+  function stage(
+    layer: IntentWriter | undefined,
+    plan: (
+      look: (id: K) => OverlayEntry<T>,
+      put: (id: K, entry: OverlayEntry<T>) => void,
+      deltas: readonly Delta[],
+    ) => void,
+  ): boolean {
+    const collect = (upper: Delta, lower: Delta = EMPTY_DELTA): Delta => {
+      const edits = new Map<K, OverlayEntry<T>>();
+      plan(
+        (id) => lookup(id, edits, upper, lower),
+        (id, entry) => edits.set(id, entry),
+        [upper, lower],
+      );
+      return edits;
+    };
+    if (layer !== undefined) {
+      layer.update(overlay, (prev) => {
+        const edits = collect(prev.delta);
+        if (edits.size === 0) return prev;
+        const delta = new Map(prev.delta);
+        for (const [k, v] of edits) delta.set(k, v);
+        return { rev: prev.rev, delta };
+      });
+      return true;
+    }
+    const draft = scope._draft;
+    if (draft === undefined) return false;
+    const state = readDraftState(draft);
+    const edits = collect(state[1], state[0]);
+    if (edits.size > 0) {
+      for (const [k, v] of edits) state[1].set(k, v);
+      draft.writeStore(draftTarget, state, true);
+    }
+    return true;
   }
 
   function matchesIndex(item: T): boolean {
@@ -1693,27 +1774,36 @@ export function createTransactionalCollection<T, K = number>(
       if (viewFilter === undefined) return base.getRange(offset, limit);
       return base.getRange(offset, limit, { filter: viewFilter });
     }
+    // The delta moves a row by at most its size, so a deep page starts close to its base offset.
+    const from = viewFilter === undefined && offset > delta.size ? offset - delta.size : 0;
     const baseSlice =
       viewFilter === undefined
-        ? base.getRange(0, need + delta.size)
+        ? base.getRange(from, need + delta.size - from)
         : base.getTopK(need + delta.size, { filter: viewFilter });
+    if (from > 0 && baseSlice.length === 0) return EMPTY;
+    const isAbove = (row: T): boolean => from > 0 && totalCmp(base, row, baseSlice[0]!) < 0;
+    /** Rows above the ones collected here. */
+    let above = from;
     const merged: T[] = [];
     for (let i = 0; i < baseSlice.length; i++) {
       const row = baseSlice[i]!;
       if (!delta.has(getId(row))) merged.push(row);
     }
-    for (const entry of delta.values()) {
+    for (const [k, entry] of delta) {
+      const prev = from > 0 ? baseEntry(k) : TOMBSTONE;
+      if (prev !== TOMBSTONE && matchesIndex(prev) && isAbove(prev)) above--;
       if (
         entry !== TOMBSTONE &&
         matchesIndex(entry) &&
         (viewFilter === undefined || viewFilter(entry))
       ) {
-        merged.push(entry);
+        if (isAbove(entry)) above++;
+        else merged.push(entry);
       }
     }
+    if (offset - above >= merged.length) return EMPTY;
     merged.sort((a, b) => totalCmp(base, a, b));
-    if (offset >= merged.length) return EMPTY;
-    return merged.slice(offset, need);
+    return merged.slice(offset - above, need - above);
   }
 
   function allBaseKeys(): K[] {
@@ -1744,18 +1834,24 @@ export function createTransactionalCollection<T, K = number>(
     return new ComputedNode(
       scope,
       () => {
-        const draft = scope._draft;
-        if (draft !== undefined) {
-          return getRangeWithDelta(no, nl, mergedDraftDelta(readDraftState(draft)), viewFilter);
-        }
-        const ov = overlay.get();
-        if (ov.delta.size === 0) {
-          return baseView.get();
-        }
-        return getRangeWithDelta(no, nl, ov.delta, viewFilter);
+        const delta = currentDelta();
+        return delta.size === 0 && scope._draft === undefined
+          ? baseView.get()
+          : getRangeWithDelta(no, nl, delta, viewFilter);
       },
       { equals: arrEq },
     );
+  }
+
+  /** Follows the index too, which keeps a write that an intent rejected. */
+  function sizeOf(
+    indexed: Computed<number>,
+    count: (delta: ReadonlyMap<K, OverlayEntry<T>>) => number,
+  ): Computed<number> {
+    return new ComputedNode(scope, () => {
+      indexed.get();
+      return count(currentDelta());
+    });
   }
 
   let sizeSig: Computed<number> | undefined;
@@ -1763,19 +1859,11 @@ export function createTransactionalCollection<T, K = number>(
 
   return {
     get(id) {
-      const delta = currentDelta();
-      if (delta.size > 0 && delta.has(id)) {
-        const entry = delta.get(id)!;
-        return entry === TOMBSTONE ? undefined : entry;
-      }
-      return base.get(id);
+      const entry = read(id);
+      return entry === TOMBSTONE ? undefined : entry;
     },
     has(id) {
-      const delta = currentDelta();
-      if (delta.size > 0 && delta.has(id)) {
-        return delta.get(id) !== TOMBSTONE;
-      }
-      return base.has(id);
+      return read(id) !== TOMBSTONE;
     },
     get size() {
       return computeSize(currentDelta());
@@ -1796,169 +1884,61 @@ export function createTransactionalCollection<T, K = number>(
       return makeRangeSignal(offset, limit, opts?.filter);
     },
     getSignal(id) {
-      const baseSig = base.getSignal(id);
-      return new ComputedNode(scope, () => {
-        const draft = scope._draft;
-        if (draft !== undefined) {
-          const delta = mergedDraftDelta(readDraftState(draft));
-          if (delta.has(id)) {
-            const entry = delta.get(id)!;
-            return entry === TOMBSTONE ? undefined : entry;
-          }
-          return base.get(id);
-        }
-        const ov = overlay.get();
-        if (ov.delta.size > 0 && ov.delta.has(id)) {
-          const entry = ov.delta.get(id)!;
-          return entry === TOMBSTONE ? undefined : entry;
-        }
-        return baseSig.get();
-      });
+      return rowSignal(id, (entry) => (entry === TOMBSTONE ? undefined : entry));
     },
     hasSignal(id) {
-      const baseSig = base.hasSignal(id);
-      return new ComputedNode(scope, () => {
-        const draft = scope._draft;
-        if (draft !== undefined) {
-          const delta = mergedDraftDelta(readDraftState(draft));
-          if (delta.has(id)) return delta.get(id) !== TOMBSTONE;
-          return base.has(id);
-        }
-        const ov = overlay.get();
-        if (ov.delta.size > 0 && ov.delta.has(id)) {
-          return ov.delta.get(id) !== TOMBSTONE;
-        }
-        return baseSig.get();
-      });
+      return rowSignal(id, (entry) => entry !== TOMBSTONE);
     },
     get sizeSignal() {
-      if (sizeSig === undefined) {
-        const baseSig = base.sizeSignal;
-        sizeSig = new ComputedNode(scope, () => {
-          const draft = scope._draft;
-          if (draft !== undefined) {
-            return computeSize(mergedDraftDelta(readDraftState(draft)));
-          }
-          const ov = overlay.get();
-          if (ov.delta.size === 0) return baseSig.get();
-          return computeSize(ov.delta);
-        });
-      }
-      return sizeSig;
+      return (sizeSig ??= sizeOf(base.sizeSignal, computeSize));
     },
     get indexedSizeSignal() {
-      if (indexedSizeSig === undefined) {
-        const baseSig = base.indexedSizeSignal;
-        indexedSizeSig = new ComputedNode(scope, () => {
-          const draft = scope._draft;
-          if (draft !== undefined) {
-            return computeIndexedSize(mergedDraftDelta(readDraftState(draft)));
-          }
-          const ov = overlay.get();
-          if (ov.delta.size === 0) return baseSig.get();
-          return computeIndexedSize(ov.delta);
-        });
-      }
-      return indexedSizeSig;
+      return (indexedSizeSig ??= sizeOf(base.indexedSizeSignal, computeIndexedSize));
     },
     upsert(item, layer) {
       const id = getId(item);
-      if (layer !== undefined) {
-        layer.update(overlay, (prev) => {
-          const cur = lookupInDelta(prev.delta, id);
-          if (cur !== TOMBSTONE && Object.is(cur, item)) return prev;
-          const nextDelta = new Map(prev.delta);
-          nextDelta.set(id, item);
-          return { rev: prev.rev, delta: nextDelta };
-        });
+      if (
+        stage(layer, (look, put) => {
+          if (!Object.is(look(id), item)) put(id, item);
+        }) ||
+        Object.is(baseEntry(id), item)
+      ) {
         return;
       }
-      const draft = scope._draft;
-      if (draft !== undefined) {
-        const state = readDraftState(draft);
-        const cur = lookupInDelta(mergedDraftDelta(state), id);
-        if (cur !== TOMBSTONE && Object.is(cur, item)) return;
-        const nextWrites = new Map(state[1]);
-        nextWrites.set(id, item);
-        draft.writeStore(draftTarget, [state[0], nextWrites], true);
-        return;
-      }
-      if (base.has(id) && Object.is(base.get(id), item)) return;
       captureUndo([id]);
       commitBase(() => base.upsert(item));
     },
     upsertMany(items, layer) {
       const list = Array.isArray(items) ? (items as T[]) : Array.from(items);
-      if (list.length === 0) return;
-      if (layer !== undefined) {
-        layer.update(overlay, (prev) => {
-          let nextDelta: Map<K, OverlayEntry<T>> | undefined;
-          for (let i = 0; i < list.length; i++) {
-            const item = list[i]!;
+      if (
+        list.length === 0 ||
+        stage(layer, (look, put) => {
+          for (const item of list) {
             const id = getId(item);
-            const cur = lookupInDelta(nextDelta ?? prev.delta, id);
-            if (cur !== TOMBSTONE && Object.is(cur, item)) continue;
-            nextDelta ??= new Map(prev.delta);
-            nextDelta.set(id, item);
+            if (!Object.is(look(id), item)) put(id, item);
           }
-          return nextDelta === undefined ? prev : { rev: prev.rev, delta: nextDelta };
-        });
-        return;
-      }
-      const draft = scope._draft;
-      if (draft !== undefined) {
-        const state = readDraftState(draft);
-        const merged = mergedDraftDelta(state);
-        let nextWrites: Map<K, OverlayEntry<T>> | undefined;
-        for (let i = 0; i < list.length; i++) {
-          const item = list[i]!;
-          const id = getId(item);
-          const cur =
-            nextWrites !== undefined && nextWrites.has(id)
-              ? nextWrites.get(id)!
-              : lookupInDelta(merged, id);
-          if (cur !== TOMBSTONE && Object.is(cur, item)) continue;
-          nextWrites ??= new Map(state[1]);
-          nextWrites.set(id, item);
-        }
-        if (nextWrites !== undefined) {
-          draft.writeStore(draftTarget, [state[0], nextWrites], true);
-        }
+        })
+      ) {
         return;
       }
       captureUndo(list.map((item) => getId(item)));
       commitBase(() => base.upsertMany(list));
     },
     update(id, change, layer) {
-      if (layer !== undefined) {
-        layer.update(overlay, (prev) => {
-          const cur = lookupInDelta(prev.delta, id);
-          if (cur === TOMBSTONE) return prev;
+      if (
+        stage(layer, (look, put) => {
+          const cur = look(id);
+          if (cur === TOMBSTONE) return;
           const row = change(cur);
           const nextId = getId(row);
-          if (Object.is(id, nextId) && Object.is(cur, row)) return prev;
-          const nextDelta = new Map(prev.delta);
-          if (!Object.is(id, nextId)) nextDelta.set(id, TOMBSTONE);
-          nextDelta.set(nextId, row);
-          return { rev: prev.rev, delta: nextDelta };
-        });
+          if (!Object.is(id, nextId)) put(id, TOMBSTONE);
+          else if (Object.is(cur, row)) return;
+          put(nextId, row);
+        }) ||
+        !base.has(id)
+      ) {
         return;
       }
-      const draft = scope._draft;
-      if (draft !== undefined) {
-        const state = readDraftState(draft);
-        const cur = lookupInDelta(mergedDraftDelta(state), id);
-        if (cur === TOMBSTONE) return;
-        const row = change(cur);
-        const nextId = getId(row);
-        if (Object.is(id, nextId) && Object.is(cur, row)) return;
-        const nextWrites = new Map(state[1]);
-        if (!Object.is(id, nextId)) nextWrites.set(id, TOMBSTONE);
-        nextWrites.set(nextId, row);
-        draft.writeStore(draftTarget, [state[0], nextWrites], true);
-        return;
-      }
-      if (!base.has(id)) return;
       const revBefore = base._ver;
       const prev = base.get(id) as T;
       const row = change(prev);
@@ -1969,56 +1949,29 @@ export function createTransactionalCollection<T, K = number>(
       commitBase(() => base.update(id, () => row));
     },
     delete(id, layer) {
-      if (layer !== undefined) {
-        layer.update(overlay, (prev) => {
-          const cur = lookupInDelta(prev.delta, id);
-          if (cur === TOMBSTONE) return prev;
-          const nextDelta = new Map(prev.delta);
-          nextDelta.set(id, TOMBSTONE);
-          return { rev: prev.rev, delta: nextDelta };
-        });
+      if (
+        stage(layer, (look, put) => {
+          if (look(id) !== TOMBSTONE) put(id, TOMBSTONE);
+        }) ||
+        !base.has(id)
+      ) {
         return;
       }
-      const draft = scope._draft;
-      if (draft !== undefined) {
-        const state = readDraftState(draft);
-        const cur = lookupInDelta(mergedDraftDelta(state), id);
-        if (cur === TOMBSTONE) return;
-        const nextWrites = new Map(state[1]);
-        nextWrites.set(id, TOMBSTONE);
-        draft.writeStore(draftTarget, [state[0], nextWrites], true);
-        return;
-      }
-      if (!base.has(id)) return;
       captureUndo([id]);
       commitBase(() => base.delete(id));
     },
     clear(layer) {
-      if (layer !== undefined) {
-        layer.update(overlay, (prev) => {
-          const nextDelta = new Map<K, OverlayEntry<T>>();
-          for (const k of allBaseKeys()) nextDelta.set(k, TOMBSTONE);
-          for (const [k, v] of prev.delta) {
-            if (v !== TOMBSTONE) nextDelta.set(k, TOMBSTONE);
+      if (
+        stage(layer, (_look, put, deltas) => {
+          for (const k of allBaseKeys()) put(k, TOMBSTONE);
+          for (const d of deltas) {
+            for (const [k, v] of d) if (v !== TOMBSTONE) put(k, TOMBSTONE);
           }
-          return nextDelta.size === 0 && prev.delta.size === 0
-            ? prev
-            : { rev: prev.rev, delta: nextDelta };
-        });
+        }) ||
+        base.size === 0
+      ) {
         return;
       }
-      const draft = scope._draft;
-      if (draft !== undefined) {
-        const state = readDraftState(draft);
-        const nextWrites = new Map(state[1]);
-        for (const k of allBaseKeys()) nextWrites.set(k, TOMBSTONE);
-        for (const [k, v] of state[0]) {
-          if (v !== TOMBSTONE) nextWrites.set(k, TOMBSTONE);
-        }
-        draft.writeStore(draftTarget, [state[0], nextWrites], true);
-        return;
-      }
-      if (base.size === 0) return;
       captureUndo(allBaseKeys());
       commitBase(() => base.clear());
     },

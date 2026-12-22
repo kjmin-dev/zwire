@@ -48,7 +48,8 @@ import { test29WsFaultInjectionChaos } from './ws_chaos.test.ts';
 import { test30ApiFreezeAndSoak } from './soak.test.ts';
 import { test31ComputedErrors } from './computed_errors.test.ts';
 import { test34Leaks } from './leaks.test.ts';
-import { test35ScopeVersion } from './scope_version.test.ts';
+import { test35Scaling } from './scaling.test.ts';
+import { test36ScopeVersion } from './scope_version.test.ts';
 import { test32ProtocolRecovery, test33RecoverySimulation } from './protocol_recovery.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
@@ -1887,8 +1888,13 @@ const SUITES: readonly Suite[] = [
   },
   {
     id: 35,
+    name: 'Scaling: bounded work per write, layer update, settle, row mount and sync lookup',
+    fn: test35Scaling,
+  },
+  {
+    id: 36,
     name: 'Scope version: every change site is counted, external sources stay out, model fuzz',
-    fn: test35ScopeVersion,
+    fn: test36ScopeVersion,
   },
 ];
 

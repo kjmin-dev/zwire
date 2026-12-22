@@ -1,14 +1,20 @@
 import type { ScopeImpl } from '../core/internal.ts';
 import type { StatePatch } from './index.ts';
 
-export function remember(ids: Set<string>, txId: string, limit = 256): void {
+/** Transaction ids, of which `remember()` drops the oldest. */
+export class RecentIds extends Set<string> {
+  /** Past what was dropped. A new iterator would step over all those slots each time. */
+  readonly oldest: Iterator<string> = this.values();
+}
+
+export function remember(ids: RecentIds, txId: string, limit = 256): void {
   ids.add(txId);
-  if (ids.size > limit) ids.delete(ids.values().next().value!);
+  if (ids.size > limit) ids.delete(ids.oldest.next().value as string);
 }
 
 export class TransactionHistory {
-  readonly sent: Set<string> = new Set();
-  readonly received: Set<string> = new Set();
+  readonly sent: RecentIds = new RecentIds();
+  readonly received: RecentIds = new RecentIds();
   readonly limit: number;
 
   constructor(limit = 256) {
