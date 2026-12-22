@@ -10,13 +10,14 @@ use std::thread::{self, ThreadId};
 #[derive(Clone, Copy)]
 struct Context {
     depth: u32,
+    delivering: bool,
     origin: usize,
     writer: Option<ThreadId>,
 }
 
 thread_local! {
     static CONTEXT: Cell<Context> = const {
-        Cell::new(Context { depth: 0, origin: 0, writer: None })
+        Cell::new(Context { depth: 0, delivering: false, origin: 0, writer: None })
     };
 }
 
@@ -42,6 +43,27 @@ pub fn run_callback<R>(f: impl FnOnce() -> R) -> R {
     with_context(
         |cx| {
             cx.depth += 1;
+            cx.origin = 0;
+            cx.writer = None;
+        },
+        f,
+    )
+}
+
+/// Whether the current thread delivers queued entries somewhere up its call stack. Others may
+/// wait for it, so it must not wait for them.
+#[inline]
+pub(crate) fn is_delivering() -> bool {
+    CONTEXT.get().delivering
+}
+
+/// Like [`run_callback`], for the thread that drains a queue.
+#[inline]
+pub(crate) fn run_draining<R>(f: impl FnOnce() -> R) -> R {
+    with_context(
+        |cx| {
+            cx.depth += 1;
+            cx.delivering = true;
             cx.origin = 0;
             cx.writer = None;
         },
