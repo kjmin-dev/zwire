@@ -135,18 +135,22 @@ function settle(tr: Trie, node: PathTrieNode): void {
   tr.lim = Math.max(TRIE_CHUNK, tr.n * 2);
 }
 
-function sweep(node: PathTrieNode): void {
+/** Drops collected nodes and weakens strong ones nothing below watches. True if one is watched. */
+function sweep(node: PathTrieNode): boolean {
+  let watched = (node._sig.flags & F_WATCHING) !== 0;
   const ch = node._ch;
-  if (ch === undefined) return;
+  if (ch === undefined) return watched;
   for (const [k, entry] of ch) {
     const child = live(entry);
     if (child === undefined) ch.delete(k);
     else {
       node._tr.n++;
-      sweep(child);
+      if (sweep(child)) watched = true;
+      else if (child === entry) ch.set(k, new WeakRef(child));
     }
   }
   if (ch.size === 0) node._ch = undefined;
+  return watched;
 }
 
 function pruneTrie(node: PathTrieNode): void {
