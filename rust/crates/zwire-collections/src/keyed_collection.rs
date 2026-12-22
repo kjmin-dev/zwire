@@ -399,6 +399,35 @@ where
         out
     }
 
+    /// Extracts references to the sorted window `[offset, offset + limit)`.
+    pub fn range_refs(&self, offset: usize, limit: usize) -> Vec<&T> {
+        if limit == 0 || offset >= self.sorted.len() {
+            return Vec::new();
+        }
+        let take = limit.min(self.sorted.len() - offset);
+        let mut out = Vec::with_capacity(take);
+        for &(_, _, slot) in self.sorted.iter().skip(offset).take(take) {
+            out.push(&self.entry(slot).value);
+        }
+        out
+    }
+
+    /// Extracts cloned copies of the sorted window `[offset, offset + limit)`.
+    pub fn range(&self, offset: usize, limit: usize) -> Vec<T>
+    where
+        T: Clone,
+    {
+        if limit == 0 || offset >= self.sorted.len() {
+            return Vec::new();
+        }
+        let take = limit.min(self.sorted.len() - offset);
+        let mut out = Vec::with_capacity(take);
+        for &(_, _, slot) in self.sorted.iter().skip(offset).take(take) {
+            out.push(self.entry(slot).value.clone());
+        }
+        out
+    }
+
     /// Registers an incremental Top-K view with `O(1)` boundary pruning.
     pub fn watch_top_k(&mut self, k: usize) -> TopKViewId {
         let (slots, boundary) = self.extract_slots_and_boundary(k);

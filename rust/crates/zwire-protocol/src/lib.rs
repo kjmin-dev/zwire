@@ -17,6 +17,10 @@ mod session;
 mod ssr;
 mod sync_bridge;
 #[cfg(feature = "sync")]
+mod sync_collection;
+#[cfg(feature = "sync")]
+mod sync_session;
+#[cfg(feature = "sync")]
 mod threaded;
 mod wire;
 #[cfg(feature = "sync")]
@@ -25,6 +29,16 @@ pub use collection::{
     CollectionBridgeTarget, CollectionPatch, CollectionPatchOp, CollectionSyncAdapter,
     CollectionSyncBridge, CollectionSyncBridgeOptions, CollectionWireDelta,
     coalesce_collection_deltas, create_collection_sync_bridge,
+};
+#[cfg(feature = "sync")]
+pub use sync_collection::{
+    SyncCollectionSyncAdapter, SyncCollectionSyncBridge, SyncCollectionSyncBridgeOptions,
+    create_sync_collection_sync_bridge,
+};
+#[cfg(feature = "sync")]
+pub use sync_session::{
+    SyncOptimisticSettlement, SyncSettlementCallbacks, SyncWireFrameAdapter, SyncWireSession,
+    SyncWireSessionOptions, create_sync_wire_session,
 };
 #[cfg(feature = "sync")]
 pub use threaded::{

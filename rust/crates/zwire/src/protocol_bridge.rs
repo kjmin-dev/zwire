@@ -81,3 +81,80 @@ pub fn apply_map_store_patch<V: WireCodec + Clone + PartialEq + 'static>(
     }
     Ok(())
 }
+
+/// Binds an active [`zwire_tx::SyncOptimisticLayer`] to an in-flight v5 `tx_id` on a
+/// [`zwire_protocol::SyncWireSession`].
+#[cfg(all(feature = "sync", feature = "tx", feature = "protocol"))]
+pub fn bind_sync_optimistic_layer(
+    session: &zwire_protocol::SyncWireSession,
+    tx_id: impl Into<String>,
+    layer: zwire_tx::SyncOptimisticLayer,
+) {
+    let settle_cell = alloc::sync::Arc::new(std::sync::Mutex::new(Some(layer)));
+    let revert_cell = alloc::sync::Arc::clone(&settle_cell);
+    let callbacks = zwire_protocol::SyncSettlementCallbacks::new(
+        move |apply_server| {
+            let taken = settle_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut l) = taken {
+                l.settle();
+                apply_server();
+            }
+        },
+        move || {
+            let taken = revert_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut l) = taken {
+                l.revert();
+            }
+        },
+    );
+    session.bind_settlement(tx_id, callbacks);
+}
+
+/// Applies an inbound [`StatePatch`] (`set`, `delete`, or `fields`) directly to a
+/// [`crate::store::SyncMapStore<String, V>`] without waking subscribers of untouched fields.
+#[cfg(all(feature = "sync", feature = "protocol"))]
+pub fn apply_sync_map_store_patch<V: WireCodec + Clone + PartialEq + Send + Sync + 'static>(
+    store: &crate::store::SyncMapStore<String, V>,
+    patch: &StatePatch,
+) -> Result<(), WireError> {
+    match patch.op {
+        PatchOp::Fields => {
+            for dk in &patch.deletes {
+                store.delete_key(dk);
+            }
+            for (fk, fv) in &patch.fields {
+                let decoded = V::from_wire(fv)?;
+                store.set_key(fk.clone(), decoded);
+            }
+        }
+        PatchOp::Delete => {
+            let existing: Vec<String> = store.snapshot().into_keys().collect();
+            for k in existing {
+                store.delete_key(&k);
+            }
+        }
+        PatchOp::Set => {
+            let obj = patch
+                .value
+                .as_object()
+                .ok_or(WireError::TypeMismatch { expected: "Object" })?;
+            let existing: Vec<String> = store.snapshot().into_keys().collect();
+            for k in existing {
+                if !obj.contains_key(&k) {
+                    store.delete_key(&k);
+                }
+            }
+            for (fk, fv) in obj {
+                let decoded = V::from_wire(fv)?;
+                store.set_key(fk.clone(), decoded);
+            }
+        }
+    }
+    Ok(())
+}
