@@ -263,17 +263,17 @@ function enforceMaxEntries<K, V>(m: AtomMapImpl<K, V>, skipKey: K | typeof UNSET
       return;
     }
   }
-  const loose = new Set<K>();
+  let loose: Set<K> | undefined;
   m._lo = undefined;
   for (const [k, a] of m._m) {
     if (Object.is(k, skipKey) || isPinnedAtom(a)) {
-      if (!(a.flags & F_WATCHING)) loose.add(k);
+      if (!(a.flags & F_WATCHING)) (loose ??= new Set()).add(k);
       continue;
     }
     evictEntry(m, k, a);
     if (m._m.size <= mx) return;
   }
-  m._lo = loose;
+  m._lo = loose ?? new Set();
 }
 
 function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
