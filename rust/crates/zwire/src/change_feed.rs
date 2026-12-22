@@ -75,6 +75,15 @@ impl<C> Changes<C> {
     }
 }
 
+#[cfg(all(feature = "collections", feature = "tx"))]
+impl<C> Extend<C> for Changes<C> {
+    fn extend<I: IntoIterator<Item = C>>(&mut self, changes: I) {
+        for change in changes {
+            self.push(change);
+        }
+    }
+}
+
 type LocalListener<C> = Rc<dyn Fn(&[C])>;
 
 struct Batch<Q> {

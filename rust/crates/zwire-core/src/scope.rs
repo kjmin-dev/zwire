@@ -67,20 +67,23 @@ impl ValSlot {
     #[inline]
     fn from_any(val: AnyVal) -> Self {
         if let Some(&v) = val.downcast_ref::<i64>() {
-            Self::I64(v)
-        } else if let Some(&v) = val.downcast_ref::<u64>() {
-            Self::U64(v)
-        } else if let Some(&v) = val.downcast_ref::<f64>() {
-            Self::F64(v)
-        } else if let Some(&v) = val.downcast_ref::<i32>() {
-            Self::I32(v)
-        } else if let Some(&v) = val.downcast_ref::<u32>() {
-            Self::U32(v)
-        } else if let Some(&v) = val.downcast_ref::<usize>() {
-            Self::Usize(v)
-        } else if let Some(&v) = val.downcast_ref::<bool>() {
-            Self::Bool(v)
-        } else if val.is::<()>() {
+            return Self::I64(v);
+        }
+        // Each downcast is a virtual call, so ask only once for the other types.
+        let tid = (*val).type_id();
+        if tid == core::any::TypeId::of::<u64>() {
+            Self::U64(*val.downcast_ref::<u64>().expect("u64"))
+        } else if tid == core::any::TypeId::of::<f64>() {
+            Self::F64(*val.downcast_ref::<f64>().expect("f64"))
+        } else if tid == core::any::TypeId::of::<i32>() {
+            Self::I32(*val.downcast_ref::<i32>().expect("i32"))
+        } else if tid == core::any::TypeId::of::<u32>() {
+            Self::U32(*val.downcast_ref::<u32>().expect("u32"))
+        } else if tid == core::any::TypeId::of::<usize>() {
+            Self::Usize(*val.downcast_ref::<usize>().expect("usize"))
+        } else if tid == core::any::TypeId::of::<bool>() {
+            Self::Bool(*val.downcast_ref::<bool>().expect("bool"))
+        } else if tid == core::any::TypeId::of::<()>() {
             Self::Unit
         } else {
             Self::Boxed(val)

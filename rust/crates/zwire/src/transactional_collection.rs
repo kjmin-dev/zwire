@@ -17,7 +17,7 @@ use zwire_tx::{OptimisticLayer, on_settled};
 use crate::CollectionChange;
 use crate::change_feed::ChangeFeed;
 use crate::owned::Owned;
-use crate::row_log::{Counts, Edited, Index, Journal, Overlay, Policy, Rows, State};
+use crate::row_log::{Counts, Edited, Index, Journal, Overlay, Policy, Removed, Rows, State};
 
 type DynIdFn<T, K> = Rc<dyn Fn(&T) -> K>;
 type DynCmpFn<T> = Rc<dyn Fn(&T, &T) -> Ordering>;
@@ -133,7 +133,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
     fn range(&self, state: &LocalState<T, K>, offset: usize, limit: usize) -> Vec<T> {
         if !self.store.borrow().journal.is_empty() {
             // Dropped after the borrow, since rows may read the collection while being dropped.
-            let mut removed = Vec::new();
+            let mut removed = Removed::default();
             let create = || Self::empty_rows(&self.get_id, &self.compare, &self.filter);
             let mut store = self.store.borrow_mut();
             store
@@ -170,7 +170,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
         rows: Rows<T, K>,
         write: impl FnOnce(LocalState<T, K>),
     ) {
-        let mut removed = Vec::new();
+        let mut removed = Removed::default();
         let rev = self.last_rev.get() + 1;
         self.last_rev.set(rev);
         let origin = change_origin(scope);
@@ -225,7 +225,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
         }
         let rev = self.committed_rev(scope).unwrap_or_default();
         let track = self.feed.is_active();
-        let mut removed = Vec::new();
+        let mut removed = Removed::default();
         let mut store = self.store.borrow_mut();
         let Store { index, journal } = &mut *store;
         // Nothing can bring back what is newer than the committed state.
@@ -708,7 +708,7 @@ mod sync_tx_collection {
     use crate::CollectionChange;
     use crate::change_feed::{Changes, Source, SyncChangeFeed};
     use crate::owned::SyncOwned;
-    use crate::row_log::{Counts, Index, Journal, Overlay, Policy, Rows, State};
+    use crate::row_log::{Counts, Index, Journal, Overlay, Policy, Removed, Rows, State};
 
     type SyncIdFn<T, K> = Arc<dyn Fn(&T) -> K + Send + Sync>;
     type SyncCmpFn<T> = Arc<dyn Fn(&T, &T) -> Ordering + Send + Sync>;
@@ -717,7 +717,27 @@ mod sync_tx_collection {
     struct SyncCommit<T, K: Ord> {
         source: Source,
         /// Empty once the index has absorbed them.
-        rows: Mutex<Option<Rows<T, K>>>,
+        rows: RwLock<Option<Rows<T, K>>>,
+    }
+
+    impl<T, K: Ord> SyncCommit<T, K> {
+        const fn new(source: Source, rows: Rows<T, K>) -> Self {
+            Self {
+                source,
+                rows: RwLock::new(Some(rows)),
+            }
+        }
+
+        fn rows(&self) -> RwLockReadGuard<'_, Option<Rows<T, K>>> {
+            self.rows.read().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn take(&self) -> Option<Rows<T, K>> {
+            self.rows
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        }
     }
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -827,7 +847,7 @@ mod sync_tx_collection {
             }
             // The index cannot absorb these commits while it is locked.
             let log = state.log.after(index.absorbed);
-            let commits: Vec<_> = log.map(|(_, commit)| lock(&commit.rows)).collect();
+            let commits: Vec<_> = log.map(|(_, commit)| commit.rows()).collect();
             let mut overlays: Vec<&dyn Overlay<T, K>> = Vec::with_capacity(commits.len() + 1);
             for rows in commits.iter().filter_map(|rows| rows.as_ref()) {
                 overlays.push(rows);
@@ -869,7 +889,7 @@ mod sync_tx_collection {
         fn row_in(&self, state: &SyncState<T, K>, id: &K) -> Option<T> {
             let index = self.index();
             for (_, commit) in state.log.after(index.absorbed).rev() {
-                if let Some(row) = lock(&commit.rows).as_ref().and_then(|rows| rows.row(id)) {
+                if let Some(row) = commit.rows().as_ref().and_then(|rows| rows.row(id)) {
                     return row.row().cloned();
                 }
             }
@@ -905,10 +925,10 @@ mod sync_tx_collection {
             let Some(state) = published.downcast_ref::<SyncState<T, K>>() else {
                 return;
             };
-            let mut removed = Vec::new();
+            let mut removed = Removed::default();
             let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
             for (rev, commit) in state.log.after(index.absorbed) {
-                let rows = lock(&commit.rows).take();
+                let rows = commit.take();
                 if let Some(rows) = rows {
                     self.absorb_rows(&mut index, *rev, commit.source, rows, &mut removed);
                 }
@@ -923,7 +943,7 @@ mod sync_tx_collection {
             rev: u64,
             source: Source,
             rows: Rows<T, K>,
-            removed: &mut Vec<T>,
+            removed: &mut Removed<T>,
         ) {
             let changes = index.absorb(rev, rows, self.feed.is_active(), removed);
             if !changes.as_slice().is_empty() {
@@ -932,10 +952,7 @@ mod sync_tx_collection {
         }
 
         fn commit(&self, scope: &SyncScope, rows: Rows<T, K>) {
-            let commit = Arc::new(SyncCommit {
-                source: Source::current(),
-                rows: Mutex::new(Some(rows)),
-            });
+            let commit = Arc::new(SyncCommit::new(Source::current(), rows));
             let mut installed = false;
             let mut panics = CallbackPanics::default();
             panics.run(|| {
@@ -954,9 +971,9 @@ mod sync_tx_collection {
             let Ok(snapshot) = scope.atom_snapshot(self.overlay.handle().id()) else {
                 // The scope is disposed. Change listeners outlive it, like those of the other
                 // collections.
-                let mut removed = Vec::new();
+                let mut removed = Removed::default();
                 let mut index = self.index.write().unwrap_or_else(PoisonError::into_inner);
-                let rows = lock(&commit.rows).take();
+                let rows = commit.take();
                 if let Some(rows) = rows {
                     let rev = index.absorbed + 1;
                     self.absorb_rows(&mut index, rev, commit.source, rows, &mut removed);
@@ -1017,7 +1034,7 @@ mod sync_tx_collection {
             read: impl FnOnce(&SyncIndex<T, K>, &[&dyn Overlay<T, K>]) -> R,
         ) -> R {
             // Dropped after the locks.
-            let mut removed = Vec::new();
+            let mut removed = Removed::default();
             let shared = &self.shared;
             shared.read(state, |index, below| {
                 let mut log = lock(&self.log);
@@ -1072,7 +1089,7 @@ mod sync_tx_collection {
         }
 
         fn push(&self, rows: Rows<T, K>) {
-            let mut removed = Vec::new();
+            let mut removed = Removed::default();
             let mut log = lock(&self.log);
             let base = log.journal.last_rev();
             let source = Source::current();
@@ -1089,10 +1106,9 @@ mod sync_tx_collection {
                     Some((last, run)) if *last == source => drop(run.apply(rows)),
                     _ => runs.push((source, rows)),
                 });
-                let commits = runs.into_iter().map(|(source, rows)| {
-                    let rows = Mutex::new(Some(rows));
-                    Arc::new(SyncCommit { source, rows })
-                });
+                let commits = runs
+                    .into_iter()
+                    .map(|(source, rows)| Arc::new(SyncCommit::new(source, rows)));
                 lock(&self.log).commits.extend(commits);
             }
             lock(&self.log).commits.clone()
