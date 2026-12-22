@@ -35,14 +35,11 @@ use crate::session_state::{
     Delivery, HeldPanic, Position, SessionState, Unsent, is_foreign_log, log_name, replay_after,
     unsent,
 };
-use crate::sync_bridge::{
-    PatchOp, PatchOrigin, PendingLocalPatch, StatePatch, diff_object_into_pending,
-    materialize_pending_patches,
-};
+use crate::sync_bridge::{PatchOp, PatchOrigin, StatePatch, materialize_pending_patches};
 use crate::sync_collection::{DeltaBatch, UnsentDeltas, flush_after_batch};
 use crate::threaded::{
-    ApplyingThreads, apply_remote_sync_state_patches, sync_dehydrate, sync_delete_keyed,
-    sync_encode_committed, sync_hydrate,
+    ApplyingThreads, QueuedPatch, StateBatch, apply_remote_sync_state_patches, sync_dehydrate,
+    sync_delete_keyed, sync_encode_committed, sync_hydrate,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -293,13 +290,12 @@ struct SyncSessionPending {
     outgoing: VecDeque<Arc<StateBatch>>,
 }
 
-type StateBatch = BTreeMap<String, PendingLocalPatch>;
-
 impl SyncSessionPending {
     /// Values written locally, on any thread, whose patches are not sent yet.
     fn unsent(&self) -> BTreeMap<String, Unsent> {
         let outgoing = self.outgoing.iter().map(|states| &**states);
-        unsent(self.states.values().chain(outgoing).flatten())
+        let queued = self.states.values().chain(outgoing).flatten();
+        unsent(queued.map(|(key, queued)| (key, &queued.patch)))
     }
 }
 
@@ -484,7 +480,7 @@ impl SyncWireSession {
             p.states
                 .entry(thread::current().id())
                 .or_default()
-                .insert(key.to_owned(), PendingLocalPatch::Delete);
+                .insert(key.to_owned(), QueuedPatch::delete());
         }
         let writer = thread::current().id();
         flush_after_batch(&self.scope, self.token, writer, &self.flush_fn);
@@ -707,6 +703,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
         let replay_log = replay_log.clone();
         let adapter = Arc::clone(&adapter);
         let mk_tx_id = Arc::clone(&mk_tx_id);
+        let weak = scope.downgrade();
         let outbox = SyncOutbox::<(Arc<StateBatch>, DeltaBatch)>::default();
         Arc::new(move |writer| {
             if disposed.load(Ordering::Acquire) {
@@ -723,6 +720,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                 p.outgoing.push_back(Arc::clone(&states));
                 outbox.push((states, collections));
             }
+            let scope = weak.upgrade();
             outbox.drain(|(states, collections)| {
                 let taken = DropGuard::new(&pending, |pending| {
                     let sent = lock(pending).outgoing.pop_front();
@@ -732,7 +730,14 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     return;
                 }
                 let tx_id = mk_tx_id();
-                let patches = materialize_pending_patches((*states).clone(), &tx_id);
+                let mut latest = BTreeMap::new();
+                for (key, mut queued) in (*states).clone() {
+                    if let Some(scope) = &scope {
+                        queued.refresh(scope, &key);
+                    }
+                    latest.insert(key, queued.patch);
+                }
+                let patches = materialize_pending_patches(latest, &tx_id);
                 let col_patches = local_patches(collections, &tx_id);
                 if patches.is_empty() && col_patches.is_empty() {
                     return;
@@ -788,18 +793,13 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             };
             let use_fields = field_deltas_override
                 .unwrap_or_else(|| lock(&shared).negotiated.contains(&WireCapability::Fields));
+            let previous = use_fields
+                .then(|| sync_encode_committed(&sc, event.target, &event.previous))
+                .flatten();
             let queued = {
                 let mut p = lock(&pending);
-                let map = p.states.entry(thread::current().id()).or_default();
-                if use_fields
-                    && let Some(prev_wire) =
-                        sync_encode_committed(&sc, event.target, &event.previous)
-                {
-                    diff_object_into_pending(map, key, &prev_wire, &next_wire)
-                } else {
-                    map.insert(key, PendingLocalPatch::Set(next_wire));
-                    true
-                }
+                let batch = p.states.entry(thread::current().id()).or_default();
+                QueuedPatch::queue(batch, key, event, previous.as_ref(), next_wire)
             };
             if queued {
                 flush_after_batch(&sc, token, thread::current().id(), &flush_fn);

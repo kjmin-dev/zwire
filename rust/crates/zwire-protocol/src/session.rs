@@ -30,7 +30,7 @@ use crate::session_state::{
 use crate::ssr::{WireRegistry, dehydrate, delete_keyed, hydrate};
 use crate::sync_bridge::{
     PatchOp, PatchOrigin, PendingLocalPatch, StatePatch, apply_remote_state_patch,
-    diff_object_into_pending, materialize_pending_patches,
+    diff_object_into_pending, latest_committed, materialize_pending_patches,
 };
 use crate::wire::{WireCodec, WireValue};
 
@@ -991,7 +991,8 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     {
                         return;
                     }
-                    let Some(next_wire) = reg.encode(id, next_base) else {
+                    let next_base = latest_committed(&sc, id, next_base);
+                    let Some(next_wire) = reg.encode(id, &next_base) else {
                         return;
                     };
                     reg.clear_tombstone(&key);
