@@ -7,7 +7,7 @@ import {
   scheduleFlushHook,
 } from '../core/internal.ts';
 import type { ReactiveScope, Unsubscribe } from '../core/types.ts';
-import { encode } from './wire.ts';
+import { encodeCanonical, isPlainObject } from './wire.ts';
 
 export type CollectionPatchOp = 'upsert' | 'delete' | 'clear';
 
@@ -63,31 +63,6 @@ export interface CollectionSyncBridgeHandle {
   dispose(): void;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalize);
-  if (isPlainObject(value)) {
-    const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    const keys = Object.keys(value).toSorted();
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      const v = value[k];
-      if (v === undefined) continue;
-      Object.defineProperty(out, k, {
-        value: canonicalize(v),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    return out;
-  }
-  return value;
-}
-
 export function decodeCollectionPatches(input: unknown): CollectionPatch[] {
   const raw: unknown = typeof input === 'string' ? JSON.parse(input) : input;
   if (!Array.isArray(raw)) throw new TypeError('Expected a CollectionPatch array');
@@ -128,7 +103,7 @@ export function decodeCollectionPatches(input: unknown): CollectionPatch[] {
 
 export function encodeCollectionPatches(patches: readonly CollectionPatch[]): string {
   const validated = decodeCollectionPatches(patches);
-  return encode(canonicalize(validated));
+  return encodeCanonical(validated);
 }
 
 export function normalizeCollectionBinding(
@@ -148,7 +123,7 @@ function defaultWireIdOf(item: unknown): unknown {
 }
 
 function wireKey(id: unknown): string {
-  return encode(canonicalize(id));
+  return encodeCanonical(id);
 }
 
 export function coalesceCollectionDeltas(

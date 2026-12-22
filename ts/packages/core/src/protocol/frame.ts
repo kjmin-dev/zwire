@@ -2,7 +2,7 @@ import type { HydratedState } from './ssr.ts';
 import type { StatePatch } from './index.ts';
 import { decodeCollectionPatches, type CollectionPatch } from './collections.ts';
 import { decodePatches } from './transports/wire.ts';
-import { encode } from './wire.ts';
+import { encodeCanonical, isPlainObject } from './wire.ts';
 
 export const WIRE_PROTOCOL_VERSION = 5 as const;
 
@@ -158,10 +158,6 @@ export class WireNackError extends Error {
 const MAX_U64: bigint = (1n << 64n) - 1n;
 const MAX_SAFE_BIGINT: bigint = BigInt(Number.MAX_SAFE_INTEGER);
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 function assertAllowedKeys(obj: Record<string, unknown>, allowed: readonly string[]): void {
   const keys = Object.keys(obj);
   for (let i = 0; i < keys.length; i++) {
@@ -255,29 +251,6 @@ function readCapabilities(obj: Record<string, unknown>): WireCapability[] {
     out.push(cap);
   }
   return out;
-}
-
-function canonicalizeObject(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(canonicalizeObject);
-  }
-  if (isPlainObject(value)) {
-    const sorted: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    const keys = Object.keys(value).toSorted();
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      const v = value[k];
-      if (v === undefined) continue;
-      Object.defineProperty(sorted, k, {
-        value: canonicalizeObject(v),
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
-    return sorted;
-  }
-  return value;
 }
 
 export function negotiateCapabilities(
@@ -517,7 +490,7 @@ export function decodeFrame(input: unknown): WireFrame {
 
 export function encodeFrame(frame: WireFrame): string {
   const validated = decodeFrame(frame);
-  return encode(canonicalizeObject(validated));
+  return encodeCanonical(validated);
 }
 
 export function decodeWireMessage(input: unknown): WireMessage {
