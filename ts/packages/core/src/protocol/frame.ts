@@ -165,11 +165,15 @@ export function frameOf(body: Record<string, unknown>): WireFrame {
   return out as unknown as WireFrame;
 }
 
-/** Builds `frame`, which names every field that `raw` may have. */
-function finish(raw: Record<string, unknown>, frame: Record<string, unknown>): WireFrame {
+/** `frame` names every field that `raw` may have. */
+function checkFields(raw: Record<string, unknown>, frame: Record<string, unknown>): void {
   for (const k of Object.keys(raw)) {
     if (!Object.hasOwn(frame, k)) throw new TypeError(`Unexpected field '${k}' in WireFrame`);
   }
+}
+
+function finish(raw: Record<string, unknown>, frame: Record<string, unknown>): WireFrame {
+  checkFields(raw, frame);
   return frameOf(frame);
 }
 
@@ -328,15 +332,18 @@ export function decodeFrame(input: unknown): WireFrame {
       }
       const seq = readOptionalWireSeq(raw, 'seq');
       const requiresAck = readOptionalBoolean(raw, 'requiresAck');
-      return finish(raw, {
+      const txId = readNonEmptyString(raw, 'txId');
+      checkFields(raw, { v: 5, type, txId, seq, patches, collections, requiresAck });
+      // Decoded for every change, so not worth a loop.
+      return {
         v: 5,
-        type: 'patch',
-        txId: readNonEmptyString(raw, 'txId'),
-        seq,
-        patches,
-        collections,
-        requiresAck,
-      });
+        type,
+        txId,
+        ...(seq !== undefined && { seq }),
+        ...(patches && { patches }),
+        ...(collections && { collections }),
+        ...(requiresAck !== undefined && { requiresAck }),
+      };
     }
     case 'snapshot': {
       if (!Object.hasOwn(raw, 'state') || !isPlainObject(raw.state)) {

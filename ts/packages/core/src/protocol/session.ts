@@ -1,4 +1,4 @@
-import { TransactionHistory, isLocalChange, isLocalWrite, remember } from './history.ts';
+import { RecentIds, TransactionHistory, isLocalChange, isLocalWrite, remember } from './history.ts';
 import {
   applyCollectionPatchToBinding,
   materializeCollectionDeltas,
@@ -357,11 +357,11 @@ export function createWireSession(
     opts?.fieldDeltas !== undefined ? opts.fieldDeltas : negotiated.includes('fields');
   const history = new TransactionHistory(opts?.historySize);
   /** Received transactions that came in an ack or nack. */
-  const answered = new Set<string>();
+  const answered = new RecentIds();
   /** Transactions completed without their answer. */
-  const completed = new Set<string>();
+  const completed = new RecentIds();
   /** Own transactions whose sequenced broadcast was not applied, being an echo. */
-  const echoed = new Set<string>();
+  const echoed = new RecentIds();
   const gapBuffer = new Map<bigint, PatchFrame>();
   const pendingOptimistic = new Map<string, PendingOptimisticEntry>();
 
