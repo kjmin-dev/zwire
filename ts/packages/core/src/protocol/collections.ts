@@ -188,6 +188,30 @@ export function coalesceCollectionDeltas(
   return out;
 }
 
+export function materializeCollectionDeltas(
+  pending: Map<string, CollectionDelta[]>,
+  bindings: Map<string, CollectionBinding>,
+  txId: string,
+): CollectionPatch[] {
+  const patches: CollectionPatch[] = [];
+  for (const [collection, rawDeltas] of pending) {
+    const binding = bindings.get(collection);
+    for (const d of coalesceCollectionDeltas(rawDeltas, binding?.getId)) {
+      if (d.op === 'clear') {
+        patches.push({ collection, op: 'clear', origin: 'local', txId });
+      } else if (d.op === 'upsert') {
+        const item = binding?.encodeItem ? binding.encodeItem(d.item) : d.item;
+        patches.push({ collection, op: 'upsert', item, origin: 'local', txId });
+      } else {
+        const id = binding?.encodeId ? binding.encodeId(d.id) : d.id;
+        patches.push({ collection, op: 'delete', id, origin: 'local', txId });
+      }
+    }
+  }
+  pending.clear();
+  return patches;
+}
+
 export function applyCollectionPatchToBinding(
   binding: CollectionBinding,
   patch: CollectionPatch,
@@ -255,24 +279,7 @@ export function createCollectionSyncBridge(
     if (disposed || pending.size === 0) return;
     const txId = mkTxId();
     remember(history.sent, txId, history.limit);
-    const patches: CollectionPatch[] = [];
-    for (const [name, rawDeltas] of pending) {
-      const binding = bindings.get(name);
-      const coalesced = coalesceCollectionDeltas(rawDeltas, binding?.getId);
-      for (let i = 0; i < coalesced.length; i++) {
-        const d = coalesced[i]!;
-        if (d.op === 'clear') {
-          patches.push({ collection: name, op: 'clear', origin: 'local', txId });
-        } else if (d.op === 'upsert') {
-          const item = binding?.encodeItem ? binding.encodeItem(d.item) : d.item;
-          patches.push({ collection: name, op: 'upsert', item, origin: 'local', txId });
-        } else {
-          const id = binding?.encodeId ? binding.encodeId(d.id) : d.id;
-          patches.push({ collection: name, op: 'delete', id, origin: 'local', txId });
-        }
-      }
-    }
-    pending.clear();
+    const patches = materializeCollectionDeltas(pending, bindings, txId);
     if (patches.length === 0) return;
     let res: void | Promise<void>;
     if (opts.onPushError) {

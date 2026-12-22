@@ -46,6 +46,7 @@ import { test24Svelte5Adapter } from './svelte.test.ts';
 import { test28WireProtocolV5 } from './protocol_v5.test.ts';
 import { test29WsFaultInjectionChaos } from './ws_chaos.test.ts';
 import { test30ApiFreezeAndSoak } from './soak.test.ts';
+import { test31ProtocolRecovery, test32RecoverySimulation } from './protocol_recovery.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 const noop = (): void => {};
@@ -1860,6 +1861,16 @@ const SUITES: readonly Suite[] = [
     id: 30,
     name: 'Soak: v0.5.0 API freeze export verification + rapid scope/tx/collection/session create-dispose GC soak',
     fn: test30ApiFreezeAndSoak,
+  },
+  {
+    id: 31,
+    name: 'Protocol recovery: server restart & log identity, ack/nack commit rules, throwing observers',
+    fn: test31ProtocolRecovery,
+  },
+  {
+    id: 32,
+    name: 'Protocol simulation: 60 seeds of drops, reordering, reconnects, restarts, acks/nacks & throwing observers',
+    fn: test32RecoverySimulation,
   },
 ];
 
