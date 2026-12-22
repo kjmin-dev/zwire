@@ -817,15 +817,17 @@ impl SyncScopeInner {
         self.next_token
     }
 
+    /// Registers hooks on `dep`. Hands them back if the node is gone, so that the caller drops
+    /// them after releasing the lock.
     fn add_hook_entry(
         &mut self,
         dep: NodeId,
         token: u64,
-        on_watched: Option<SyncWatchedCallback>,
-        on_unwatched: Option<SyncUnwatchedCallback>,
-    ) {
+        watched: Option<SyncWatchedCallback>,
+        unwatched: Option<SyncUnwatchedCallback>,
+    ) -> Option<(Option<SyncWatchedCallback>, Option<SyncUnwatchedCallback>)> {
         let Some(n) = self.node_mut(dep) else {
-            return;
+            return Some((watched, unwatched));
         };
         n.flags |= F_HAS_HOOKS;
         let entry = self.hooks.entry(dep).or_insert_with(|| SyncHookEntry {
@@ -833,12 +835,9 @@ impl SyncScopeInner {
             unwatched: Vec::new(),
             cleanups: Vec::new(),
         });
-        if let Some(w) = on_watched {
-            entry.watched.push((token, w));
-        }
-        if let Some(u) = on_unwatched {
-            entry.unwatched.push((token, u));
-        }
+        entry.watched.extend(watched.map(|w| (token, w)));
+        entry.unwatched.extend(unwatched.map(|u| (token, u)));
+        None
     }
 
     fn claim_flush_for(&mut self, tid: Option<ThreadId>) -> bool {
@@ -1965,7 +1964,7 @@ impl SyncScope {
         });
         if on_watched.is_some() || on_unwatched.is_some() {
             let tok = inner.alloc_token();
-            inner.add_hook_entry(id, tok, on_watched, on_unwatched);
+            drop(inner.add_hook_entry(id, tok, on_watched, on_unwatched));
         }
         if let Some(key) = key {
             inner.keys.insert(key, id);
@@ -2057,7 +2056,7 @@ impl SyncScope {
         });
         if on_watched.is_some() || on_unwatched.is_some() {
             let tok = inner.alloc_token();
-            inner.add_hook_entry(id, tok, on_watched, on_unwatched);
+            drop(inner.add_hook_entry(id, tok, on_watched, on_unwatched));
         }
         if let Some(label) = label {
             inner.labels.insert(id, label);
@@ -2884,12 +2883,13 @@ impl SyncScope {
         hook: impl Fn() -> Option<SyncCleanupFn> + Send + Sync + 'static,
     ) -> SyncHookGuard {
         let dep = sig.into().id;
-        let token = {
+        let (token, rejected) = {
             let mut inner = self.lock();
             let tok = inner.alloc_token();
-            inner.add_hook_entry(dep, tok, Some(Arc::new(hook)), None);
-            tok
+            let rejected = inner.add_hook_entry(dep, tok, Some(Arc::new(hook)), None);
+            (tok, rejected)
         };
+        drop(rejected);
         let weak_sc = self.downgrade();
         SyncHookGuard::from_cancel(Box::new(move || {
             let Some(sc) = weak_sc.upgrade() else {
@@ -2933,12 +2933,13 @@ impl SyncScope {
         hook: impl Fn() + Send + Sync + 'static,
     ) -> SyncHookGuard {
         let dep = sig.into().id;
-        let token = {
+        let (token, rejected) = {
             let mut inner = self.lock();
             let tok = inner.alloc_token();
-            inner.add_hook_entry(dep, tok, None, Some(Arc::new(hook)));
-            tok
+            let rejected = inner.add_hook_entry(dep, tok, None, Some(Arc::new(hook)));
+            (tok, rejected)
         };
+        drop(rejected);
         let weak_sc = self.downgrade();
         SyncHookGuard::from_cancel(Box::new(move || {
             let Some(sc) = weak_sc.upgrade() else {

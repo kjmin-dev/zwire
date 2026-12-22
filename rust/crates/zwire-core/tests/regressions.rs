@@ -2,15 +2,19 @@
 //! that overlap an unwind.
 #![cfg(feature = "sync")]
 
+use core::cell::{Cell, RefCell};
 use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::panic::catch_unwind;
+use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
-use zwire_core::{Scope, SyncScope};
+use zwire_core::{
+    Atom, Scope, Subscription, SyncAtom, SyncComputedOptions, SyncScope, WeakScope, WeakSyncScope,
+};
 
 /// Fails instead of hanging the suite when `body` deadlocks.
 fn with_watchdog(body: impl FnOnce() + Send + 'static) {
@@ -22,6 +26,42 @@ fn with_watchdog(body: impl FnOnce() + Send + 'static) {
     match rx.recv_timeout(Duration::from_secs(20)) {
         Ok(()) | Err(RecvTimeoutError::Disconnected) => worker.join().expect("test body panicked"),
         Err(RecvTimeoutError::Timeout) => panic!("deadlock: the test body never finished"),
+    }
+}
+
+/// Payload whose destructor reads and writes its own scope.
+struct TouchOnDrop {
+    scope: WeakSyncScope,
+    drops: SyncAtom<i64>,
+}
+
+impl Drop for TouchOnDrop {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.upgrade() {
+            scope.update(self.drops, |n| n + 1);
+        }
+    }
+}
+
+struct LocalTouch {
+    scope: WeakScope,
+    drops: Atom<i64>,
+}
+
+impl LocalTouch {
+    fn new(scope: &Scope, drops: Atom<i64>) -> Self {
+        Self {
+            scope: scope.downgrade(),
+            drops,
+        }
+    }
+}
+
+impl Drop for LocalTouch {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.upgrade() {
+            scope.update(self.drops, |n| n + 1);
+        }
     }
 }
 
@@ -216,4 +256,148 @@ fn a_sustained_write_storm_does_not_trap_a_reader() {
         scope.set(a, -1);
         assert_eq!(scope.get(outer), 0);
     });
+}
+
+// ---------------------------------------------------------------------------
+// User values and closures dropped by the engine
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sync_equal_recomputation_drops_the_discarded_value_unlocked() {
+    struct Keyed(
+        i64,
+        #[expect(dead_code, reason = "dropped for effect")] TouchOnDrop,
+    );
+
+    with_watchdog(|| {
+        let scope = SyncScope::new();
+        let a = scope.atom(1i64);
+        let drops = scope.atom(0i64);
+        let weak = scope.downgrade();
+        let c = scope.computed_with(
+            move |cx, _| {
+                let touch = TouchOnDrop {
+                    scope: weak.clone(),
+                    drops,
+                };
+                Keyed(cx.get(a) / 10, touch)
+            },
+            SyncComputedOptions::new().equals(|x: &Keyed, y: &Keyed| x.0 == y.0),
+        );
+        assert_eq!(scope.with(c, |k| k.0), 0);
+        scope.set(a, 2);
+        assert_eq!(scope.with(c, |k| k.0), 0);
+        assert_eq!(scope.get(drops), 1);
+        scope.set(a, 10);
+        assert_eq!(scope.with(c, |k| k.0), 1);
+        assert_eq!(scope.get(drops), 2);
+        assert!(scope.dispose(c));
+        assert_eq!(scope.get(drops), 3);
+    });
+}
+
+#[test]
+fn hooks_on_a_disposed_signal_are_dropped_outside_the_guard() {
+    with_watchdog(|| {
+        let scope = SyncScope::new();
+        let drops = scope.atom(0i64);
+        let gone = scope.atom(0i64);
+        scope.dispose(gone);
+        let touch = || TouchOnDrop {
+            scope: scope.downgrade(),
+            drops,
+        };
+        let (watched, unwatched) = (touch(), touch());
+        drop(scope.on_watched(gone, move || {
+            let _ = &watched;
+            None
+        }));
+        drop(scope.on_unwatched(gone, move || {
+            let _ = &unwatched;
+        }));
+        assert_eq!(scope.get(drops), 2);
+    });
+
+    let scope = Scope::new();
+    let drops = scope.atom(0i64);
+    let gone = scope.atom(0i64);
+    scope.dispose(gone);
+    let (watched, unwatched) = (
+        LocalTouch::new(&scope, drops),
+        LocalTouch::new(&scope, drops),
+    );
+    drop(scope.on_watched(gone, move || {
+        let _ = &watched;
+        None
+    }));
+    drop(scope.on_unwatched(gone, move || {
+        let _ = &unwatched;
+    }));
+    assert_eq!(scope.get(drops), 2);
+}
+
+#[test]
+fn replaced_buffers_and_flush_hooks_are_dropped_outside_the_guard() {
+    use zwire_core::internal::{
+        alloc_token, buffer_hydrated_value, delete_hydrated_key, remove_flush_hook,
+        schedule_flush_hook,
+    };
+    let scope = Scope::new();
+    let drops = scope.atom(0i64);
+    let buffer =
+        || buffer_hydrated_value(&scope, "k".into(), Rc::new(LocalTouch::new(&scope, drops)));
+    buffer();
+    buffer();
+    assert_eq!(scope.get(drops), 1);
+    delete_hydrated_key(&scope, "k");
+    assert_eq!(scope.get(drops), 2);
+
+    let token = alloc_token(&scope);
+    let touch = LocalTouch::new(&scope, drops);
+    scope.batch(|| {
+        schedule_flush_hook(
+            &scope,
+            token,
+            Rc::new(move || {
+                let _ = &touch;
+            }),
+        );
+        remove_flush_hook(&scope, token);
+    });
+    assert_eq!(scope.get(drops), 3);
+}
+
+#[test]
+fn an_effect_cleanup_may_dispose_its_own_effect() {
+    type Slot = Rc<RefCell<Option<Subscription>>>;
+    let scope = Scope::new();
+    let a = scope.atom(0i64);
+    let runs = Rc::new(Cell::new(0));
+    for kind in 0..3 {
+        let slot = Slot::default();
+        let (cleanup_slot, count) = (Rc::clone(&slot), Rc::clone(&runs));
+        let body = move || -> Option<zwire_core::CleanupFn> {
+            count.update(|n| n + 1);
+            let slot = Rc::clone(&cleanup_slot);
+            Some(Box::new(move || drop(slot.borrow_mut().take())))
+        };
+        let sub = match kind {
+            0 => scope.effect(move |cx| {
+                let _ = cx.get(a);
+                body()
+            }),
+            1 => scope.split_effect(move |cx| cx.get(a), move |_, _| body()),
+            _ => scope.watch(
+                a,
+                move |_, _| body(),
+                zwire_core::WatchOptions { immediate: true },
+            ),
+        };
+        *slot.borrow_mut() = Some(sub);
+        runs.set(0);
+        scope.update(a, |v| v + 1);
+        scope.update(a, |v| v + 1);
+        assert_eq!(runs.get(), 0, "variant {kind} ran after disposing itself");
+        assert!(slot.borrow().is_none());
+    }
 }
