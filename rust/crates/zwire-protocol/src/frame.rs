@@ -241,6 +241,8 @@ pub enum WireFrame {
         retryable: Option<bool>,
         /// Optional corrective patches applied after reverting the optimistic layer.
         patches: Option<Vec<StatePatch>>,
+        /// Optional corrective collection patches applied after reverting the optimistic layer.
+        collections: Option<Vec<CollectionPatch>>,
     },
     /// Heartbeat probe.
     Ping {
@@ -585,6 +587,7 @@ impl WireFrame {
                 seq,
                 retryable,
                 patches,
+                collections,
             } => {
                 map.insert("type".to_owned(), WireValue::String("nack".to_owned()));
                 map.insert("txId".to_owned(), WireValue::String(tx_id.clone()));
@@ -603,6 +606,9 @@ impl WireFrame {
                 }
                 if let Some(ps) = patches {
                     map.insert("patches".to_owned(), patches_to_wire(ps));
+                }
+                if let Some(cs) = collections {
+                    map.insert("collections".to_owned(), collection_patches_to_wire(cs));
                 }
             }
             Self::Ping { ts, seq } => {
@@ -805,11 +811,16 @@ impl WireFrame {
                         "seq",
                         "retryable",
                         "patches",
+                        "collections",
                     ],
                 )?;
                 let code = WireErrorCode::parse(&req_non_empty_str(obj, "code")?)?;
                 let patches = match obj.get("patches") {
                     Some(v) => Some(parse_patches_array(v)?),
+                    None => None,
+                };
+                let collections = match obj.get("collections") {
+                    Some(v) => Some(parse_collection_patches_array(v)?),
                     None => None,
                 };
                 Ok(Self::Nack {
@@ -819,6 +830,7 @@ impl WireFrame {
                     seq: opt_u64(obj, "seq")?,
                     retryable: opt_bool(obj, "retryable")?,
                     patches,
+                    collections,
                 })
             }
             "ping" => {

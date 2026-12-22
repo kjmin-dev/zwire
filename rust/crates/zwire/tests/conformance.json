@@ -220,10 +220,12 @@
     "welcome": "{\"capabilities\":[\"ack\",\"heartbeat\",\"resume\"],\"heartbeatMs\":15000,\"peerId\":\"srv_1\",\"resumed\":true,\"seq\":42,\"type\":\"welcome\",\"v\":5}",
     "patch": "{\"patches\":[{\"key\":\"count\",\"origin\":\"remote\",\"txId\":\"srv_1:7\",\"value\":99}],\"seq\":43,\"txId\":\"srv_1:7\",\"type\":\"patch\",\"v\":5}",
     "patchBigSeq": "{\"patches\":[{\"key\":\"count\",\"origin\":\"remote\",\"txId\":\"srv_1:8\",\"value\":100}],\"seq\":\"9007199254740992\",\"txId\":\"srv_1:8\",\"type\":\"patch\",\"v\":5}",
+    "patchBigSeqNext": "{\"patches\":[{\"key\":\"count\",\"origin\":\"remote\",\"txId\":\"srv_1:9\",\"value\":101}],\"seq\":\"9007199254740993\",\"txId\":\"srv_1:9\",\"type\":\"patch\",\"v\":5}",
     "snapshot": "{\"seq\":100,\"state\":{\"count\":42,\"user\":\"Ada\"},\"type\":\"snapshot\",\"v\":5}",
     "resume": "{\"afterSeq\":42,\"type\":\"resume\",\"v\":5}",
     "ack": "{\"patches\":[{\"key\":\"balance\",\"origin\":\"remote\",\"txId\":\"srv_1:9\",\"value\":850}],\"seq\":44,\"txId\":\"cli_1:3\",\"type\":\"ack\",\"v\":5}",
     "nack": "{\"code\":\"CONFLICT\",\"reason\":\"insufficient balance\",\"retryable\":false,\"txId\":\"cli_1:4\",\"type\":\"nack\",\"v\":5}",
+    "nackWithCollections": "{\"code\":\"CONFLICT\",\"collections\":[{\"collection\":\"orders\",\"id\":1,\"op\":\"delete\",\"origin\":\"remote\",\"txId\":\"srv_1:10\"}],\"reason\":\"order rejected\",\"retryable\":false,\"seq\":\"9007199254740995\",\"txId\":\"cli_1:5\",\"type\":\"nack\",\"v\":5}",
     "ping": "{\"seq\":44,\"ts\":1733550000000,\"type\":\"ping\",\"v\":5}",
     "pong": "{\"seq\":44,\"ts\":1733550000000,\"type\":\"pong\",\"v\":5}",
     "error": "{\"code\":\"RESUME_EXPIRED\",\"message\":\"afterSeq 1 is outside retention window\",\"recoverable\":true,\"seq\":100,\"type\":\"error\",\"v\":5}"

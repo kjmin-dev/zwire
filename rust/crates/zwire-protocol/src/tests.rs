@@ -879,3 +879,75 @@ fn decode_and_encode_keyed_wire_roundtrip() {
     );
     assert!(crate::decode_keyed_wire(&scope, "count", &WireValue::Bool(true)).is_err());
 }
+
+#[test]
+fn wire_v5_nack_collections_and_ack_nack_gap_detection() {
+    use crate::{
+        CollectionPatch, WireErrorCode, WireFrame, WireFrameAdapter, WireSessionOptions,
+        WireSessionRole, WireSessionState, create_wire_session,
+    };
+
+    struct CapturingAdapter {
+        sent: Rc<RefCell<Vec<WireFrame>>>,
+        deliver: Rc<RefCell<Option<Box<dyn Fn(&WireFrame)>>>>,
+    }
+    impl WireFrameAdapter for CapturingAdapter {
+        fn send(&self, frame: &WireFrame) {
+            self.sent.borrow_mut().push(frame.clone());
+        }
+        fn subscribe(&self, on_frame: Box<dyn Fn(&WireFrame)>) -> CleanupFn {
+            *self.deliver.borrow_mut() = Some(on_frame);
+            Box::new(|| {})
+        }
+    }
+
+    let nack = WireFrame::Nack {
+        tx_id: "cli:1".to_owned(),
+        code: WireErrorCode::Conflict,
+        reason: Some("rejected".to_owned()),
+        seq: Some(9_007_199_254_740_995),
+        retryable: Some(false),
+        patches: None,
+        collections: Some(vec![CollectionPatch::delete(
+            "orders",
+            WireValue::Int(1),
+            PatchOrigin::Remote,
+            "srv:n1",
+        )]),
+    };
+    let json = nack.to_json();
+    let decoded = WireFrame::from_json(&json).unwrap();
+    assert_eq!(decoded, nack);
+
+    // Out-of-order seq on Ack triggers on_gap and transitions to Resuming
+    let scope = Scope::new();
+    let sent: Rc<RefCell<Vec<WireFrame>>> = Rc::new(RefCell::new(Vec::new()));
+    let deliver: Rc<RefCell<Option<Box<dyn Fn(&WireFrame)>>>> = Rc::new(RefCell::new(None));
+    let gaps: Rc<RefCell<Vec<(u64, u64)>>> = Rc::new(RefCell::new(Vec::new()));
+    let gaps_cb = Rc::clone(&gaps);
+    let mut session = create_wire_session(
+        &scope,
+        CapturingAdapter {
+            sent: Rc::clone(&sent),
+            deliver: Rc::clone(&deliver),
+        },
+        WireSessionOptions::new()
+            .role(WireSessionRole::Client)
+            .auto_handshake(false)
+            .initial_seq(10)
+            .on_gap(move |expected, received| gaps_cb.borrow_mut().push((expected, received))),
+    );
+    (deliver.borrow().as_ref().unwrap())(&WireFrame::Ack {
+        tx_id: "cli:2".to_owned(),
+        seq: Some(15),
+        patches: None,
+        collections: None,
+    });
+    assert_eq!(session.state(), WireSessionState::Resuming);
+    assert_eq!(*gaps.borrow(), vec![(11, 15)]);
+    assert!(matches!(
+        sent.borrow().last(),
+        Some(WireFrame::Resume { after_seq: 10, .. })
+    ));
+    session.dispose();
+}

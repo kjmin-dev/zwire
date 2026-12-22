@@ -79,7 +79,9 @@ export async function test30ApiFreezeAndSoak(): Promise<void> {
   ]);
   assertExports('@zwire/core/protocol/transports', transports, [
     'createBroadcastChannelAdapter',
+    'createBroadcastChannelFrameAdapter',
     'createEventSourceAdapter',
+    'createEventSourceFrameAdapter',
     'createIndexedDbAdapter',
     'createLocalStorageAdapter',
     'createWebSocketAdapter',

@@ -5,13 +5,20 @@ export {
   type LocalStorageOptions,
   type IndexedDbOptions,
 } from './persistence.ts';
-export { createBroadcastChannelAdapter, type BroadcastChannelOptions } from './channel.ts';
+export {
+  createBroadcastChannelAdapter,
+  createBroadcastChannelFrameAdapter,
+  type BroadcastChannelOptions,
+  type BroadcastChannelFrameOptions,
+} from './channel.ts';
 export {
   createWebSocketAdapter,
   createWebSocketFrameAdapter,
   createEventSourceAdapter,
+  createEventSourceFrameAdapter,
   type NetworkOptions,
   type WebSocketOptions,
   type WebSocketFrameOptions,
   type EventSourceOptions,
+  type EventSourceFrameOptions,
 } from './network.ts';

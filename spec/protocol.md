@@ -143,7 +143,7 @@ Capability negotiation computes the deterministic lexicographically sorted set i
 | `"snapshot"` | `v`, `type`, `seq`, `state` | `collections` | Full committed `HydratedState` (+ optional collection row snapshots) resync at LSN `seq` |
 | `"resume"` | `v`, `type`, `afterSeq` | `sessionId` | Requests replay of all sequenced frames with `seq > afterSeq` |
 | `"ack"` | `v`, `type`, `txId` | `seq`, `patches`, `collections` | Confirms `txId`, atomically settling bound `OptimisticLayer` (with optional authoritative `patches`/`collections`) |
-| `"nack"` | `v`, `type`, `txId`, `code` | `reason`, `seq`, `retryable`, `patches` | Rejects `txId`, reverting bound `OptimisticLayer` and applying optional corrective `patches` |
+| `"nack"` | `v`, `type`, `txId`, `code` | `reason`, `seq`, `retryable`, `patches`, `collections` | Rejects `txId`, reverting bound `OptimisticLayer` and applying optional corrective `patches`/`collections` |
 | `"ping"` | `v`, `type` | `ts`, `seq` | Heartbeat probe; receiver MUST reply with `pong` echoing `ts` |
 | `"pong"` | `v`, `type` | `ts`, `seq` | Heartbeat response echoing `ping.ts` for RTT measurement |
 | `"error"` | `v`, `type`, `code`, `message`, `recoverable` | `txId`, `seq`, `details` | Structured protocol or application error |
@@ -154,17 +154,17 @@ Capability negotiation computes the deterministic lexicographically sorted set i
 
 ### 5.4 Sequencing, Gap Detection & Resume Semantics
 
-1. **Monotonic LSN (`seq`):** Authoritative emitters assign strictly increasing `seq` (`1, 2, 3, ...`) to each sequenced `patch` frame and retain recent frames in a bounded `ReplayLog`.
+1. **Monotonic LSN (`seq`):** Authoritative emitters assign strictly increasing `seq` (`1, 2, 3, ...`, lossless full `u64` range including values `> 2^53 - 1` via `BigInt` in TypeScript) to each sequenced `patch` frame and retain recent frames in a bounded `ReplayLog`.
 2. **Duplicate suppression:** Receivers track `lastAppliedSeq`. Any inbound sequenced `patch` with `seq <= lastAppliedSeq` MUST be ignored idempotently.
 3. **Contiguous apply:** When `seq === lastAppliedSeq + 1`, the receiver applies the batch atomically, advances `lastAppliedSeq = seq`, and immediately drains any buffered contiguous frames (`seq + 1`, `seq + 2`, ...).
-4. **Gap detection & `resume(afterSeq)`:** When `seq > lastAppliedSeq + 1`, the receiver buffers the out-of-order frame (bounded by `maxGapBuffer`) and emits a deduplicated `{ "v": 5, "type": "resume", "afterSeq": lastAppliedSeq }`.
+4. **Gap detection & `resume(afterSeq)`:** When `seq > lastAppliedSeq + 1` on a sequenced `patch`, `ack`, or `nack`, the receiver buffers out-of-order `patch` frames (bounded by `maxGapBuffer`), transitions to `resuming`, and emits a deduplicated `{ "v": 5, "type": "resume", "afterSeq": lastAppliedSeq }`.
 5. **Replay or `snapshot` fallback:** On receiving `resume(afterSeq)`, the sender replays all frames with `seq > afterSeq` from its `ReplayLog`. If `afterSeq` has been evicted from the retention window, the sender emits a `snapshot` frame at its current head `seq` (or an `error` frame with `code: "RESUME_EXPIRED"`, `recoverable: true`). Applying `snapshot` resets `lastAppliedSeq = snapshot.seq`, discards buffered frames `<= snapshot.seq`, and drains any contiguous buffered frames `> snapshot.seq`.
 
 ### 5.5 ACK/NACK Optimistic Settlement
 
 1. Clients may bind an in-flight `txId` to an active `OptimisticLayer`.
 2. On receiving `ack { txId, seq?, patches? }`, the session atomically settles the bound layer (`layer.settle(...)`), applying any authoritative `ack.patches` inside the same zero-flicker batch while suppressing outbound echo.
-3. On receiving `nack { txId, code, reason?, patches? }`, the session reverts the bound layer (`layer.revert()`), then applies any corrective `nack.patches`.
+3. On receiving `nack { txId, code, reason?, patches?, collections? }`, the session reverts the bound layer (`layer.revert()`), then applies any corrective `nack.patches` and `nack.collections`.
 
 ---
 

@@ -51,41 +51,60 @@ export interface OptimisticLayerLike {
   revert(): void;
 }
 
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const MAX_U64_BIGINT = 18446744073709551615n;
+
+function toSeqBigInt(seq: WireSeq): bigint {
+  if (typeof seq === 'bigint') {
+    if (seq < 0n || seq > MAX_U64_BIGINT) {
+      throw new RangeError(`WireSeq out of u64 range: ${seq}`);
+    }
+    return seq;
+  }
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    throw new RangeError(`WireSeq must be a non-negative safe integer or u64 bigint: ${seq}`);
+  }
+  return BigInt(seq);
+}
+
+function toWireSeq(seq: bigint): WireSeq {
+  return seq <= MAX_SAFE_BIGINT ? Number(seq) : seq;
+}
+
 export interface WireFrameAdapter {
   send(frame: WireFrame): void | Promise<void>;
   subscribe(onFrame: (frame: WireFrame) => void): Unsubscribe;
+  /** Optional reconnect hook used by `createWireSession` when `autoResume !== false`. */
+  onReconnect?(callback: () => void): Unsubscribe;
 }
 
 export type WireSessionState = 'idle' | 'handshaking' | 'ready' | 'resuming' | 'closed';
 
 export type ReplaySinceResult =
   | { readonly kind: 'patches'; readonly frames: readonly PatchFrame[] }
-  | { readonly kind: 'expired'; readonly headSeq: number };
+  | { readonly kind: 'expired'; readonly headSeq: WireSeq };
 
 export class ReplayLog {
   readonly maxEntries: number;
-  private _headSeq: number;
-  private readonly _entries: PatchFrame[];
+  private _headSeq: bigint;
+  private readonly _entries: { readonly seq: bigint; readonly frame: PatchFrame }[];
 
-  constructor(maxEntries = 256, initialSeq = 0) {
+  constructor(maxEntries = 256, initialSeq: WireSeq = 0) {
     if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
       throw new RangeError('ReplayLog maxEntries must be a positive safe integer');
     }
-    if (!Number.isSafeInteger(initialSeq) || initialSeq < 0) {
-      throw new RangeError('ReplayLog initialSeq must be a non-negative safe integer');
-    }
     this.maxEntries = maxEntries;
-    this._headSeq = initialSeq;
+    this._headSeq = toSeqBigInt(initialSeq);
     this._entries = [];
   }
 
-  get headSeq(): number {
-    return this._headSeq;
+  get headSeq(): WireSeq {
+    return toWireSeq(this._headSeq);
   }
 
-  get oldestSeq(): number | undefined {
+  get oldestSeq(): WireSeq | undefined {
     const first = this._entries[0];
-    return first !== undefined ? Number(first.seq) : undefined;
+    return first !== undefined ? toWireSeq(first.seq) : undefined;
   }
 
   get size(): number {
@@ -97,7 +116,9 @@ export class ReplayLog {
     patches: readonly StatePatch[],
     collections?: readonly CollectionPatch[],
   ): PatchFrame {
-    const seq = ++this._headSeq;
+    const seqBig = this._headSeq + 1n;
+    this._headSeq = seqBig;
+    const seq = toWireSeq(seqBig);
     const frame: PatchFrame = {
       v: WIRE_PROTOCOL_VERSION,
       type: 'patch',
@@ -108,7 +129,7 @@ export class ReplayLog {
         ? { collections: collections.map((c) => ({ ...c })) }
         : {}),
     };
-    this._entries.push(frame);
+    this._entries.push({ seq: seqBig, frame });
     if (this._entries.length > this.maxEntries) {
       this._entries.shift();
     }
@@ -116,18 +137,18 @@ export class ReplayLog {
   }
 
   since(afterSeq: WireSeq): ReplaySinceResult {
-    const target = Number(afterSeq);
+    const target = toSeqBigInt(afterSeq);
     if (target >= this._headSeq) {
       return { kind: 'patches', frames: [] };
     }
-    const oldest = this.oldestSeq;
-    if (oldest === undefined || target + 1 < oldest) {
-      return { kind: 'expired', headSeq: this._headSeq };
+    const oldest = this._entries[0]?.seq;
+    if (oldest === undefined || target + 1n < oldest) {
+      return { kind: 'expired', headSeq: toWireSeq(this._headSeq) };
     }
     const out: PatchFrame[] = [];
     for (let i = 0; i < this._entries.length; i++) {
       const entry = this._entries[i]!;
-      if (Number(entry.seq) > target) out.push(entry);
+      if (entry.seq > target) out.push(entry.frame);
     }
     return { kind: 'patches', frames: out };
   }
@@ -154,6 +175,7 @@ export interface NackOptions {
   seq?: WireSeq;
   retryable?: boolean;
   patches?: readonly StatePatch[];
+  collections?: readonly CollectionPatch[];
 }
 
 export interface SendErrorOptions {
@@ -170,6 +192,8 @@ export interface WireSessionOptions {
   sessionId?: string;
   capabilities?: readonly WireCapability[];
   autoHandshake?: boolean;
+  /** Automatically re-run `handshake(lastAppliedSeq)` when `adapter.onReconnect` fires (default: true). */
+  autoResume?: boolean;
   atoms?: Record<string, WritableSignal<any>>;
   collections?: Record<string, SyncableCollection | CollectionBinding>;
   fieldDeltas?: boolean;
@@ -177,13 +201,13 @@ export interface WireSessionOptions {
   createTxId?: () => string;
   historySize?: number;
   replayLog?: ReplayLog;
-  initialSeq?: number;
+  initialSeq?: WireSeq;
   maxGapBuffer?: number;
   heartbeatMs?: number;
   heartbeatTimeoutMs?: number;
   onDelete?: (key: string) => void;
-  onReady?: (capabilities: readonly WireCapability[], headSeq: number) => void;
-  onGap?: (expectedSeq: number, receivedSeq: number) => void;
+  onReady?: (capabilities: readonly WireCapability[], headSeq: WireSeq) => void;
+  onGap?: (expectedSeq: WireSeq, receivedSeq: WireSeq) => void;
   onProtocolError?: (frame: ErrorFrame) => void;
   onHeartbeatTimeout?: () => void;
   onSendError?: (error: unknown, frame: WireFrame) => void;
@@ -193,7 +217,7 @@ export interface WireSessionHandle {
   readonly state: WireSessionState;
   readonly peerId: string;
   readonly negotiatedCapabilities: readonly WireCapability[];
-  readonly lastAppliedSeq: number;
+  readonly lastAppliedSeq: WireSeq;
   readonly lastRttMs: number | undefined;
   readonly pendingCount: number;
   handshake(afterSeq?: WireSeq): void;
@@ -298,9 +322,9 @@ export function createWireSession(
 
   let state: WireSessionState = 'idle';
   let negotiated: WireCapability[] = [];
-  let lastAppliedSeq = opts?.initialSeq ?? 0;
+  let lastAppliedSeq: bigint = opts?.initialSeq !== undefined ? toSeqBigInt(opts.initialSeq) : 0n;
   let lastRttMs: number | undefined;
-  let resumeRequestedFor: number | undefined;
+  let resumeRequestedFor: bigint | undefined;
   let disposed = false;
   let applyingRemote = false;
 
@@ -315,7 +339,7 @@ export function createWireSession(
   const useFieldDeltas = (): boolean =>
     opts?.fieldDeltas !== undefined ? opts.fieldDeltas : negotiated.includes('fields');
   const history = new TransactionHistory(opts?.historySize);
-  const gapBuffer = new Map<number, PatchFrame>();
+  const gapBuffer = new Map<bigint, PatchFrame>();
   const pendingOptimistic = new Map<string, PendingOptimisticEntry>();
 
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -367,7 +391,7 @@ export function createWireSession(
       v: WIRE_PROTOCOL_VERSION,
       type: 'ping',
       ts,
-      ...(lastAppliedSeq > 0 ? { seq: lastAppliedSeq } : {}),
+      ...(lastAppliedSeq > 0n ? { seq: toWireSeq(lastAppliedSeq) } : {}),
     });
     const timeoutMs = opts?.heartbeatTimeoutMs ?? (activeHeartbeatMs ? activeHeartbeatMs * 2 : 0);
     if (timeoutMs > 0 && pongTimer === undefined) {
@@ -440,14 +464,14 @@ export function createWireSession(
       }
     }
     if (frame.seq !== undefined) {
-      const seqNum = Number(frame.seq);
-      if (seqNum > lastAppliedSeq) lastAppliedSeq = seqNum;
+      const seqBig = toSeqBigInt(frame.seq);
+      if (seqBig > lastAppliedSeq) lastAppliedSeq = seqBig;
     }
   };
 
   const drainGapBuffer = (): void => {
     for (;;) {
-      const nextSeq = lastAppliedSeq + 1;
+      const nextSeq = lastAppliedSeq + 1n;
       const buffered = gapBuffer.get(nextSeq);
       if (!buffered) break;
       gapBuffer.delete(nextSeq);
@@ -496,8 +520,9 @@ export function createWireSession(
           ...(patches.length > 0 ? { patches } : {}),
           ...(colPatches.length > 0 ? { collections: colPatches } : {}),
         };
-    if (frame.seq !== undefined && Number(frame.seq) > lastAppliedSeq) {
-      lastAppliedSeq = Number(frame.seq);
+    if (frame.seq !== undefined) {
+      const seqBig = toSeqBigInt(frame.seq);
+      if (seqBig > lastAppliedSeq) lastAppliedSeq = seqBig;
     }
     sendFrame(frame);
   };
@@ -577,7 +602,7 @@ export function createWireSession(
   }
 
   const sendSnapshotFrame = (): void => {
-    const seq = opts?.replayLog ? opts.replayLog.headSeq : lastAppliedSeq;
+    const seq = opts?.replayLog ? opts.replayLog.headSeq : toWireSeq(lastAppliedSeq);
     const raw = dehydrate(sc);
     let stateSnap = raw;
     if (filter) {
@@ -632,7 +657,7 @@ export function createWireSession(
     switch (frame.type) {
       case 'hello': {
         negotiated = negotiateCapabilities(localCapabilities, frame.capabilities);
-        const headSeq = opts?.replayLog ? opts.replayLog.headSeq : lastAppliedSeq;
+        const headSeq = opts?.replayLog ? opts.replayLog.headSeq : toWireSeq(lastAppliedSeq);
         let resumed: boolean | undefined;
         let replayFrames: readonly PatchFrame[] | undefined;
         let needSnapshot = false;
@@ -668,9 +693,9 @@ export function createWireSession(
 
       case 'welcome': {
         negotiated = negotiateCapabilities(localCapabilities, frame.capabilities);
-        const headSeq = Number(frame.seq);
-        if (frame.resumed !== true && lastAppliedSeq === 0 && headSeq > 0) {
-          lastAppliedSeq = headSeq;
+        const headSeqBig = toSeqBigInt(frame.seq);
+        if (frame.resumed !== true && lastAppliedSeq === 0n && headSeqBig > 0n) {
+          lastAppliedSeq = headSeqBig;
         }
         state = 'ready';
         if (negotiated.includes('heartbeat')) {
@@ -678,7 +703,7 @@ export function createWireSession(
             frame.heartbeatMs !== undefined ? Number(frame.heartbeatMs) : opts?.heartbeatMs;
           startHeartbeat(interval);
         }
-        opts?.onReady?.(negotiated, headSeq);
+        opts?.onReady?.(negotiated, toWireSeq(headSeqBig));
         break;
       }
 
@@ -687,27 +712,27 @@ export function createWireSession(
           applyPatchFrame(frame);
           break;
         }
-        const seqNum = Number(frame.seq);
-        if (seqNum <= lastAppliedSeq) {
+        const seqBig = toSeqBigInt(frame.seq);
+        if (seqBig <= lastAppliedSeq) {
           // Duplicate or already applied frame; ignore idempotently.
           break;
         }
-        if (seqNum === lastAppliedSeq + 1) {
+        if (seqBig === lastAppliedSeq + 1n) {
           applyPatchFrame(frame);
           drainGapBuffer();
         } else {
           // Gap detected!
           if (gapBuffer.size < maxGapBuffer) {
-            gapBuffer.set(seqNum, frame);
+            gapBuffer.set(seqBig, frame);
           }
           state = 'resuming';
-          opts?.onGap?.(lastAppliedSeq + 1, seqNum);
+          opts?.onGap?.(toWireSeq(lastAppliedSeq + 1n), toWireSeq(seqBig));
           if (resumeRequestedFor !== lastAppliedSeq) {
             resumeRequestedFor = lastAppliedSeq;
             sendFrame({
               v: WIRE_PROTOCOL_VERSION,
               type: 'resume',
-              afterSeq: lastAppliedSeq,
+              afterSeq: toWireSeq(lastAppliedSeq),
               ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
             });
           }
@@ -716,7 +741,7 @@ export function createWireSession(
       }
 
       case 'snapshot': {
-        const snapSeq = Number(frame.seq);
+        const snapSeq = toSeqBigInt(frame.seq);
         applyingRemote = true;
         try {
           hydrate(sc, frame.state);
@@ -758,8 +783,14 @@ export function createWireSession(
       case 'ack': {
         const entry = pendingOptimistic.get(frame.txId);
         if (entry) pendingOptimistic.delete(frame.txId);
-        if (frame.seq !== undefined && Number(frame.seq) === lastAppliedSeq + 1) {
-          lastAppliedSeq = Number(frame.seq);
+        let gapReceived: bigint | undefined;
+        if (frame.seq !== undefined) {
+          const seqBig = toSeqBigInt(frame.seq);
+          if (seqBig === lastAppliedSeq + 1n) {
+            lastAppliedSeq = seqBig;
+          } else if (seqBig > lastAppliedSeq + 1n) {
+            gapReceived = seqBig;
+          }
         }
         const patches = frame.patches;
         const cols = frame.collections;
@@ -791,28 +822,71 @@ export function createWireSession(
         } else {
           applyAckPayloads();
         }
-        drainGapBuffer();
+        if (gapReceived !== undefined) {
+          state = 'resuming';
+          opts?.onGap?.(toWireSeq(lastAppliedSeq + 1n), toWireSeq(gapReceived));
+          if (resumeRequestedFor !== lastAppliedSeq) {
+            resumeRequestedFor = lastAppliedSeq;
+            sendFrame({
+              v: WIRE_PROTOCOL_VERSION,
+              type: 'resume',
+              afterSeq: toWireSeq(lastAppliedSeq),
+              ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+            });
+          }
+        } else {
+          drainGapBuffer();
+        }
         break;
       }
 
       case 'nack': {
         const entry = pendingOptimistic.get(frame.txId);
         if (entry) pendingOptimistic.delete(frame.txId);
-        if (frame.seq !== undefined && Number(frame.seq) === lastAppliedSeq + 1) {
-          lastAppliedSeq = Number(frame.seq);
+        let gapReceived: bigint | undefined;
+        if (frame.seq !== undefined) {
+          const seqBig = toSeqBigInt(frame.seq);
+          if (seqBig === lastAppliedSeq + 1n) {
+            lastAppliedSeq = seqBig;
+          } else if (seqBig > lastAppliedSeq + 1n) {
+            gapReceived = seqBig;
+          }
         }
         if (entry && entry.layer.active) {
           entry.layer.revert();
         }
-        if (frame.patches && frame.patches.length > 0) {
-          const accepted = history.accept(frame.patches);
-          if (accepted.length) applyPatches(accepted);
+        const patches = frame.patches;
+        const cols = frame.collections;
+        const acceptedP = patches && patches.length > 0 ? history.accept(patches) : [];
+        const acceptedC =
+          cols && cols.length > 0
+            ? cols.filter(({ txId }) => !history.sent.has(txId) && !history.received.has(txId))
+            : [];
+        if (acceptedC.length) {
+          for (const txId of new Set(acceptedC.map((c) => c.txId))) {
+            remember(history.received, txId, history.limit);
+          }
         }
+        if (acceptedP.length || acceptedC.length) applyPatches(acceptedP, acceptedC);
         if (entry) {
           entry.onNack?.(frame);
           entry.reject(new WireNackError(frame));
         }
-        drainGapBuffer();
+        if (gapReceived !== undefined) {
+          state = 'resuming';
+          opts?.onGap?.(toWireSeq(lastAppliedSeq + 1n), toWireSeq(gapReceived));
+          if (resumeRequestedFor !== lastAppliedSeq) {
+            resumeRequestedFor = lastAppliedSeq;
+            sendFrame({
+              v: WIRE_PROTOCOL_VERSION,
+              type: 'resume',
+              afterSeq: toWireSeq(lastAppliedSeq),
+              ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+            });
+          }
+        } else {
+          drainGapBuffer();
+        }
         break;
       }
 
@@ -821,7 +895,7 @@ export function createWireSession(
           v: WIRE_PROTOCOL_VERSION,
           type: 'pong',
           ...(frame.ts !== undefined ? { ts: frame.ts } : {}),
-          ...(lastAppliedSeq > 0 ? { seq: lastAppliedSeq } : {}),
+          ...(lastAppliedSeq > 0n ? { seq: toWireSeq(lastAppliedSeq) } : {}),
         });
         break;
       }
@@ -866,7 +940,11 @@ export function createWireSession(
     if (disposed) return;
     state = 'handshaking';
     const seqArg =
-      afterSeq !== undefined ? afterSeq : lastAppliedSeq > 0 ? lastAppliedSeq : undefined;
+      afterSeq !== undefined
+        ? afterSeq
+        : lastAppliedSeq > 0n
+          ? toWireSeq(lastAppliedSeq)
+          : undefined;
     sendFrame({
       v: WIRE_PROTOCOL_VERSION,
       type: 'hello',
@@ -876,6 +954,15 @@ export function createWireSession(
       ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
     });
   };
+
+  let unsubReconnect: Unsubscribe | undefined;
+  if (role === 'client' && opts?.autoResume !== false && adapter.onReconnect) {
+    unsubReconnect = adapter.onReconnect(() => {
+      if (!disposed && !sc.disposed) {
+        doHandshake(toWireSeq(lastAppliedSeq));
+      }
+    });
+  }
 
   const disposeSession = (): void => {
     if (disposed) return;
@@ -889,6 +976,7 @@ export function createWireSession(
     sc._flushHooks?.delete(flushPending);
     unsubInst();
     for (const u of colUnsubs) u();
+    unsubReconnect?.();
     unsubRemote();
     for (const [txId, entry] of pendingOptimistic) {
       pendingOptimistic.delete(txId);
@@ -913,8 +1001,8 @@ export function createWireSession(
     get negotiatedCapabilities(): readonly WireCapability[] {
       return negotiated;
     },
-    get lastAppliedSeq(): number {
-      return lastAppliedSeq;
+    get lastAppliedSeq(): WireSeq {
+      return toWireSeq(lastAppliedSeq);
     },
     get lastRttMs(): number | undefined {
       return lastRttMs;
@@ -927,9 +1015,10 @@ export function createWireSession(
     handshake: doHandshake,
     resume(afterSeq?: WireSeq): void {
       if (disposed) return;
-      const target = afterSeq ?? lastAppliedSeq;
+      const targetBig = afterSeq !== undefined ? toSeqBigInt(afterSeq) : lastAppliedSeq;
+      const target = toWireSeq(targetBig);
       state = 'resuming';
-      resumeRequestedFor = Number(target);
+      resumeRequestedFor = targetBig;
       sendFrame({
         v: WIRE_PROTOCOL_VERSION,
         type: 'resume',
@@ -1024,6 +1113,7 @@ export function createWireSession(
         ...(nackOpts?.seq !== undefined ? { seq: nackOpts.seq } : {}),
         ...(nackOpts?.retryable !== undefined ? { retryable: nackOpts.retryable } : {}),
         ...(nackOpts?.patches !== undefined ? { patches: nackOpts.patches } : {}),
+        ...(nackOpts?.collections !== undefined ? { collections: nackOpts.collections } : {}),
       });
     },
     sendError(code: WireErrorCode, message: string, errOpts?: SendErrorOptions): void {

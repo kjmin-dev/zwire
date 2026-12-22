@@ -91,6 +91,7 @@ export interface NackFrame {
   readonly seq?: WireSeq;
   readonly retryable?: boolean;
   readonly patches?: readonly StatePatch[];
+  readonly collections?: readonly CollectionPatch[];
 }
 
 export interface PingFrame {
@@ -430,6 +431,7 @@ export function decodeFrame(input: unknown): WireFrame {
         'seq',
         'retryable',
         'patches',
+        'collections',
       ]);
       const reason = readOptionalString(raw, 'reason');
       const seq = readOptionalWireSeq(raw, 'seq');
@@ -437,6 +439,10 @@ export function decodeFrame(input: unknown): WireFrame {
       const patches =
         Object.hasOwn(raw, 'patches') && raw.patches !== undefined
           ? decodePatches(raw.patches)
+          : undefined;
+      const collections =
+        Object.hasOwn(raw, 'collections') && raw.collections !== undefined
+          ? decodeCollectionPatches(raw.collections)
           : undefined;
       return {
         v: 5,
@@ -447,6 +453,7 @@ export function decodeFrame(input: unknown): WireFrame {
         ...(seq !== undefined ? { seq } : {}),
         ...(retryable !== undefined ? { retryable } : {}),
         ...(patches !== undefined ? { patches } : {}),
+        ...(collections !== undefined ? { collections } : {}),
       };
     }
     case 'ping': {

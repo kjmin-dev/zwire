@@ -26,8 +26,13 @@ import {
   type StatePatch,
   type WireFrame,
   type WireFrameAdapter,
+  type WireSeq,
 } from '../packages/core/src/protocol/index.ts';
-import { createWebSocketFrameAdapter } from '../packages/core/src/protocol/transports/index.ts';
+import {
+  createBroadcastChannelFrameAdapter,
+  createEventSourceFrameAdapter,
+  createWebSocketFrameAdapter,
+} from '../packages/core/src/protocol/transports/index.ts';
 import { createObjectStore } from '../packages/core/src/store/index.ts';
 import { createOptimisticLayer } from '../packages/core/src/tx/index.ts';
 
@@ -116,7 +121,7 @@ export async function test28WireProtocolV5(): Promise<void> {
 
     const replayLog = new ReplayLog(3);
     const pair = createMemoryFramePair();
-    const gaps: [number, number][] = [];
+    const gaps: [WireSeq, WireSeq][] = [];
     const errors: ErrorFrame[] = [];
 
     const server = createWireSession(serverScope, pair.serverAdapter, {
@@ -583,5 +588,179 @@ export async function test28WireProtocolV5(): Promise<void> {
     server.dispose();
     disposeScope(scCli);
     disposeScope(scSrv);
+  }
+
+  // 9. Lossless 64-bit bigint WireSeq (> 2^53 - 1) in ReplayLog & WireSession + ack/nack gaps & nack.collections
+  {
+    const base = 9007199254740992n; // 2^53
+    const log = new ReplayLog(8, base);
+    assert.strictEqual(log.headSeq, base);
+    const f1 = log.append('srv:1', [{ key: 'count', value: 1, origin: 'local', txId: 'srv:1' }]);
+    const f2 = log.append('srv:2', [{ key: 'count', value: 2, origin: 'local', txId: 'srv:2' }]);
+    assert.strictEqual(f1.seq, base + 1n);
+    assert.strictEqual(f2.seq, base + 2n);
+    assert.strictEqual(log.headSeq, base + 2n);
+    assert.strictEqual(log.oldestSeq, base + 1n);
+    const since = log.since(base + 1n);
+    assert.strictEqual(since.kind, 'patches');
+    assert.strictEqual(since.frames.length, 1);
+    assert.strictEqual(since.frames[0]!.seq, base + 2n);
+
+    const scCli = createScope();
+    const count = hydratable('count', 0, { scope: scCli });
+    type Order = { id: number; price: number };
+    const orders = createQueryCollection<Order, number>({
+      scope: scCli,
+      getId: (o) => o.id,
+      compare: (a, b) => b.price - a.price,
+    });
+    orders.upsert({ id: 1, price: 100 });
+
+    const sent: WireFrame[] = [];
+    let deliver!: (frame: WireFrame) => void;
+    let triggerReconnect!: () => void;
+    const gaps: Array<[WireSeq, WireSeq]> = [];
+    const cli = createWireSession(
+      scCli,
+      {
+        send(frame) {
+          sent.push(decodeFrame(encodeFrame(frame)));
+        },
+        subscribe(onFrame) {
+          deliver = onFrame;
+          return () => {};
+        },
+        onReconnect(cb) {
+          triggerReconnect = cb;
+          return () => {};
+        },
+      },
+      {
+        role: 'client',
+        peerId: 'cli_big',
+        initialSeq: base,
+        collections: { orders },
+        onGap(expected, received) {
+          gaps.push([expected, received]);
+        },
+      },
+    );
+
+    // Deliver out-of-order 64-bit seq (base + 2n before base + 1n)
+    deliver(f2);
+    assert.strictEqual(cli.state, 'resuming');
+    assert.strictEqual(cli.lastAppliedSeq, base);
+    assert.deepStrictEqual(gaps, [[base + 1n, base + 2n]]);
+    assert.strictEqual(sent.at(-1)?.type, 'resume');
+    assert.strictEqual((sent.at(-1) as { afterSeq?: WireSeq }).afterSeq, base);
+
+    // Fill missing base + 1n -> drains base + 2n contiguously
+    deliver(f1);
+    assert.strictEqual(cli.state, 'ready');
+    assert.strictEqual(cli.lastAppliedSeq, base + 2n);
+    assert.strictEqual(count.get(), 2);
+
+    // NACK with corrective collections patch + out-of-order seq gap triggers resume
+    const layer = createOptimisticLayer(scCli);
+    layer.update(count, (v) => v + 50);
+    const ackPromise = cli.bindOptimistic('cli:tx1', layer);
+    let rejected: unknown;
+    ackPromise.catch((err) => {
+      rejected = err;
+    });
+    deliver({
+      v: 5,
+      type: 'nack',
+      txId: 'cli:tx1',
+      code: 'CONFLICT',
+      reason: 'rejected',
+      seq: base + 5n,
+      collections: [
+        { collection: 'orders', id: 1, op: 'delete', origin: 'remote', txId: 'srv:n1' },
+      ],
+    });
+    await Promise.resolve();
+    assert.ok(rejected instanceof WireNackError);
+    assert.strictEqual(count.get(), 2);
+    assert.strictEqual(orders.size, 0);
+    assert.strictEqual(cli.state, 'resuming');
+    assert.strictEqual(sent.at(-1)?.type, 'resume');
+
+    // Auto-resume on adapter reconnect sends hello with lastAppliedSeq
+    sent.length = 0;
+    triggerReconnect();
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0]!.type, 'hello');
+    assert.strictEqual((sent[0]! as { afterSeq?: WireSeq }).afterSeq, base + 2n);
+
+    cli.dispose();
+    disposeScope(scCli);
+  }
+
+  // 10. BroadcastChannelFrameAdapter & EventSourceFrameAdapter v5 transports
+  {
+    const bcListeners: Array<(e: MessageEvent) => void> = [];
+    const bcPosted: string[] = [];
+    const bcAdapter = createBroadcastChannelFrameAdapter({
+      name: 'zwire-v5-test',
+      open() {
+        return {
+          addEventListener(type: string, fn: (e: MessageEvent) => void) {
+            if (type === 'message') bcListeners.push(fn);
+          },
+          postMessage(data: string) {
+            bcPosted.push(data);
+          },
+          close() {},
+        } as unknown as BroadcastChannel;
+      },
+    });
+    const receivedBc: WireFrame[] = [];
+    const unsubBc = bcAdapter.subscribe((f) => receivedBc.push(f));
+    await bcAdapter.send({ v: 5, type: 'ping', ts: 123 });
+    assert.strictEqual(bcPosted.length, 1);
+    bcListeners[0]!({ data: bcPosted[0]! } as MessageEvent);
+    assert.strictEqual(receivedBc.length, 1);
+    assert.strictEqual(receivedBc[0]!.type, 'ping');
+    unsubBc();
+
+    // EventSourceFrameAdapter
+    const esListeners = new Map<string, Array<(e: Event) => void>>();
+    const postedUrls: string[] = [];
+    const postedBodies: string[] = [];
+    const esAdapter = createEventSourceFrameAdapter({
+      url: 'https://example.test/events',
+      pushUrl: 'https://example.test/push',
+      open() {
+        return {
+          addEventListener(type: string, fn: (e: Event) => void) {
+            const list = esListeners.get(type) ?? [];
+            list.push(fn);
+            esListeners.set(type, list);
+          },
+          close() {},
+        } as unknown as EventSource;
+      },
+      async fetch(input, init) {
+        postedUrls.push(typeof input === 'string' ? input : '');
+        postedBodies.push(typeof init?.body === 'string' ? init.body : '');
+        return new Response(null, { status: 200 });
+      },
+    });
+    const receivedEs: WireFrame[] = [];
+    const unsubEs = esAdapter.subscribe((f) => receivedEs.push(f));
+    for (const fn of esListeners.get('open') ?? []) fn(new Event('open'));
+    await esAdapter.send({ v: 5, type: 'pong', ts: 456 });
+    assert.strictEqual(postedUrls[0], 'https://example.test/push');
+    assert.strictEqual(decodeFrame(postedBodies[0]!).type, 'pong');
+    for (const fn of esListeners.get('message') ?? []) {
+      fn({
+        data: encodeFrame({ v: 5, type: 'ping', ts: 789 }),
+        lastEventId: 'ev1',
+      } as unknown as Event);
+    }
+    assert.strictEqual(receivedEs.length, 1);
+    assert.strictEqual(receivedEs[0]!.type, 'ping');
+    unsubEs();
   }
 }
