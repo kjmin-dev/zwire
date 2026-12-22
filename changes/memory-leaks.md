@@ -4,5 +4,5 @@
 - **Optics** — Expire `AtomMap` keys with a `ttl` that are only read. Using a key postpones its expiry, a handle, computed, or draft that outlives the expiry still refers to the key, and SSR scopes ignore `ttl`.
 - **React** — Leave no scope on the parent when React abandons a render of `ScopeProvider`.
 - **Vue** — Leave no scope on the parent after a top-level server render of `ScopeProvider`.
-- **Protocol** — Bound wire session transactions whose broadcast arrived but whose `ack` was lost, in TypeScript and Rust.
+- **Protocol** — Bound wire session transactions whose broadcast arrived but whose `ack` was lost, and ignore an `ack` that arrives late or twice instead of overwriting newer values, in TypeScript and Rust.
 - **Rust** — Release child scopes, subscriptions to disposed signals, resources tracked by a long-lived `Owner`, collection and store internals, and dropped `Resource`s when they end instead of when their scope does. Disposing a queued subscription node no longer stops the subscriptions queued behind it.
