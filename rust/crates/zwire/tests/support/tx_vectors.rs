@@ -149,3 +149,50 @@ fn conformance_stm_draft_vectors() {
         );
     }
 }
+
+#[test]
+fn conformance_keyed_draft_vectors() {
+    let root = WireValue::from_json(SPEC_JSON).expect("valid conformance.json");
+    for case in root.as_object().unwrap()["stmKeyedDraftCases"]
+        .as_array()
+        .unwrap()
+    {
+        let case = case.as_object().unwrap();
+        let name = case["name"].as_str().unwrap();
+        let entries = |field: &str| -> Vec<(String, i64)> {
+            case[field]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_i64().unwrap()))
+                .collect()
+        };
+        let scope = Scope::new();
+        let atoms: BTreeMap<String, _> = entries("initial")
+            .into_iter()
+            .map(|(k, v)| (k, scope.atom(v)))
+            .collect();
+        let mut draft = Draft::new(&scope);
+        for key in case["draftReads"].as_array().unwrap() {
+            draft.get(atoms[key.as_str().unwrap()]).unwrap();
+        }
+        for (key, value) in entries("draftWrites") {
+            draft.set(atoms[&key], value).unwrap();
+        }
+        for (key, value) in entries("concurrentWrites") {
+            scope.set(atoms[&key], value);
+        }
+        let conflict = matches!(
+            draft.commit_verified(),
+            Err(DraftError::StmConflict { .. })
+        );
+        assert_eq!(
+            conflict,
+            case["expectedConflict"].as_bool().unwrap(),
+            "case '{name}' conflict"
+        );
+        for (key, value) in entries("expected") {
+            assert_eq!(scope.get(atoms[&key]), value, "case '{name}' key {key}");
+        }
+    }
+}

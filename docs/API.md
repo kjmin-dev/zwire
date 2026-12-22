@@ -139,8 +139,14 @@ Rebaseable overlapping optimistic layers, async `AbortSignal` transactions, and 
 | :--- | :--- | :--- |
 | `createOptimisticLayer` | `createOptimisticLayer(scope?: ReactiveScope): OptimisticLayer` | Creates a composable optimistic intent layer (`update`, `revert`, `settle`). Concurrent authoritative writes automatically rebase active layers in creation order. If an intent rejects the proposed base, both committed and effective values retain their previous snapshots. |
 | `runOptimistic` | `runOptimistic<R>(scope, fn, options?): Promise<R>` / `runOptimistic<R>(fn, options?): Promise<R>` | Runs an async mutation with an `OptimisticTx` (`layer`, `signal`, `update`, `settle`, `revert`). Automatically reverts on rejection or `AbortSignal` abort, and atomically settles on resolve if `options.settle` is provided. |
-| `createDraft` | `createDraft(scope?, options?): Draft` / `createDraft(options): Draft` | Creates a detached Copy-on-Write speculative draft (`base: 'committed' \| 'effective'`). Supports `get`, `set`, `run`, `commit({ verifyReads?: boolean })`, and `discard()`. |
-| `StmConflictError` | `class StmConflictError extends Error` (`code: 'ERR_STM_CONFLICT'`) | Thrown by `draft.commit({ verifyReads: true })` when any read atom or store version changed since it was read in the draft. |
+| `createDraft` | `createDraft(scope?, options?): Draft` / `createDraft(options): Draft` | Creates a detached Copy-on-Write speculative draft (`base: 'committed' \| 'effective'`). Supports `get`, `set`, `run`, `commit({ verifyReads?: boolean })`, and `discard()`. Writes and read tracking are per atom, per store key, and per collection row (see below). |
+| `StmConflictError` | `class StmConflictError extends Error` (`code: 'ERR_STM_CONFLICT'`) | Thrown by `draft.commit({ verifyReads: true })` when an atom, store key, whole store, or collection the draft read has changed since. |
+
+Drafts over an `ObjectStore` or `DeepStore` work key by key:
+
+- `setKey`, `deleteKey`, `field(key)`, and `focus(store, key, ...)` stage only the key they address. On commit every other key keeps its current committed value, including concurrent writes and the base under active optimistic layers. A `lens` over a store stages the top-level keys its setter changed.
+- `set(value)` and `reconcile(store, value)` replace the whole object on commit. `set(prev => next)` also replaces it, and counts as reading the whole store.
+- With `verifyReads`, assigning a key is not a read. Reading `field(key)` or `focus(store, key)`, updating through them from the previous value, or assigning a nested `focus` path reads that top-level key alone, and conflicts only when it changed. Reading the store itself (`store.get()`, `select`, a generic `lens`) conflicts when any key changed.
 
 ---
 
@@ -162,6 +168,7 @@ Queries apply the collection filter and optional per-window filter before counti
 `setFilter(predicate?)` and `setCompare(compare)` on a query collection rebuild its index and refresh live queries.
 `values()` and `[Symbol.iterator]()` traverse indexed rows in sorted order. Point lookups also include filtered rows.
 Transactional collections copy the row map per write and rebuild their sorted index on demand. Verified drafts detect a concurrent write to any row in that collection.
+`subscribeChanges(listener)` on a query or transactional collection reports committed row changes (`upsert`, `delete`, `clear`). Every listener receives them in commit order, so applying the feed to a copy taken at subscription time reproduces the collection. Changes are delivered before effects run. A write made by a listener is delivered after the change being handled, and an error thrown by a listener is rethrown when the batch flushes, after the other listeners have run.
 
 ---
 
@@ -438,7 +445,7 @@ With the facade's `sync` and `collections` features, `SyncReactiveCollection::ne
 - [`spec/wire.schema.json`](../spec/wire.schema.json) — JSON Schema for `HydratedState`, `StatePatch[]`, `CollectionPatch[]`, v5 `WireFrame`, and `conformance.json`
 - [`spec/conformance.json`](../spec/conformance.json) — shared v5 test vectors for replay suppression, collection windows, `errorRecoveryDiamond`, shared-seed `differentialFuzz`, v5 frame/capability fixtures, and v5 delta/collection fixtures, executed identically by `ts/tests/conformance.test.ts` (Node V8 + Bun JSC) and `rust/crates/zwire/tests/{conformance,differential_fuzz}.rs`, covering:
   1. `optimisticRebaseCases`
-  2. `stmDraftCases`
+  2. `stmDraftCases` and `stmKeyedDraftCases`
   3. `collectionTopKCases`
   4. `wireFixtures` (`unsignedJson`, `signedJson`, `hydratedJson`, `statePatchesJson`, `nestedEscapedJson`)
   5. `v5Fixtures` (`helloJson`, `welcomeJson`, `resumeJson`, `snapshotJson`, `patchJson`, `ackJson`, `nackJson`, `pingJson`, `pongJson`, `errorJson`, `capabilityNegotiationCases`)

@@ -125,10 +125,14 @@ export function reconcile<T extends Record<string, any>>(
 ): void {
   const sc = resolveDepNode(target)?._scope ?? resolveScope();
   const prev = readSignalCommitted(sc, target);
-  if (Object.is(prev, next)) return;
-
   const keyName = options?.key;
   const seen = new WeakSet<object>();
+  if (sc._draft !== undefined) {
+    // The payload replaces whatever is staged; `prev` only donates references.
+    target.setValue(reconcileValue(prev, next, keyName, seen) as T);
+    return;
+  }
+  if (Object.is(prev, next)) return;
   seen.add(next);
 
   runBatch(sc, () => {

@@ -27,11 +27,14 @@ class SelectorAtom<T> implements ReadonlyAtom<boolean> {
   declare _atom: AtomNode<boolean>;
   declare _key: T;
   declare _sync: (atom: AtomNode<boolean>, key: T) => void;
+  /** Next watched handle for the same key. */
+  declare _nx: SelectorAtom<T> | undefined;
 
   constructor(atom: AtomNode<boolean>, key: T, sync: (atom: AtomNode<boolean>, key: T) => void) {
     this._atom = atom;
     this._key = key;
     this._sync = sync;
+    this._nx = undefined;
   }
 
   get _dep(): AtomNode<boolean> {
@@ -130,16 +133,16 @@ export function createSelector<T, K = T>(
             const nextEntry = map.get(next as unknown as K);
             if (prevEntry !== undefined || nextEntry !== undefined) {
               runBatch(sc, () => {
-                prevEntry?._atom.setValue(false);
-                nextEntry?._atom.setValue(true);
+                for (let e = prevEntry; e !== undefined; e = e._nx) e._atom.setValue(false);
+                for (let e = nextEntry; e !== undefined; e = e._nx) e._atom.setValue(true);
               });
             }
           } else {
             const updates: [AtomNode<boolean>, boolean][] = [];
-            for (const [key, entry] of map) {
+            for (const [key, head] of map) {
               const matched = matcher(key, next);
-              if (entry._atom._val !== matched) {
-                updates.push([entry._atom, matched]);
+              for (let e: SelectorAtom<K> | undefined = head; e !== undefined; e = e._nx) {
+                if (e._atom._val !== matched) updates.push([e._atom, matched]);
               }
             }
             if (updates.length > 0) {
@@ -176,6 +179,7 @@ export function createSelector<T, K = T>(
     const atom = createAtom(sc, isMatch(key, live), {
       onWatched: () => {
         ensureSub();
+        entry._nx = map.get(key);
         map.set(key, entry);
         const matched = isMatch(key, current);
         if (atom._val !== matched) {
@@ -184,10 +188,16 @@ export function createSelector<T, K = T>(
         }
       },
       onUnwatched: () => {
-        if (!(atom.flags & F_WATCHING) && map.get(key) === entry) {
-          map.delete(key);
-          if (map.size === 0) stopSource();
+        const next = entry._nx;
+        entry._nx = undefined;
+        let e = map.get(key);
+        if (e === entry) {
+          if (next !== undefined) map.set(key, next);
+          else if (map.delete(key) && map.size === 0) stopSource();
+          return;
         }
+        while (e !== undefined && e._nx !== entry) e = e._nx;
+        if (e !== undefined) e._nx = next;
       },
     });
     entry = new SelectorAtom<K>(atom, key, syncIfUnwatched);

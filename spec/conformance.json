@@ -156,6 +156,44 @@
       "expectedFinalTopK": [1, 2]
     }
   ],
+  "stmKeyedDraftCases": [
+    {
+      "name": "untouched_key_keeps_concurrent_write",
+      "initial": { "a": 1, "b": 1 },
+      "draftReads": [],
+      "draftWrites": { "a": 2 },
+      "concurrentWrites": { "b": 99 },
+      "expectedConflict": false,
+      "expected": { "a": 2, "b": 99 }
+    },
+    {
+      "name": "blind_write_wins_over_concurrent_write_of_same_key",
+      "initial": { "a": 1, "b": 1 },
+      "draftReads": [],
+      "draftWrites": { "a": 2 },
+      "concurrentWrites": { "a": 7, "b": 99 },
+      "expectedConflict": false,
+      "expected": { "a": 2, "b": 99 }
+    },
+    {
+      "name": "concurrent_write_of_read_key_conflicts",
+      "initial": { "a": 1, "b": 1 },
+      "draftReads": ["b"],
+      "draftWrites": { "a": 2 },
+      "concurrentWrites": { "b": 99 },
+      "expectedConflict": true,
+      "expected": { "a": 1, "b": 99 }
+    },
+    {
+      "name": "concurrent_write_of_unread_key_does_not_conflict",
+      "initial": { "a": 1, "b": 1, "c": 1 },
+      "draftReads": ["c"],
+      "draftWrites": { "a": 2 },
+      "concurrentWrites": { "b": 99 },
+      "expectedConflict": false,
+      "expected": { "a": 2, "b": 99, "c": 1 }
+    }
+  ],
   "collectionTransaction": {
     "initial": [[1, 10], [2, 20]],
     "optimisticDelete": 2,

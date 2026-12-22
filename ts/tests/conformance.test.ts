@@ -7,6 +7,8 @@ import {
   createOptimisticLayer,
   type OptimisticLayer,
 } from '../packages/core/src/tx/index.ts';
+import { focus } from '../packages/core/src/optics/index.ts';
+import { createDeepStore, createObjectStore } from '../packages/core/src/store/index.ts';
 import {
   createQueryCollection,
   createTransactionalCollection,
@@ -99,6 +101,15 @@ interface ConformanceSpec {
   version: number;
   optimisticRebaseCases: OptimisticCase[];
   stmDraftCases: StmDraftCase[];
+  stmKeyedDraftCases: {
+    name: string;
+    initial: Record<string, number>;
+    draftReads: string[];
+    draftWrites: Record<string, number>;
+    concurrentWrites: Record<string, number>;
+    expectedConflict: boolean;
+    expected: Record<string, number>;
+  }[];
   collectionTopKCases: CollectionCase[];
   bridgeReplay: {
     initial: Record<string, number>;
@@ -256,6 +267,38 @@ export function test20CrossLanguageConformanceSpec(): void {
       tc.expectedAfterCleanCommitEffective,
       `conformance stm '${tc.name}' effective value after clean commit`,
     );
+  }
+
+  // Keyed drafts: only staged keys are committed, only keys that were read can conflict
+  for (const tc of spec.stmKeyedDraftCases) {
+    for (const kind of ['atoms', 'fields', 'object', 'deep'] as const) {
+      const scope = createScope();
+      const init = { ...tc.initial };
+      const store = kind === 'deep' ? createDeepStore(scope, init) : createObjectStore(scope, init);
+      const atoms = new Map(
+        Object.entries(tc.initial).map(([k, v]) => [
+          k,
+          kind === 'atoms'
+            ? atom(v, { scope })
+            : 'field' in store && kind === 'fields'
+              ? store.field(k)
+              : focus(store, k),
+        ]),
+      );
+      const draft = createDraft(scope);
+      for (const k of tc.draftReads) assert.strictEqual(draft.get(atoms.get(k)!), tc.initial[k]);
+      for (const [k, v] of Object.entries(tc.draftWrites)) {
+        if (kind === 'atoms' || kind === 'fields') draft.set(atoms.get(k)!, v);
+        else draft.run(() => store.setKey(k, v));
+      }
+      for (const [k, v] of Object.entries(tc.concurrentWrites)) atoms.get(k)!.set(v);
+      const commit = () => draft.commit({ verifyReads: true });
+      if (tc.expectedConflict) assert.throws(commit, StmConflictError, `${tc.name} (${kind})`);
+      else commit();
+      for (const [k, v] of Object.entries(tc.expected)) {
+        assert.strictEqual(atoms.get(k)!.get(), v, `conformance stm keyed '${tc.name}' (${kind})`);
+      }
+    }
   }
 
   // 3. Deterministic Filtered + Sorted Top-K Collection vectors

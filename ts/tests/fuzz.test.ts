@@ -727,12 +727,8 @@ export function test27CompositeStoreTxFuzz(): void {
           draft.discard();
         } else {
           draft.commit({ verifyReads: true });
-          const nextBase: Record<string, number> = {};
-          const sourceBase = baseMode === 'committed' ? oracleCommitted : beforeEff;
-          for (const k of STORE_KEYS) {
-            const v = sourceBase[k];
-            if (Object.hasOwn(sourceBase, k) && v !== undefined) nextBase[k] = v;
-          }
+          // Only the staged key is committed; other keys keep their own committed base.
+          const nextBase = { ...oracleCommitted };
           if (doDelete) delete nextBase[writeKey];
           else nextBase[writeKey] = val;
           oracleCommitted = nextBase;

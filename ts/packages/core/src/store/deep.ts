@@ -490,13 +490,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
   setKey<K extends keyof T>(key: K, value: T[K]): void {
     const d = this._sc._draft;
     if (d !== undefined) {
-      const dk = normKey(key);
-      d.writeStore(this, (prev) => {
-        if (Object.hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) return prev;
-        const copy = { ...prev } as Record<PropertyKey, unknown>;
-        defineProp(copy, dk, value);
-        return copy as T;
-      });
+      d.writeKey(this, normKey(key), value);
       return;
     }
     const k = normKey(key);
@@ -536,13 +530,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
   deleteKey(key: keyof T): void {
     const d = this._sc._draft;
     if (d !== undefined) {
-      const dk = normKey(key);
-      d.writeStore(this, (prev) => {
-        if (!Object.hasOwn(prev, dk)) return prev;
-        const copy = { ...prev } as Record<PropertyKey, unknown>;
-        delete copy[dk];
-        return copy as T;
-      });
+      d.writeKey(this, normKey(key), undefined, true);
       return;
     }
     const k = normKey(key);
