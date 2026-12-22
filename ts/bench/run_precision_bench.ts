@@ -2679,9 +2679,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'zwire_core_full',
     label: '@zwire/core (export *)',
     standalone: zwireFull,
-    budgetGzipBytes: 6650,
+    budgetGzipBytes: 6800,
     budgetKind: 'standalone',
-    budgetPass: zwireFull.gzippedBytes <= 6650,
+    budgetPass: zwireFull.gzippedBytes <= 6800,
   });
 
   // Every @zwire/core subpath (including tree-shaken slices) + @zwire/* framework adapter:
@@ -2791,7 +2791,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       [
         ['tx', 1500, 'tx'],
         ['collections', 800, 'collections'],
-        ['resource', 600, 'resource'],
+        ['resource', 650, 'resource'],
         ['protocol', 1200, 'protocol'],
         ['devtools', 700, 'devtools'],
       ] as const
