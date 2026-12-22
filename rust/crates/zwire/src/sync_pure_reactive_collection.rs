@@ -716,6 +716,10 @@ where
     SkFn: Fn(&T) -> S + Send + Sync + 'static,
     Flt: ItemFilter<T> + Send + Sync + 'static,
 {
+    fn tracks_origin(&self) -> bool {
+        true
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,

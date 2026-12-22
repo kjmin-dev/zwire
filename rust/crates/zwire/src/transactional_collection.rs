@@ -749,6 +749,10 @@ where
     T: zwire_protocol::WireCodec + Clone + PartialEq + 'static,
     K: zwire_protocol::WireCodec + Clone + Ord + 'static,
 {
+    fn tracks_origin(&self) -> bool {
+        true
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,
@@ -1429,6 +1433,10 @@ mod sync_tx_collection {
         T: zwire_protocol::WireCodec + Clone + PartialEq + Send + Sync + 'static,
         K: zwire_protocol::WireCodec + Clone + Ord + Send + Sync + 'static,
     {
+        fn tracks_origin(&self) -> bool {
+            true
+        }
+
         fn apply_patch(
             &self,
             patch: &zwire_protocol::CollectionPatch,

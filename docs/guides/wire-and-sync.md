@@ -37,12 +37,13 @@ console.log(clientBalance.get()); // 1500
 const session = createWireSession(scope, adapter, {
   role: 'server',
   replayLog: new ReplayLog(256),
-  // New log, new identity. Persist both together if the log survives restarts.
+  // New log, new identity. Share it between all sessions on this log, and persist both together if
+  // the log survives restarts.
   sessionId: crypto.randomUUID(),
 });
 ```
 
-An `ack` without patches commits exactly what `sendOptimistic` sent, unless a newer value for the same key arrived in the meantime. If the server stored something else, or if others write the same keys concurrently, pass the resulting values: `session.ack(txId, { patches })`. The [protocol specification](/protocol/specification/) lists the precise rules.
+An `ack` without patches commits exactly what `sendOptimistic` sent, unless a newer value for the same key arrived in the meantime. If the server stored something else, or if others write the same keys concurrently, pass the resulting values: `session.ack(txId, { patches })`. A transaction that you send yourself and only bind with `bindOptimistic(txId, layer)` always needs those patches (or a sequenced broadcast under the same `txId`): the session never saw what was sent, so a plain `ack` removes the layer and commits nothing. The [protocol specification](/protocol/specification/) lists the precise rules.
 
 ## Lossless 64-bit integers (`i64` / `u64`)
 

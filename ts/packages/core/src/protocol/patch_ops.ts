@@ -40,7 +40,10 @@ export function findSignalKey(sc: ScopeImpl, target: object): string | undefined
 }
 
 /** Returns `base` with the fields of an `op: 'fields'` patch applied. */
-export function mergeFields(base: unknown, patch: StatePatch): Record<string, unknown> {
+export function mergeFields(
+  base: unknown,
+  patch: Pick<StatePatch, 'fields' | 'deletes'>,
+): Record<string, unknown> {
   const next: Record<string, unknown> = isPlainRecord(base) ? { ...base } : {};
   for (const f of patch.deletes ?? []) delete next[f];
   for (const f of Object.keys(patch.fields ?? {})) defineProp(next, f, patch.fields![f]);

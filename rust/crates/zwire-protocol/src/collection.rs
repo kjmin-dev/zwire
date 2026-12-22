@@ -351,6 +351,14 @@ pub trait CollectionBridgeTarget: 'static {
     fn snapshot_wire(&self) -> Vec<WireValue>;
     /// Replaces all rows from a `snapshot` frame payload.
     fn replace_snapshot(&self, rows: &[WireValue]) -> Result<(), WireError>;
+    /// Whether `subscribe_changes` itself leaves out what `apply_patch` and `replace_snapshot`
+    /// of this handle wrote, no matter when it delivers the change.
+    ///
+    /// Otherwise a bridge ignores every change it is told about while it applies a patch,
+    /// which also drops local changes that are delivered at that moment.
+    fn tracks_origin(&self) -> bool {
+        false
+    }
 }
 
 /// Thread-safe counterpart of [`CollectionBridgeTarget`] for `SyncScope` collections.
@@ -367,6 +375,14 @@ pub trait SyncCollectionBridgeTarget: Send + Sync + 'static {
     fn snapshot_wire(&self) -> Vec<WireValue>;
     /// Replaces all rows from a `snapshot` frame payload.
     fn replace_snapshot(&self, rows: &[WireValue]) -> Result<(), WireError>;
+    /// Whether `subscribe_changes` itself leaves out what `apply_patch` and `replace_snapshot`
+    /// of this handle wrote, no matter when and on which thread it delivers the change.
+    ///
+    /// Otherwise a bridge ignores every change it is told about while it applies a patch on the same thread,
+    /// which also drops local changes that are delivered at that moment.
+    fn tracks_origin(&self) -> bool {
+        false
+    }
 }
 
 /// Transport adapter exchanging [`CollectionPatch`] batches on a single-threaded [`Scope`].
@@ -585,8 +601,9 @@ pub fn create_collection_sync_bridge<A: CollectionSyncAdapter>(
         let pending = Rc::clone(&pending);
         let flush_fn = Rc::clone(&flush_fn);
         let col_name = name.clone();
+        let tracks_origin = target.tracks_origin();
         let cleanup = target.subscribe_changes(Rc::new(move |deltas: &[CollectionWireDelta]| {
-            if disposed.get() || applying_remote.get() || deltas.is_empty() {
+            if disposed.get() || (!tracks_origin && applying_remote.get()) || deltas.is_empty() {
                 return;
             }
             let Some(sc) = weak_sc.upgrade() else {
