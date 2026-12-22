@@ -1,6 +1,7 @@
 - **Core** — Read an unwatched `computed` over several atoms, which is every one in an SSR scope, in constant time instead of checking each atom, and re-read many dependencies after a nested computed without quadratic work.
 - **TX** — Apply only the new intent when a layer is updated again, and write many store keys in `settle()` without copying the store for each. Updaters must be pure, because they may be applied incrementally.
 - **TX** — Drop rows staged earlier in a draft when the draft clears their collection.
+- **TX** — Tell subscribers of an atom when a failed `settle()` withdraws the optimistic value they last saw.
 - **Collections** — Mount many `getSignal()` rows, write to a transactional collection with mounted rows, and read a deep page next to a pending edit independently of the collection's size.
 - **Collections** — Let `clear()` update computeds that read an unwatched `topK()` view, and keep `sizeSignal` in step with `size` after an intent rejects a write.
 - **Optics** — Watch more `AtomMap` keys than `maxEntries` without rescanning the map on every mount.

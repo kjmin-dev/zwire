@@ -147,10 +147,11 @@ function stripLayerIntents(
 }
 
 function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
-  const [prevBase, prevBaseVer, prevEff, prevEffVer] = entry;
+  const [prevBase, , prevEff, prevEffVer] = entry;
   const ext = atom._ext as SharedAtomExt<any> | undefined;
   if (ext === undefined) {
-    restoreAtomBase(atom, prevBase, prevBaseVer);
+    // Effects that saw another value, such as the one of a layer that is gone, must run.
+    restoreAtomBase(atom, prevBase, valuesEqual(atom._eq, prevEff, prevBase) ? prevEffVer : -1);
     return;
   }
   if (ext.intents?.length === 0) ext.intents = undefined;
@@ -173,7 +174,7 @@ function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
     if (!baseSame) ext.onBaseChange?.(atom, oldBase, prevBase);
     return;
   }
-  restoreAtomBase(atom, prevBase, prevEffVer);
+  restoreAtomBase(atom, prevBase, -1);
   if (!baseSame) ext.onBaseChange?.(atom, oldBase, prevBase);
 }
 

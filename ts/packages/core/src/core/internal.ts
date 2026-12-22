@@ -258,7 +258,8 @@ export function syncRollbackEffects(atom: AtomNode<any>, prevEffVer: number): vo
   }
 }
 
-export function restoreAtomBase<T>(atom: AtomNode<T>, prevBase: T, prevBaseVer: number): void {
+/** Effects that last saw `seenVer` are up to date again; -1 if none is. */
+export function restoreAtomBase<T>(atom: AtomNode<T>, prevBase: T, seenVer: number): void {
   const ext = atom._ext as SharedAtomExt<T> | undefined;
   if (ext !== undefined) {
     const eq = atom._eq;
@@ -269,19 +270,19 @@ export function restoreAtomBase<T>(atom: AtomNode<T>, prevBase: T, prevBaseVer: 
       ext.baseVer++;
     }
     recomputeAtomEffectiveValue(atom, ext);
-    syncRollbackEffects(atom, prevBaseVer);
+    syncRollbackEffects(atom, seenVer);
     if (!baseSame) ext.onBaseChange?.(atom, oldBase, prevBase);
     return;
   }
   const prevEff = atom._val;
   const eq = atom._eq;
   if (valuesEqual(eq, prevEff, prevBase)) {
-    syncRollbackEffects(atom, prevBaseVer);
+    syncRollbackEffects(atom, seenVer);
     return;
   }
   atom._val = prevBase;
   bump(atom);
-  syncRollbackEffects(atom, prevBaseVer);
+  syncRollbackEffects(atom, seenVer);
   const subs = atom._subs;
   if (subs !== undefined) {
     const sc = atom._scope;
