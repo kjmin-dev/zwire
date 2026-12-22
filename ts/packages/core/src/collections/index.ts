@@ -1834,18 +1834,24 @@ export function createTransactionalCollection<T, K = number>(
     return new ComputedNode(
       scope,
       () => {
-        const draft = scope._draft;
-        if (draft !== undefined) {
-          return getRangeWithDelta(no, nl, currentDelta(), viewFilter);
-        }
-        const ov = overlay.get();
-        if (ov.delta.size === 0) {
-          return baseView.get();
-        }
-        return getRangeWithDelta(no, nl, ov.delta, viewFilter);
+        const delta = currentDelta();
+        return delta.size === 0 && scope._draft === undefined
+          ? baseView.get()
+          : getRangeWithDelta(no, nl, delta, viewFilter);
       },
       { equals: arrEq },
     );
+  }
+
+  /** Follows the index too, which keeps a write that an intent rejected. */
+  function sizeOf(
+    indexed: Computed<number>,
+    count: (delta: ReadonlyMap<K, OverlayEntry<T>>) => number,
+  ): Computed<number> {
+    return new ComputedNode(scope, () => {
+      indexed.get();
+      return count(currentDelta());
+    });
   }
 
   let sizeSig: Computed<number> | undefined;
@@ -1884,10 +1890,10 @@ export function createTransactionalCollection<T, K = number>(
       return rowSignal(id, (entry) => entry !== TOMBSTONE);
     },
     get sizeSignal() {
-      return (sizeSig ??= new ComputedNode(scope, () => computeSize(currentDelta())));
+      return (sizeSig ??= sizeOf(base.sizeSignal, computeSize));
     },
     get indexedSizeSignal() {
-      return (indexedSizeSig ??= new ComputedNode(scope, () => computeIndexedSize(currentDelta())));
+      return (indexedSizeSig ??= sizeOf(base.indexedSizeSignal, computeIndexedSize));
     },
     upsert(item, layer) {
       const id = getId(item);

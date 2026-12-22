@@ -159,6 +159,31 @@ export function testCollectionQueries(): void {
     stopRow();
   }
 
+  // The size signals agree with the collection after an intent rejected a write.
+  {
+    const strict = createTransactionalCollection({ ...options, initial: [{ id: 1, rank: 9 }] });
+    const sizes = [strict.sizeSignal, strict.indexedSizeSignal];
+    const check = (r: Row): Row => {
+      if (r.rank < 9) throw new Error('rejected');
+      return r;
+    };
+    strict.update(1, check, createOptimisticLayer(scope));
+    assert.deepEqual(
+      sizes.map((s) => s.get()),
+      [1, 1],
+    );
+    assert.throws(() => {
+      strict.upsertMany([
+        { id: 1, rank: 1 },
+        { id: 2, rank: 2 },
+      ]);
+    }, /rejected/);
+    assert.deepEqual(
+      sizes.map((s) => s.get()),
+      [strict.size, strict.indexedSize],
+    );
+  }
+
   // Frontier build (W=256) -> topK -> frontier depletion refill -> promotion on range()/values() -> dense-to-Map migration.
   {
     const N = 600;
