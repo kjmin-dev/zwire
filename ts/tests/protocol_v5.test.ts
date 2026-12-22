@@ -33,6 +33,12 @@ import {
   createEventSourceFrameAdapter,
   createWebSocketFrameAdapter,
 } from '../packages/core/src/protocol/transports/index.ts';
+import {
+  connectWasmSession,
+  createWasmFrameAdapter,
+  inspectWasmGraph,
+  type WasmFramePeer,
+} from '../packages/core/src/protocol/wasm.ts';
 import { createObjectStore } from '../packages/core/src/store/index.ts';
 import { createOptimisticLayer } from '../packages/core/src/tx/index.ts';
 
@@ -762,5 +768,160 @@ export async function test28WireProtocolV5(): Promise<void> {
     assert.strictEqual(receivedEs.length, 1);
     assert.strictEqual(receivedEs[0]!.type, 'ping');
     unsubEs();
+  }
+
+  // 10. WASM Wire Protocol v5 adapter/session & inspectWasmGraph
+  {
+    assert.deepStrictEqual(inspectWasmGraph({}), []);
+    const graphNodes = inspectWasmGraph({
+      inspectGraph: () =>
+        JSON.stringify([
+          {
+            id: 1,
+            kind: 'atom',
+            label: 'count',
+            state: 'clean',
+            version: 2,
+            dependencies: [],
+            subscribers: [2],
+            optimisticLayers: [],
+          },
+        ]),
+    });
+    assert.strictEqual(graphNodes.length, 1);
+    assert.strictEqual(graphNodes[0]?.label, 'count');
+    assert.strictEqual(graphNodes[0]?.kind, 'atom');
+
+    // Direct setFrameSink push mode
+    {
+      const scSrv = createScope();
+      const scCli = createScope();
+      const srvCount = hydratable('count', 10, { scope: scSrv });
+      const cliCount = hydratable('count', 0, { scope: scCli });
+
+      let srvOnFrame: ((frame: WireFrame) => void) | undefined;
+      let sink: ((json: string) => void) | undefined;
+      const queued: string[] = [];
+      let disconnected = false;
+
+      const server = createWireSession(
+        scSrv,
+        {
+          send(frame) {
+            const json = encodeFrame(frame);
+            if (sink) sink(json);
+            else queued.push(json);
+          },
+          subscribe(onFrame) {
+            srvOnFrame = onFrame;
+            return () => {
+              srvOnFrame = undefined;
+            };
+          },
+        },
+        { role: 'server', peerId: 'wasm-srv' },
+      );
+
+      const peer: WasmFramePeer = {
+        applyFrame(json) {
+          srvOnFrame?.(decodeFrame(json));
+        },
+        takeFrame() {
+          return queued.shift();
+        },
+        setFrameSink(cb) {
+          sink = cb;
+        },
+        disconnect() {
+          disconnected = true;
+        },
+      };
+
+      const conn = connectWasmSession(scCli, peer, { role: 'client', peerId: 'ts-cli' });
+      conn.session.handshake();
+      assert.strictEqual(conn.session.state, 'ready');
+      server.sendSnapshot();
+      assert.strictEqual(cliCount.get(), 10);
+
+      srvCount.set(25);
+      assert.strictEqual(cliCount.get(), 25);
+
+      cliCount.set(42);
+      assert.strictEqual(srvCount.get(), 42);
+
+      conn.dispose();
+      assert.strictEqual(disconnected, true);
+      server.dispose();
+      disposeScope(scCli);
+      disposeScope(scSrv);
+    }
+
+    // Fallback setNotify + takeAllFrames pull mode
+    {
+      const scSrv = createScope();
+      const scCli = createScope();
+      const srvPrice = hydratable('price', 100, { scope: scSrv });
+      const cliPrice = hydratable('price', 0, { scope: scCli });
+
+      let srvOnFrame: ((frame: WireFrame) => void) | undefined;
+      let notify: (() => void) | undefined;
+      const queued: string[] = [];
+
+      const server = createWireSession(
+        scSrv,
+        {
+          send(frame) {
+            queued.push(encodeFrame(frame));
+            notify?.();
+          },
+          subscribe(onFrame) {
+            srvOnFrame = onFrame;
+            return () => {
+              srvOnFrame = undefined;
+            };
+          },
+        },
+        { role: 'server', peerId: 'wasm-srv-pull' },
+      );
+
+      const peer: WasmFramePeer = {
+        applyFrame(json) {
+          srvOnFrame?.(decodeFrame(json));
+        },
+        takeFrame() {
+          return queued.shift();
+        },
+        takeAllFrames() {
+          if (queued.length === 0) return undefined;
+          const out = '[' + queued.splice(0, queued.length).join(',') + ']';
+          return out;
+        },
+        setNotify(cb) {
+          notify = cb;
+        },
+      };
+
+      const adapter = createWasmFrameAdapter(peer);
+      const session = createWireSession(scCli, adapter, {
+        role: 'client',
+        peerId: 'ts-cli-pull',
+      });
+      session.handshake();
+      assert.strictEqual(session.state, 'ready');
+      server.sendSnapshot();
+      assert.strictEqual(cliPrice.get(), 100);
+
+      // Pause notify to verify manual pull() drains queued frames
+      notify = undefined;
+      srvPrice.set(250);
+      assert.strictEqual(cliPrice.get(), 100);
+      adapter.pull();
+      assert.strictEqual(cliPrice.get(), 250);
+
+      session.dispose();
+      server.dispose();
+      disposeScope(scCli);
+      disposeScope(scSrv);
+    }
   }
 }

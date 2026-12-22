@@ -3,8 +3,11 @@ import type { ReactiveScope, Unsubscribe } from '../core/types.ts';
 import {
   createCollectionSyncBridge,
   createSyncBridge,
+  createWireSession,
   decodeCollectionPatches,
+  decodeFrame,
   encodeCollectionPatches,
+  encodeFrame,
   hydrate,
   type CollectionBinding,
   type CollectionPatch,
@@ -12,7 +15,23 @@ import {
   type StatePatch,
   type SyncBridgeOptions,
   type SyncableCollection,
+  type WireFrame,
+  type WireFrameAdapter,
+  type WireSessionHandle,
+  type WireSessionOptions,
 } from './index.ts';
+
+/** Reactive graph node snapshot returned by `WireScope.inspectGraph()` / `WasmWireSession.inspectGraph()`. */
+export interface WasmGraphNode {
+  readonly id: number;
+  readonly kind: 'atom' | 'computed' | 'effect' | 'subscription';
+  readonly label?: string;
+  readonly state: 'clean' | 'pending' | 'dirty' | 'error' | 'disposed';
+  readonly version: number;
+  readonly dependencies: readonly number[];
+  readonly subscribers: readonly number[];
+  readonly optimisticLayers: readonly number[];
+}
 
 /** The generated wasm-bindgen interface of zwire_wasm::WireScope. */
 export interface WasmWirePeer {
@@ -29,7 +48,31 @@ export interface WasmWirePeer {
   applyCollectionPatches?(json: string): void;
   takeCollectionPatchBatch?(): string | undefined;
   takeAllCollectionPatchBatches?(): string | undefined;
+  inspectGraph?(): string;
   disconnect?(): void;
+}
+
+/** The generated wasm-bindgen interface of zwire_wasm::WasmWireSession. */
+export interface WasmFramePeer {
+  applyFrame(json: string): void;
+  takeFrame(): string | undefined;
+  takeAllFrames?(): string | undefined;
+  setFrameSink?(callback: ((json: string) => void) | undefined): void;
+  setNotify?(callback: (() => void) | undefined): void;
+  inspectGraph?(): string;
+  disconnect?(): void;
+}
+
+export interface WasmFrameAdapterOptions {
+  /** Decode and subscriber errors during automatic frame delivery. */
+  onPullError?: (error: unknown) => void;
+}
+
+export interface WasmSessionConnection {
+  readonly session: WireSessionHandle;
+  /** Manually drain any queued frames from the WASM peer. */
+  pull(): void;
+  dispose(): void;
 }
 
 export interface ConnectWasmOptions extends Omit<SyncBridgeOptions, 'scope'> {
@@ -238,4 +281,126 @@ export function connectWasm(
   }
 
   return { pull, dispose };
+}
+
+/** Parses a Rust reactive graph snapshot from a `WireScope` or `WasmWireSession`. */
+export function inspectWasmGraph(peer: { inspectGraph?(): string }): readonly WasmGraphNode[] {
+  if (typeof peer.inspectGraph !== 'function') return [];
+  return JSON.parse(peer.inspectGraph()) as WasmGraphNode[];
+}
+
+/** Adapts a `WasmWireSession` into a Wire Protocol v5 `WireFrameAdapter`. */
+export function createWasmFrameAdapter(
+  peer: WasmFramePeer,
+  options?: WasmFrameAdapterOptions,
+): WireFrameAdapter & { pull(): void } {
+  let listener: ((frame: WireFrame) => void) | undefined;
+  let pulling = false;
+  let pullAgain = false;
+  const pending: string[] = [];
+  const direct = typeof peer.setFrameSink === 'function';
+
+  const deliverJson = (json: string): void => {
+    try {
+      listener?.(decodeFrame(json));
+    } catch (error) {
+      report(options?.onPullError, error);
+    }
+  };
+
+  const drain = (): void => {
+    if (!listener) return;
+    if (peer.takeAllFrames) {
+      const json = peer.takeAllFrames();
+      if (json === undefined) return;
+      const frames = JSON.parse(json) as unknown[];
+      for (let i = 0; i < frames.length; i++) {
+        if (!listener) break;
+        try {
+          listener(decodeFrame(frames[i]));
+        } catch (error) {
+          report(options?.onPullError, error);
+        }
+      }
+      return;
+    }
+    for (;;) {
+      if (!listener) break;
+      const json = peer.takeFrame();
+      if (json === undefined) break;
+      deliverJson(json);
+    }
+  };
+
+  const run = (json?: string): void => {
+    if (!listener) return;
+    if (pulling) {
+      if (json === undefined) pullAgain = true;
+      else pending.push(json);
+      return;
+    }
+    pulling = true;
+    try {
+      pullAgain = json === undefined;
+      if (json !== undefined) deliverJson(json);
+      do {
+        if (pullAgain) {
+          pullAgain = false;
+          drain();
+        }
+        for (const item of pending) deliverJson(item);
+        pending.length = 0;
+      } while (pullAgain);
+    } finally {
+      pending.length = 0;
+      pulling = false;
+    }
+  };
+
+  return {
+    send(frame) {
+      peer.applyFrame(encodeFrame(frame));
+      if (!direct) run();
+    },
+    subscribe(onFrame) {
+      if (listener) throw new Error('WASM frame adapter already subscribed');
+      listener = onFrame;
+      if (direct) {
+        peer.setFrameSink?.(run);
+        run();
+      } else {
+        peer.setNotify?.(() => run());
+        run();
+      }
+      return () => {
+        listener = undefined;
+        if (direct) peer.setFrameSink?.(undefined);
+        else peer.setNotify?.(undefined);
+      };
+    },
+    pull() {
+      run();
+    },
+  };
+}
+
+/** Connects a TypeScript `ReactiveScope` to a Rust `WasmWireSession` over Wire Protocol v5. */
+export function connectWasmSession(
+  scope: ReactiveScope,
+  peer: WasmFramePeer,
+  options?: Omit<WireSessionOptions, 'scope'> & WasmFrameAdapterOptions,
+): WasmSessionConnection {
+  const adapter = createWasmFrameAdapter(peer, { onPullError: options?.onPullError });
+  const session = createWireSession(scope, adapter, options);
+  let disposed = false;
+  return {
+    session,
+    pull: () => adapter.pull(),
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      session.dispose();
+      peer.disconnect?.();
+    },
+  };
 }
