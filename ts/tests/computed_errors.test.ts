@@ -9,6 +9,7 @@ import {
   createScope,
   disposeScope,
   effect,
+  flush,
   isNotReady,
   onUnwatched,
   onWatched,
@@ -588,6 +589,66 @@ function testSurfacingOfUncaughtErrors(): void {
     assert.strictEqual(reported.length, 1);
   }
 
+  // One report per failure: consumers that rethrow it add none, whoever they are.
+  {
+    const scope = createScope();
+    const reported: string[] = [];
+    attachInspector(scope, { onError: (err, source) => reported.push(`${source}:${msg(err)}`) });
+    const shared = new Error('shared');
+    const a = atom(1, { scope });
+    const c = computed(
+      () => {
+        if (a.get() !== 0) throw shared;
+        return 0;
+      },
+      { scope },
+    );
+    const next = computed(() => c.get(), { scope });
+    // A batch that flushes nothing leaves nothing behind that hides later failures.
+    batch(() => assert.throws(() => next.get(), /shared/), scope);
+    assert.deepStrictEqual(reported, ['compute:shared']);
+    for (let i = 2; i < 5; i++) {
+      a.set(0);
+      next.get();
+      a.set(i);
+      assert.throws(() => next.get(), /shared/);
+      assert.strictEqual(reported.length, i);
+    }
+    // The same object thrown by a listener is that listener's own failure.
+    const trigger = atom(0, { scope });
+    trigger.subscribe(() => {
+      throw shared;
+    });
+    batch(() => assert.throws(() => c.get(), /shared/), scope);
+    assert.throws(() => trigger.set(1), /shared/);
+    assert.strictEqual(reported.length, 5);
+    assert.strictEqual(reported[4], 'effect:shared');
+  }
+
+  // Equal values thrown by unrelated computeds are separate failures.
+  {
+    const scope = createScope();
+    const reported: unknown[] = [];
+    attachInspector(scope, { onError: (err) => reported.push(err) });
+    const a = atom(0, { scope });
+    for (let i = 0; i < 2; i++) {
+      const c = computed(
+        () => {
+          if (a.get() === 1) throw 'offline';
+          return 0;
+        },
+        { scope },
+      );
+      c.subscribe(() => {});
+      c.subscribe(() => {});
+    }
+    assert.throws(
+      () => a.set(1),
+      (err) => err === 'offline',
+    );
+    assert.deepStrictEqual(reported, ['offline', 'offline']);
+  }
+
   // Split effect under catchError: a handled compute error skips its own apply, never a later one.
   for (const upstream of [true, false]) {
     for (const [writes, expected] of [
@@ -629,6 +690,30 @@ function testSurfacingOfUncaughtErrors(): void {
       for (const v of writes) a.set(v);
       assert.deepStrictEqual(log, expected);
     }
+  }
+
+  // Recovery through a read reaches subscribers with the next flush, never from inside the read.
+  {
+    const scope = createScope();
+    let ready = true;
+    const a = atom(0, { scope });
+    const c = computed(
+      () => {
+        const v = a.get();
+        if (!ready) throw new NotReady();
+        return v;
+      },
+      { scope },
+    );
+    const seen: number[] = [];
+    c.subscribe((v) => seen.push(v));
+    ready = false;
+    assert.throws(() => a.set(1), isNotReady);
+    ready = true;
+    assert.strictEqual(c.get(), 1);
+    assert.deepStrictEqual(seen, []);
+    flush(scope);
+    assert.deepStrictEqual(seen, [1]);
   }
 
   // A read inside a batch caches the error; the flush still surfaces it to subscribers.
@@ -717,7 +802,7 @@ function testSurfacingOfUncaughtErrors(): void {
     assert.strictEqual(d.get(), 3);
   }
 
-  // Internals never leak: graph snapshots and drafts see an errored node without a value.
+  // Graph snapshots and drafts keep seeing the last good value of an errored node.
   {
     const scope = createScope();
     const a = atom(1, { scope });
@@ -738,8 +823,12 @@ function testSurfacingOfUncaughtErrors(): void {
     draft.set(a, 5);
     assert.strictEqual(draft.get(c), 5);
     draft.discard();
-    assert.ok(prevs.every((p) => p === undefined || typeof p === 'number'));
-    assert.ok(tools.inspectGraph().every((n) => !(n.state === 'error' && 'value' in n)));
+    assert.deepStrictEqual(prevs, [undefined, 1, 1]);
+    const failed = tools.inspectGraph().filter((n) => n.state === 'error');
+    assert.deepStrictEqual(
+      failed.map((n) => n.value),
+      [1],
+    );
     assert.strictEqual((c as ComputedNode<number>)._subs !== undefined, true);
     tools.dispose();
   }
