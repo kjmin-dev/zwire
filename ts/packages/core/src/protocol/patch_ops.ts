@@ -14,6 +14,7 @@ import {
 } from '../core/internal.ts';
 import type { Unsubscribe, WritableSignal } from '../core/types.ts';
 import type { StatePatch } from './index.ts';
+import { isPlainRecord } from './wire.ts';
 
 export type PendingOp =
   | { readonly kind: 'set'; readonly value: unknown }
@@ -24,16 +25,20 @@ export type PendingOp =
       readonly deletes: Set<string>;
     };
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value) as unknown;
-  return proto === Object.prototype || proto === null;
+/** Lenses by the root they project. */
+type Roots = Map<object, { key: string; sig: LiftedWritableSignal<any> }[]>;
+
+function addLens(roots: Roots, key: string, sig: WritableSignal<any>): void {
+  if (!isLiftedSignal(sig)) return;
+  const root = sig._rootSignal();
+  const list = roots.get(root);
+  if (list) list.push({ key, sig });
+  else roots.set(root, [{ key, sig }]);
 }
 
 interface KeyIndex {
   readonly keys: WeakMap<object, string>;
-  /** Keyed lenses by the root they project. */
-  readonly roots: Map<object, { key: string; sig: LiftedWritableSignal<any> }[]>;
+  readonly roots: Roots;
   add(key: string, sig: WritableSignal<any>): void;
 }
 
@@ -41,14 +46,10 @@ function keyIndex(sc: ScopeImpl): KeyIndex | undefined {
   const keyed = sc._keyed;
   if (!keyed || keyed.reverse) return keyed?.reverse as KeyIndex | undefined;
   const keys: KeyIndex['keys'] = new WeakMap();
-  const roots: KeyIndex['roots'] = new Map();
+  const roots: Roots = new Map();
   const put = (key: string, sig: WritableSignal<any>): void => {
     keys.set(sig, key);
-    if (sig instanceof AtomNode || isDraftStoreTarget(sig) || !isLiftedSignal(sig)) return;
-    const root = sig._rootSignal();
-    const list = roots.get(root);
-    if (list) list.push({ key, sig });
-    else roots.set(root, [{ key, sig }]);
+    addLens(roots, key, sig);
   };
   for (const [key, sig] of keyed) put(key, sig);
   const index: KeyIndex = {
@@ -252,19 +253,14 @@ export function trackLocalWrites(
 ): LocalWrites {
   const byKey = new Map<string, WritableSignal<any>>();
   const byTarget = new Map<object, string>();
-  const byRoot = new Map<object, { key: string; sig: LiftedWritableSignal<any> }[]>();
+  const byRoot: Roots = new Map();
   for (const [key, sig] of Object.entries(atoms ?? {})) {
     const dep = resolveDepNode(sig);
     if (dep && dep._scope !== sc) throw new Error('different scope');
     byKey.set(key, sig);
     if (sig instanceof AtomNode || isDraftStoreTarget(sig)) {
       byTarget.set(sig, key);
-    } else if (isLiftedSignal(sig)) {
-      const root = sig._rootSignal();
-      const list = byRoot.get(root);
-      if (list) list.push({ key, sig });
-      else byRoot.set(root, [{ key, sig }]);
-    }
+    } else addLens(byRoot, key, sig);
   }
 
   const enqueue = (key: string, value: unknown): void => {
@@ -301,11 +297,10 @@ export function trackLocalWrites(
         if (enqueueStoreDiff(pending, key, prev, readNext, kw)) schedule();
       }
     }
-    const derived = byRoot.get(target);
-    if (derived) for (const e of derived) enqueueDerived(e.key, e.sig, prev, next);
-    const keyed = keyIndex(sc)?.roots.get(target);
-    if (keyed)
-      for (const e of keyed) if (!byKey.has(e.key)) enqueueDerived(e.key, e.sig, prev, next);
+    for (const e of byRoot.get(target) ?? []) enqueueDerived(e.key, e.sig, prev, next);
+    for (const e of keyIndex(sc)?.roots.get(target) ?? []) {
+      if (!byKey.has(e.key)) enqueueDerived(e.key, e.sig, prev, next);
+    }
   };
   return {
     resolve: (key) => byKey.get(key) ?? sc._keyed?.get(key),
