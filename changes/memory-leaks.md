@@ -5,4 +5,4 @@
 - **React** — Leave no scope on the parent when React abandons a render of `ScopeProvider`.
 - **Vue** — Leave no scope on the parent after a top-level server render of `ScopeProvider`.
 - **Protocol** — Bound wire session transactions whose broadcast arrived but whose `ack` was lost, and ignore an `ack` that arrives late or twice instead of overwriting newer values, in TypeScript and Rust.
-- **Rust** — Release child scopes, subscriptions to disposed signals, resources tracked by a long-lived `Owner`, collection and store internals, and dropped `Resource`s when they end instead of when their scope does. Disposing a queued subscription node no longer stops the subscriptions queued behind it.
+- **Rust** — Release child scopes, subscriptions to disposed signals, resources tracked by a long-lived `Owner`, collection and store internals, and dropped `Resource`s when they end instead of when their scope does. A thread whose write changes nothing on the wire leaves no empty batch behind in a bridge or session. Disposing a queued subscription node no longer stops the subscriptions queued behind it.
