@@ -1246,6 +1246,61 @@ fn optimistic_edit_outlives_its_transactional_collection_until_it_settles() {
 }
 
 on_both!(
+    map_store_fields_go_away_with_their_atoms,
+    sync_map_store_fields_go_away_with_their_atoms,
+    |scope, Store = MapStore / SyncMapStore| {
+        let store = Store::<u32, i64>::new(&scope);
+        let baseline = scope.live_node_count();
+        for key in 0..50 {
+            let field = store.field(key);
+            assert_eq!(scope.get(field), None);
+            assert!(scope.dispose(field));
+        }
+        assert_eq!(store.live_field_count(), 0);
+        assert_eq!(scope.live_node_count(), baseline);
+
+        // A key whose field was disposed gets a working one again.
+        scope.dispose(store.field(1));
+        store.set_key(1, 7);
+        assert_eq!(scope.get(store.field(1)), Some(7));
+
+        // An effect that runs because its field was disposed already finds the new one.
+        let handle = store.clone();
+        let effect = scope.effect(move |cx| {
+            assert_eq!(cx.try_get(handle.field(1)), Ok(Some(7)));
+            None
+        });
+        scope.dispose(store.field(1));
+        drop(effect);
+
+        // A field still prunes itself after the last store handle is gone.
+        let watched = scope.subscribe(store.field(2), |_| {});
+        let unwatched = store.field(1);
+        let before = scope.live_node_count();
+        drop(store);
+        assert_eq!(scope.get(unwatched), Some(7));
+        drop(watched);
+        assert_eq!(scope.live_node_count(), before - 2);
+    }
+);
+
+on_both!(
+    dropped_resource_keeps_only_its_state_signal,
+    dropped_sync_resource_keeps_only_its_state_signal,
+    |scope, Load = Resource / SyncResource| {
+        let resource = Load::<i64, i64>::stateless(&scope);
+        let clone = resource.clone();
+        resource.mutate(1);
+        drop(resource);
+        clone.refetch();
+        let state = clone.state();
+        drop(clone);
+        assert_eq!(scope.live_node_count(), 1);
+        scope.with(state, |s| assert_eq!(s.latest(), Some(&1)));
+    }
+);
+
+on_both!(
     scope_drops_with_every_companion_attached,
     sync_scope_drops_with_every_companion_attached,
     |scope, Rows = ReactiveCollection / SyncReactiveCollection| {
@@ -1260,6 +1315,19 @@ on_both!(
         drop((rows, scope));
         assert!(weak.upgrade().is_none(), "reference cycle");
         assert!(!child.is_disposed(), "a dropped parent disposes nothing");
+    }
+);
+
+on_both!(
+    scope_drops_with_a_store_attached,
+    sync_scope_drops_with_a_store_attached,
+    |scope, Store = MapStore / SyncMapStore| {
+        let store = Store::<u32, i64>::new(&scope);
+        scope.subscribe(store.field(1), |_| {}).detach();
+        let _ = scope.get(store.field(2));
+        let weak = scope.downgrade();
+        drop((store, scope));
+        assert!(weak.upgrade().is_none(), "reference cycle");
     }
 );
 

@@ -10,6 +10,8 @@ use core::task::Poll;
 
 use zwire_core::{Atom, Scope, Signal};
 
+use crate::owned::Owned;
+
 /// Reactive lifecycle state of an asynchronous [`Resource`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceState<T, E> {
@@ -87,10 +89,10 @@ pub struct Resource<T: 'static, E: 'static, K: 'static = ()> {
     scope: Scope,
     source: Signal<K>,
     state: Atom<ResourceState<T, E>>,
-    trigger: Atom<u64>,
+    trigger: Rc<Owned<Atom<u64>>>,
+    owned_source: Option<Rc<Owned<Signal<K>>>>,
     generation: Rc<Cell<u64>>,
     disposed: Rc<Cell<bool>>,
-    owns_source: bool,
 }
 
 impl<T: 'static, E: 'static, K: 'static> Clone for Resource<T, E, K> {
@@ -99,10 +101,10 @@ impl<T: 'static, E: 'static, K: 'static> Clone for Resource<T, E, K> {
             scope: self.scope.clone(),
             source: self.source,
             state: self.state,
-            trigger: self.trigger,
+            trigger: Rc::clone(&self.trigger),
+            owned_source: self.owned_source.clone(),
             generation: Rc::clone(&self.generation),
             disposed: Rc::clone(&self.disposed),
-            owns_source: self.owns_source,
         }
     }
 }
@@ -121,15 +123,15 @@ impl<T: 'static, E: 'static, K: 'static> fmt::Debug for Resource<T, E, K> {
 impl<T: PartialEq + 'static, E: PartialEq + 'static> Resource<T, E, ()> {
     /// Creates a keyless [`Resource<T, E>`] triggered only on initial drive and [`Self::refetch`].
     pub fn stateless(scope: &Scope) -> Self {
-        let source = scope.atom(());
+        let source = scope.atom(()).as_signal();
         Self {
             scope: scope.clone(),
-            source: source.as_signal(),
+            source,
             state: scope.atom(ResourceState::Pending),
-            trigger: scope.atom(0u64),
+            trigger: Rc::new(Owned::new(scope, scope.atom(0u64))),
+            owned_source: Some(Rc::new(Owned::new(scope, source))),
             generation: Rc::new(Cell::new(0)),
             disposed: Rc::new(Cell::new(false)),
-            owns_source: true,
         }
     }
 }
@@ -141,10 +143,10 @@ impl<T: PartialEq + 'static, E: PartialEq + 'static, K: 'static> Resource<T, E, 
             scope: scope.clone(),
             source: source.into(),
             state: scope.atom(ResourceState::Pending),
-            trigger: scope.atom(0u64),
+            trigger: Rc::new(Owned::new(scope, scope.atom(0u64))),
+            owned_source: None,
             generation: Rc::new(Cell::new(0)),
             disposed: Rc::new(Cell::new(false)),
-            owns_source: false,
         }
     }
 
@@ -154,10 +156,10 @@ impl<T: PartialEq + 'static, E: PartialEq + 'static, K: 'static> Resource<T, E, 
             scope: scope.clone(),
             source: source.into(),
             state: scope.atom(ResourceState::Ready(initial)),
-            trigger: scope.atom(0u64),
+            trigger: Rc::new(Owned::new(scope, scope.atom(0u64))),
+            owned_source: None,
             generation: Rc::new(Cell::new(0)),
             disposed: Rc::new(Cell::new(false)),
-            owns_source: false,
         }
     }
 
@@ -200,7 +202,7 @@ impl<T: PartialEq + 'static, E: PartialEq + 'static, K: 'static> Resource<T, E, 
             return;
         }
         self.generation.set(self.generation.get() + 1);
-        self.scope.update(self.trigger, |rev| rev + 1);
+        self.scope.update(self.trigger.handle(), |rev| rev + 1);
     }
 
     /// Optimistically or imperatively sets the resource to [`ResourceState::Ready`] and advances
@@ -215,14 +217,16 @@ impl<T: PartialEq + 'static, E: PartialEq + 'static, K: 'static> Resource<T, E, 
 
     /// Transitions the resource to [`ResourceState::Disposed`], cancels any active [`Self::drive`]
     /// loop, and invalidates all in-flight requests. Safe to call repeatedly.
+    ///
+    /// [`Self::state`] stays readable. Pass it to [`Scope::dispose`] once nothing reads it.
     pub fn dispose(&self) {
         if self.disposed.replace(true) {
             return;
         }
         self.generation.set(self.generation.get() + 1);
         self.scope.set(self.state, ResourceState::Disposed);
-        let _ = self.scope.dispose(self.trigger);
-        if self.owns_source {
+        let _ = self.scope.dispose(self.trigger.handle());
+        if self.owned_source.is_some() {
             let _ = self.scope.dispose(self.source);
         }
     }
@@ -307,7 +311,7 @@ impl<T: PartialEq + 'static, E: PartialEq + 'static, K: 'static> Resource<T, E, 
             return;
         }
         let source = self.source;
-        let trigger = self.trigger;
+        let trigger = self.trigger.handle();
         let request_key = self.scope.computed(move |cx| {
             let rev = cx.try_get(trigger).ok()?;
             let key = cx.try_get(source).ok()?;
@@ -382,6 +386,7 @@ mod sync_resource {
     use zwire_core::{SyncAtom, SyncScope, SyncSignal};
 
     use super::ResourceState;
+    use crate::owned::SyncOwned;
 
     /// Thread-safe executor-agnostic asynchronous reactive resource driven by a [`SyncSignal<K>`].
     pub struct SyncResource<
@@ -392,10 +397,10 @@ mod sync_resource {
         scope: SyncScope,
         source: SyncSignal<K>,
         state: SyncAtom<ResourceState<T, E>>,
-        trigger: SyncAtom<u64>,
+        trigger: Arc<SyncOwned<SyncAtom<u64>>>,
+        owned_source: Option<Arc<SyncOwned<SyncSignal<K>>>>,
         generation: Arc<AtomicU64>,
         disposed: Arc<AtomicBool>,
-        owns_source: bool,
     }
 
     impl<T: Send + Sync + 'static, E: Send + Sync + 'static, K: Send + Sync + 'static> Clone
@@ -406,10 +411,10 @@ mod sync_resource {
                 scope: self.scope.clone(),
                 source: self.source,
                 state: self.state,
-                trigger: self.trigger,
+                trigger: Arc::clone(&self.trigger),
+                owned_source: self.owned_source.clone(),
                 generation: Arc::clone(&self.generation),
                 disposed: Arc::clone(&self.disposed),
-                owns_source: self.owns_source,
             }
         }
     }
@@ -432,15 +437,15 @@ mod sync_resource {
     {
         /// Creates a keyless [`SyncResource<T, E>`] triggered only on initial drive and [`Self::refetch`].
         pub fn stateless(scope: &SyncScope) -> Self {
-            let source = scope.atom(());
+            let source = scope.atom(()).as_signal();
             Self {
                 scope: scope.clone(),
-                source: source.as_signal(),
+                source,
                 state: scope.atom(ResourceState::Pending),
-                trigger: scope.atom(0u64),
+                trigger: Arc::new(SyncOwned::new(scope, scope.atom(0u64))),
+                owned_source: Some(Arc::new(SyncOwned::new(scope, source))),
                 generation: Arc::new(AtomicU64::new(0)),
                 disposed: Arc::new(AtomicBool::new(false)),
-                owns_source: true,
             }
         }
     }
@@ -457,10 +462,10 @@ mod sync_resource {
                 scope: scope.clone(),
                 source: source.into(),
                 state: scope.atom(ResourceState::Pending),
-                trigger: scope.atom(0u64),
+                trigger: Arc::new(SyncOwned::new(scope, scope.atom(0u64))),
+                owned_source: None,
                 generation: Arc::new(AtomicU64::new(0)),
                 disposed: Arc::new(AtomicBool::new(false)),
-                owns_source: false,
             }
         }
 
@@ -474,10 +479,10 @@ mod sync_resource {
                 scope: scope.clone(),
                 source: source.into(),
                 state: scope.atom(ResourceState::Ready(initial)),
-                trigger: scope.atom(0u64),
+                trigger: Arc::new(SyncOwned::new(scope, scope.atom(0u64))),
+                owned_source: None,
                 generation: Arc::new(AtomicU64::new(0)),
                 disposed: Arc::new(AtomicBool::new(false)),
-                owns_source: false,
             }
         }
 
@@ -517,7 +522,7 @@ mod sync_resource {
                 return;
             }
             self.generation.fetch_add(1, Ordering::AcqRel);
-            self.scope.update(self.trigger, |rev| rev + 1);
+            self.scope.update(self.trigger.handle(), |rev| rev + 1);
         }
 
         /// Imperatively sets the resource to [`ResourceState::Ready`] and invalidates in-flight loads.
@@ -530,14 +535,16 @@ mod sync_resource {
         }
 
         /// Transitions the resource to [`ResourceState::Disposed`] and cancels active loops.
+        ///
+        /// [`Self::state`] stays readable. Pass it to [`SyncScope::dispose`] once nothing reads it.
         pub fn dispose(&self) {
             if self.disposed.swap(true, Ordering::AcqRel) {
                 return;
             }
             self.generation.fetch_add(1, Ordering::AcqRel);
             self.scope.set(self.state, ResourceState::Disposed);
-            let _ = self.scope.dispose(self.trigger);
-            if self.owns_source {
+            let _ = self.scope.dispose(self.trigger.handle());
+            if self.owned_source.is_some() {
                 let _ = self.scope.dispose(self.source);
             }
         }
@@ -609,7 +616,7 @@ mod sync_resource {
                 return;
             }
             let source = self.source;
-            let trigger = self.trigger;
+            let trigger = self.trigger.handle();
             let request_key = self.scope.computed(move |cx| {
                 let rev = cx.try_get(trigger).ok()?;
                 let key = cx.try_get(source).ok()?;
