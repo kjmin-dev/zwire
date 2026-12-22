@@ -628,3 +628,58 @@ fn sync_dispose_scope_finishes_when_a_value_panics_on_drop() {
         },
     );
 }
+
+/// Records its drop, then panics.
+struct Bomb(&'static str, Arc<Mutex<Vec<&'static str>>>);
+
+impl PartialEq for Bomb {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().push(self.0);
+        panic!("{}", self.0);
+    }
+}
+
+#[test]
+fn sync_owner_disposal_finishes_when_values_panic_on_drop() {
+    in_child(
+        "sync_owner_disposal_finishes_when_values_panic_on_drop",
+        || {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let scope = SyncScope::new();
+            let mut parent = scope.create_root();
+            let sink = Arc::clone(&log);
+            parent.on_cleanup(move || sink.lock().unwrap().push("parent"));
+            // Left for its parent to dispose.
+            let mut child = core::mem::ManuallyDrop::new(parent.child());
+            child.atom(Bomb("a", Arc::clone(&log)));
+            child.atom(Bomb("b", Arc::clone(&log)));
+            let panic = catch_unwind(AssertUnwindSafe(|| parent.dispose())).unwrap_err();
+            assert_eq!(panic.downcast_ref::<String>().unwrap(), "b");
+            assert_eq!(*log.lock().unwrap(), ["b", "a", "parent"]);
+            assert_eq!(scope.live_node_count(), 0);
+        },
+    );
+}
+
+#[test]
+fn sync_cleanup_panics_surface_after_the_teardown() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let scope = SyncScope::new();
+    for name in ["first", "second"] {
+        let sink = Arc::clone(&log);
+        scope.on_dispose(move || {
+            sink.lock().unwrap().push(name);
+            panic!("{name}");
+        });
+    }
+    let panic = catch_unwind(AssertUnwindSafe(|| scope.dispose_scope())).unwrap_err();
+    assert_eq!(panic.downcast_ref::<String>().unwrap(), "second");
+    assert_eq!(*log.lock().unwrap(), ["second", "first"]);
+    assert!(scope.is_disposed());
+}

@@ -16,12 +16,12 @@ use core::mem::DropGuard;
 
 use zwire_core::internal::{
     ScopeInstrumentation, alloc_token, find_atom_key, is_hydrating, register_instrumentation,
-    remove_flush_hook, report_error, schedule_flush_hook,
+    remove_flush_hook, report_error, schedule_flush_hook, with_change_origin,
 };
 use zwire_core::{Atom, CleanupFn, ErrorSource, HookGuard, NodeId, Scope};
 
 use crate::collection::{
-    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, coalesce_collection_deltas,
+    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, local_patches,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
 use crate::session_state::{
@@ -883,6 +883,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let settling: Rc<RefCell<BTreeSet<String>>> = Rc::new(RefCell::new(BTreeSet::new()));
     let disposed = Rc::new(Cell::new(false));
     let flush_token = alloc_token(scope);
+    let origin = Rc::as_ptr(&disposed).addr();
 
     let flush_fn: Rc<dyn Fn()> = {
         let disposed = Rc::clone(&disposed);
@@ -902,36 +903,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             let col_entries = core::mem::take(&mut *pending_collections.borrow_mut());
             let tx_id = mk_tx_id();
             let patches = materialize_pending_patches(entries, &tx_id);
-            let mut col_patches = Vec::new();
-            for (name, deltas) in col_entries {
-                for delta in coalesce_collection_deltas(&deltas) {
-                    match delta {
-                        CollectionWireDelta::Upsert { item, .. } => {
-                            col_patches.push(CollectionPatch::upsert(
-                                name.clone(),
-                                item,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Delete(id) => {
-                            col_patches.push(CollectionPatch::delete(
-                                name.clone(),
-                                id,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Clear => {
-                            col_patches.push(CollectionPatch::clear(
-                                name.clone(),
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
+            let col_patches = local_patches(col_entries, &tx_id);
             if patches.is_empty() && col_patches.is_empty() {
                 return;
             }
@@ -1058,31 +1030,31 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         let flush_fn = Rc::clone(&flush_fn);
         let col_name = name.clone();
         let tracks_origin = target.tracks_origin();
-        col_cleanups.push(target.subscribe_changes(Rc::new(
-            move |deltas: &[CollectionWireDelta]| {
-                if disposed.get() || (!tracks_origin && applying_remote.get()) || deltas.is_empty()
-                {
-                    return;
-                }
-                let Some(sc) = weak_sc.upgrade() else {
-                    return;
-                };
-                if is_hydrating(&sc) {
-                    return;
-                }
-                if let Some(f) = &filter
-                    && !f(&col_name)
-                {
-                    return;
-                }
-                pending_collections
-                    .borrow_mut()
-                    .entry(col_name.clone())
-                    .or_default()
-                    .extend_from_slice(deltas);
-                schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
-            },
-        )));
+        let listener = Rc::new(move |deltas: &[CollectionWireDelta]| {
+            if disposed.get() || (!tracks_origin && applying_remote.get()) || deltas.is_empty() {
+                return;
+            }
+            let Some(sc) = weak_sc.upgrade() else {
+                return;
+            };
+            if is_hydrating(&sc) {
+                return;
+            }
+            if let Some(f) = &filter
+                && !f(&col_name)
+            {
+                return;
+            }
+            pending_collections
+                .borrow_mut()
+                .entry(col_name.clone())
+                .or_default()
+                .extend_from_slice(deltas);
+            schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
+        });
+        col_cleanups.push(with_change_origin(scope, origin, || {
+            target.subscribe_changes(listener)
+        }));
     }
 
     // Writes one delivery and returns the deleted keys.
@@ -1107,7 +1079,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                 .filter(|c| synced(&c.collection))
             {
                 if let Some(target) = collections.get(&cp.collection)
-                    && let Err(err) = target.apply_patch(cp)
+                    && let Err(err) = with_change_origin(sc, origin, || target.apply_patch(cp))
                 {
                     report_error(
                         sc,
@@ -1380,7 +1352,9 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                                     continue;
                                 }
                                 if let Some(target) = collections.get(name)
-                                    && let Err(err) = target.replace_snapshot(rows)
+                                    && let Err(err) = with_change_origin(&sc, origin, || {
+                                        target.replace_snapshot(rows)
+                                    })
                                 {
                                     report_error(
                                         &sc,

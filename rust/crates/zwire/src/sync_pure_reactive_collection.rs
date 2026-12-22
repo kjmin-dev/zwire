@@ -25,7 +25,7 @@ use zwire_collections::{AcceptAll, ItemFilter, KeyedCollection, TopKViewId};
 use zwire_core::{SyncAtom, SyncCleanupFn, SyncComputed, SyncScope, SyncSignal, WeakSyncScope};
 
 use crate::CollectionChange;
-use crate::change_feed::{LOCAL, Origin, SyncChangeFeed};
+use crate::change_feed::{Changes, Source, SyncChangeFeed};
 use crate::sync_reactive_collection::{SharedChanges, expand_shared};
 use crate::sync_top_k::{DirtyView, TopKView};
 
@@ -323,8 +323,7 @@ where
         &self,
         listener: impl Fn(&[CollectionChange<T, K>]) + Send + Sync + 'static,
     ) -> SyncCleanupFn {
-        let token = self.scope.extension_token();
-        self.inner.feed.subscribe(token, LOCAL, Arc::new(listener))
+        self.inner.feed.subscribe(&self.scope, listener)
     }
 
     /// Reactive sorted window signal `[offset, offset + limit)`.
@@ -439,12 +438,8 @@ where
 
     /// Inserts or replaces an item and incrementally updates any affected watched Top-K signals.
     pub fn upsert(&self, item: T) {
-        self.upsert_from(LOCAL, item);
-    }
-
-    fn upsert_from(&self, origin: Origin, item: T) {
         let row = Arc::new(item);
-        let displaced = self.mutate(origin, |index, changes| {
+        let displaced = self.mutate(|index, changes| {
             if let Some(changes) = changes {
                 changes.push(CollectionChange::Upsert(Arc::clone(&row)));
             }
@@ -458,17 +453,19 @@ where
     where
         I: IntoIterator<Item = T>,
     {
-        self.upsert_many_from(LOCAL, items);
-    }
-
-    fn upsert_many_from(&self, origin: Origin, items: impl IntoIterator<Item = T>) {
         let batch: Vec<Arc<T>> = items.into_iter().map(Arc::new).collect();
         if batch.is_empty() {
             return;
         }
-        let displaced = self.mutate(origin, |index, changes| {
+        let displaced = self.mutate(|index, changes| {
             if let Some(changes) = changes {
-                changes.extend(batch.iter().cloned().map(CollectionChange::Upsert));
+                *changes = Changes::Many(
+                    batch
+                        .iter()
+                        .cloned()
+                        .map(CollectionChange::Upsert)
+                        .collect(),
+                );
             }
             Some(index.replace_many(batch))
         });
@@ -485,7 +482,7 @@ where
         let migrates = (self.id)(&next) != *id;
         // Rows that leave the index, or never enter it, are dropped after the lock is released.
         let row = Arc::clone(&next);
-        let displaced = self.mutate(LOCAL, |index, changes| {
+        let displaced = self.mutate(|index, changes| {
             if !index.get(id).is_some_and(|cur| Arc::ptr_eq(cur, &original)) {
                 return None;
             }
@@ -503,11 +500,7 @@ where
 
     /// Deletes an item by key, returning the removed `Arc<T>` payload if present.
     pub fn delete(&self, id: &K) -> Option<Arc<T>> {
-        self.delete_from(LOCAL, id)
-    }
-
-    fn delete_from(&self, origin: Origin, id: &K) -> Option<Arc<T>> {
-        self.mutate(origin, |index, changes| {
+        self.mutate(|index, changes| {
             let removed = index.delete(id)?;
             if let Some(changes) = changes {
                 changes.push(CollectionChange::Delete(id.clone()));
@@ -518,11 +511,7 @@ where
 
     /// Removes all items from the collection.
     pub fn clear(&self) {
-        self.clear_from(LOCAL);
-    }
-
-    fn clear_from(&self, origin: Origin) {
-        let removed = self.mutate(origin, |index, changes| {
+        let removed = self.mutate(|index, changes| {
             if index.is_empty() {
                 return None;
             }
@@ -672,7 +661,6 @@ where
     /// removes so that the caller drops them unlocked.
     fn mutate<R>(
         &self,
-        origin: Origin,
         mutate: impl FnOnce(&mut SyncPureIndex<T, K, S>, Option<&mut SharedChanges<T, K>>) -> Option<R>,
     ) -> Option<R> {
         let feed = &self.inner.feed;
@@ -682,10 +670,10 @@ where
                 .state
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            let mut changes = feed.is_active().then(Vec::new);
+            let mut changes = feed.is_active().then(Changes::default);
             let out = mutate(&mut state.index, changes.as_mut())?;
             if let Some(changes) = changes {
-                feed.push(origin, changes);
+                feed.push(Source::current(), changes);
             }
             let rev_update = state.revision.map(|atom| (atom, state.index.version()));
             (out, collect_dirty_watched(&mut state), rev_update)
@@ -703,8 +691,6 @@ where
     }
 }
 
-#[cfg(feature = "protocol")]
-use crate::change_feed::origin_of;
 #[cfg(feature = "protocol")]
 impl<T, K, S, IdFn, SkFn, Flt> zwire_protocol::SyncCollectionBridgeTarget
     for SyncPureReactiveCollection<T, K, S, IdFn, SkFn, Flt>
@@ -730,7 +716,7 @@ where
                     .item
                     .as_ref()
                     .ok_or(zwire_protocol::WireError::MissingField("item"))?;
-                self.upsert_from(origin_of(self), T::from_wire(wire)?);
+                self.upsert(T::from_wire(wire)?);
                 Ok(())
             }
             zwire_protocol::CollectionPatchOp::Delete => {
@@ -739,11 +725,11 @@ where
                     .as_ref()
                     .ok_or(zwire_protocol::WireError::MissingField("id"))?;
                 let id = K::from_wire(wire)?;
-                drop(self.delete_from(origin_of(self), &id));
+                drop(self.delete(&id));
                 Ok(())
             }
             zwire_protocol::CollectionPatchOp::Clear => {
-                self.clear_from(origin_of(self));
+                self.clear();
                 Ok(())
             }
         }
@@ -754,11 +740,9 @@ where
         listener: Arc<dyn Fn(&[zwire_protocol::CollectionWireDelta]) + Send + Sync>,
     ) -> SyncCleanupFn {
         let get_id = Arc::clone(&self.id);
-        let token = self.scope.extension_token();
-        self.inner.feed.subscribe(
-            token,
-            origin_of(self),
-            Arc::new(move |changes: &[CollectionChange<T, K>]| {
+        self.inner
+            .feed
+            .subscribe(&self.scope, move |changes: &[CollectionChange<T, K>]| {
                 let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
                     .iter()
                     .map(|c| match c {
@@ -775,8 +759,7 @@ where
                     })
                     .collect();
                 listener(&wire_deltas);
-            }),
-        )
+            })
     }
 
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
@@ -794,9 +777,8 @@ where
         for row in rows {
             items.push(T::from_wire(row)?);
         }
-        let origin = origin_of(self);
-        self.clear_from(origin);
-        self.upsert_many_from(origin, items);
+        self.clear();
+        self.upsert_many(items);
         Ok(())
     }
 }
