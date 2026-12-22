@@ -113,6 +113,7 @@ export function ScopeProvider(props: ScopeProviderProps): ReactElement {
   useEffect(() => {
     if (owned === undefined) return undefined;
     const scope = owned.scope;
+    if (owned.parent.disposed) disposeScope(scope);
     if (scope.disposed) {
       queueMicrotask(() => {
         setHeld((current) => (current === owned ? ownScope(owned.parent, owned.mode) : current));

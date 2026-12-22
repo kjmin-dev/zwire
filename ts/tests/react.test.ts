@@ -43,6 +43,7 @@ import {
   createElement,
   startTransition,
   useInsertionEffect,
+  useLayoutEffect,
   useState,
   type ReactElement,
   type ReactNode,
@@ -745,7 +746,50 @@ async function testClientHooksWithDom(): Promise<void> {
         await act(async () => heldRoot.unmount());
         await Promise.resolve();
         assert.strictEqual(heldBy(), 0, 'an unmounted provider is released');
-        disposeScope(enclosing);
+
+        // A parent that ends between render and commit is reported, not silently outlived.
+        const EndParent = (): null => {
+          useLayoutEffect(() => disposeScope(enclosing), []);
+          return null;
+        };
+        class Boundary extends Component<{ children: ReactNode }, { message?: string }> {
+          override state: { message?: string } = {};
+          static getDerivedStateFromError(err: Error): { message: string } {
+            return { message: err.message };
+          }
+          override render(): ReactNode {
+            return this.state.message ?? this.props.children;
+          }
+        }
+        const lateContainer = win.document.createElement('div');
+        const lateRoot = createRoot(lateContainer as unknown as Element);
+        const report = console.error;
+        console.error = () => {};
+        try {
+          await act(async () =>
+            lateRoot.render(
+              createElement(
+                Boundary,
+                null,
+                createElement(
+                  ScopeProvider,
+                  { scope: enclosing },
+                  createElement(
+                    ScopeProvider,
+                    null,
+                    createElement(ModelView),
+                    createElement(EndParent),
+                  ),
+                ),
+              ),
+            ),
+          );
+        } finally {
+          console.error = report;
+        }
+        assert.strictEqual(seen.at(-1)!.disposed, true);
+        assert.match(lateContainer.textContent ?? '', /scope is disposed/);
+        await act(async () => lateRoot.unmount());
       }
 
       const oContainer = win.document.createElement('div');
