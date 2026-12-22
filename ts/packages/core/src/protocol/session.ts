@@ -277,6 +277,8 @@ interface PendingOptimisticEntry {
   readonly newer: Map<string, NewerValues>;
   /** Settled at this LSN, whose own frame may still arrive. */
   settledAt?: bigint;
+  /** LSN of the broadcast that settled it. The answer, which may be lost, only completes it. */
+  broadcastAt?: WireSeq;
   resolve: (frame: AckFrame) => void;
   reject: (err: unknown) => void;
   onAck?: (frame: AckFrame) => void;
@@ -586,6 +588,17 @@ export function createWireSession(
     }
   };
 
+  /** Bounds the transactions that wait for an answer although their broadcast settled them. */
+  const completeUnanswered = (): void => {
+    const waiting = [...pendingOptimistic].filter(([, e]) => e.broadcastAt !== undefined);
+    if (waiting.length <= history.limit) return;
+    const [txId, { broadcastAt: seq, onAck, resolve }] = waiting[0]!;
+    pendingOptimistic.delete(txId);
+    const ack: AckFrame = { v: WIRE_PROTOCOL_VERSION, type: 'ack', txId, seq };
+    guard(() => onAck?.(ack));
+    resolve(ack);
+  };
+
   const applyPatchFrame = (frame: PatchFrame): void => {
     const seq = seqOf(frame);
     // A sequenced broadcast of an in-flight transaction is its commit, not an echo.
@@ -600,12 +613,16 @@ export function createWireSession(
       const apply = (): void => write(written, cols);
       if (entry?.layer.active) entry.layer.settle(apply);
       else apply();
-      if (entry) entry.patches = [];
+      if (entry) {
+        entry.patches = [];
+        entry.broadcastAt = frame.seq;
+      }
       rememberAll(patches);
       rememberAll(cols);
       supersede(written, seq, false, entry);
       advance(seq);
     });
+    if (entry) completeUnanswered();
   };
 
   const sendResume = (target: bigint): void => {

@@ -387,7 +387,7 @@ interface AckSetup {
   answer(type: 'ack' | 'nack', txId: string, more?: object): void;
 }
 
-function ackSetup(): AckSetup {
+function ackSetup(options: Omit<WireSessionOptions, 'scope'> = {}): AckSetup {
   const link = new Link();
   const scope = createScope();
   const b = hydratable('b', 100, { scope });
@@ -395,7 +395,11 @@ function ackSetup(): AckSetup {
     createObjectStore<Record<string, unknown>>(scope, { theme: 'light', size: 1 }),
     'prefs',
   );
-  const session = createWireSession(scope, link.client, { peerId: 'cli', autoHandshake: false });
+  const session = createWireSession(scope, link.client, {
+    peerId: 'cli',
+    autoHandshake: false,
+    ...options,
+  });
   return {
     link,
     scope,
@@ -1113,6 +1117,54 @@ async function testSettledRelease(): Promise<void> {
   assert.deepEqual([t.b.get(), t.session.lastAppliedSeq], [5, 1]);
 }
 
+async function testLostAnswers(): Promise<void> {
+  // The broadcast commits a transaction whose answer never comes, so only the latest ones wait.
+  const limit = 8;
+  const rounds = 40;
+  const t = ackSetup({ historySize: limit });
+  const mine = hydratable('mine', 0, { scope: t.scope });
+  const refs: WeakRef<OptimisticLayer>[] = [];
+  const sent: string[] = [];
+  const acks: AckFrame[] = [];
+  let resolved = 0;
+  const open = t.send(1000, [{ key: 'b', value: 1100 }]);
+  for (let i = 1; i <= rounds; i++) {
+    const layer = createOptimisticLayer(t.scope);
+    layer.update(t.b, (v) => v + 1);
+    refs.push(new WeakRef(layer));
+    const { txId, ack } = t.session.sendOptimistic(layer, [{ key: 'b', value: i }], {
+      onAck(frame) {
+        acks.push(frame);
+        // As after a real answer, what the callback writes is a local write.
+        if (i === 1) mine.set(1);
+      },
+    });
+    sent.push(txId);
+    void ack.then(
+      () => resolved++,
+      () => {},
+    );
+    t.patch(i, txId, { value: i });
+  }
+  await collectGarbage();
+  const kept = refs.filter((r) => r.deref()).length;
+  assert.ok(kept <= limit + 2, `${kept} of ${rounds} layers are retained`);
+  assert.equal(resolved, rounds - limit);
+  assert.deepEqual(
+    acks.map((f) => [f.txId, f.seq]),
+    sent.slice(0, rounds - limit).map((txId, i) => [txId, i + 1]),
+  );
+  assert.equal(t.link.sent('patch').filter((f) => f.patches![0]!.key === 'mine').length, 1);
+  // Its real answer, if it does come, completes nothing twice.
+  t.answer('ack', sent[0]!, { seq: 1 });
+  assert.equal(acks.length, rounds - limit);
+
+  // A transaction that is not confirmed keeps waiting, with its layer.
+  assert.deepEqual([open.layer.active, t.b.get()], [true, rounds + 1000]);
+  t.answer('nack', open.txId);
+  assert.deepEqual([open.layer.active, t.b.get()], [false, rounds]);
+}
+
 function random(seed: number): () => number {
   let x = (seed * 0x9e3779b1) >>> 0 || 1;
   return () => {
@@ -1520,6 +1572,7 @@ export async function test32ProtocolRecovery(): Promise<void> {
   testUnflushedWrites();
   testChangeOrigin();
   await testSettledRelease();
+  await testLostAnswers();
 }
 
 export async function test33RecoverySimulation(): Promise<void> {
