@@ -4847,6 +4847,10 @@ impl Scope {
                 .any(|e| e.hooks.on_write.is_some())
     }
 
+    pub(crate) fn is_capturing_writes_impl(&self) -> bool {
+        !self.inner.borrow().write_captures.is_empty()
+    }
+
     pub(crate) fn has_write_listeners_impl(&self) -> bool {
         let inner = self.inner.borrow();
         !inner.write_captures.is_empty()

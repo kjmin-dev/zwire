@@ -1,12 +1,75 @@
 //! Thread-safe transactions stage values outside the arena and publish in one atomic commit.
 use crate::{DraftBase, DraftError};
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::{mem::DropGuard, panic::AssertUnwindSafe};
+use std::collections::HashMap;
 use std::panic::{catch_unwind, resume_unwind};
-use zwire_core::internal::{SyncReadVersion, SyncVal};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
+use zwire_core::internal::{CallbackPanics, SyncReadVersion, SyncVal};
 use zwire_core::{CoreError, NodeId, SyncAtom, SyncScope, SyncSignal};
+
+type SettledFn = Box<dyn FnOnce() + Send>;
+
+/// Settlements being staged, innermost last, for each thread.
+#[derive(Default)]
+struct Settlements(Mutex<HashMap<ThreadId, Vec<(u64, Vec<SettledFn>)>>>);
+
+impl Settlements {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Vec<(u64, Vec<SettledFn>)>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn begin(&self, token: u64) {
+        self.lock()
+            .entry(thread::current().id())
+            .or_default()
+            .push((token, Vec::new()));
+    }
+
+    /// Ends the innermost settlement of this thread and returns its deferred work.
+    fn end(&self) -> Vec<SettledFn> {
+        let mut stacks = self.lock();
+        let id = thread::current().id();
+        let Some(stack) = stacks.get_mut(&id) else {
+            return Vec::new();
+        };
+        let ended = stack.pop();
+        if stack.is_empty() {
+            stacks.remove(&id);
+        }
+        ended.map_or_default(|(_, work)| work)
+    }
+}
+
+/// Tokens of the settlements the current thread is staging on `scope`, innermost last.
+///
+/// Companions with state outside the arena use it to keep that state staged until the
+/// settlement publishes.
+pub fn settlement_stack(scope: &SyncScope) -> Vec<u64> {
+    scope
+        .extension(Settlements::default)
+        .lock()
+        .get(&thread::current().id())
+        .map_or_default(|stack| stack.iter().map(|(token, _)| *token).collect())
+}
+
+/// Runs `commit` when the innermost settlement of the current thread publishes, before any
+/// observer or effect sees it. If the settlement fails, or there is none, `commit` is dropped
+/// without running.
+pub fn on_settled(scope: &SyncScope, commit: impl FnOnce() + Send + 'static) {
+    let settlements = scope.extension(Settlements::default);
+    if let Some((_, work)) = settlements
+        .lock()
+        .get_mut(&thread::current().id())
+        .and_then(|stack| stack.last_mut())
+    {
+        work.push(Box::new(commit));
+    }
+}
 
 /// Detached thread-safe transaction. Reads capture committed or effective revisions and
 /// staged writes are visible only through this draft until its atomic commit.
@@ -123,12 +186,12 @@ impl SyncDraft {
 
     /// Publishes all staged writes atomically.
     pub fn commit(&mut self) -> Result<(), DraftError> {
-        self.finish(false, None, &BTreeSet::new())
+        self.finish(false, None, &BTreeSet::new(), || {})
     }
 
     /// Publishes only when every captured atom revision still matches.
     pub fn commit_verified(&mut self) -> Result<(), DraftError> {
-        self.finish(true, None, &BTreeSet::new())
+        self.finish(true, None, &BTreeSet::new(), || {})
     }
 
     fn finish(
@@ -136,6 +199,7 @@ impl SyncDraft {
         verify: bool,
         seq: Option<u64>,
         touched: &BTreeSet<NodeId>,
+        on_publish: impl FnOnce(),
     ) -> Result<(), DraftError> {
         self.check_open()?;
         self.closed = true;
@@ -150,6 +214,12 @@ impl SyncDraft {
         self.reads.clear();
         let writes = core::mem::take(&mut self.writes);
         let ids: BTreeSet<_> = writes.keys().chain(touched).copied().collect();
+        let mut on_publish = Some(on_publish);
+        let mut companion = || {
+            if let Some(f) = on_publish.take() {
+                f();
+            }
+        };
         loop {
             let mut changes = Vec::with_capacity(ids.len());
             for &id in &ids {
@@ -168,7 +238,10 @@ impl SyncDraft {
                     },
                 );
             }
-            match self.scope.publish_atoms(&changes, &reads, false) {
+            match self
+                .scope
+                .publish_atoms_with(&changes, &reads, false, &mut companion)
+            {
                 Ok(None) => return Ok(()),
                 Ok(Some(_)) => {}
                 Err(CoreError::Disposed) if seq.is_some() => {
@@ -337,7 +410,7 @@ impl SyncOptimisticLayer {
         };
         // Graph repair still runs during unwinding; a secondary subscriber/transform
         // panic must never replace the original failure or abort the process.
-        if std::thread::panicking() {
+        if thread::panicking() {
             drop(catch_unwind(AssertUnwindSafe(repair)));
         } else {
             repair();
@@ -353,6 +426,9 @@ impl SyncOptimisticLayer {
     ///
     /// An error, read-set conflict, or panic during staging discards all writes and
     /// reverts this layer. Other layers rebase over the latest committed values.
+    ///
+    /// Only writes staged through [`SyncSettlement`] take part, along with companion state
+    /// deferred by [`on_settled`]. A direct [`SyncScope::set`] inside `stage` commits at once.
     pub fn settle_with(
         &mut self,
         stage: impl FnOnce(&mut SyncSettlement<'_>) -> Result<(), DraftError>,
@@ -364,8 +440,20 @@ impl SyncOptimisticLayer {
         let touched = core::mem::take(&mut self.touched);
         let rollback = DropGuard::new(&touched, |ids| self.rollback(ids));
         let mut draft = SyncDraft::new(&self.scope);
-        stage(&mut SyncSettlement { draft: &mut draft })?;
-        draft.finish(true, Some(self.seq), &touched)?;
+        let settlements = self.scope.extension(Settlements::default);
+        settlements.begin(self.seq);
+        let deferred = {
+            let staging = DropGuard::new(&*settlements, |s| drop(s.end()));
+            stage(&mut SyncSettlement { draft: &mut draft })?;
+            DropGuard::dismiss(staging).end()
+        };
+        draft.finish(true, Some(self.seq), &touched, || {
+            let mut panics = CallbackPanics::default();
+            for commit in deferred {
+                panics.run(commit);
+            }
+            panics.finish();
+        })?;
         let _ = DropGuard::dismiss(rollback);
         Ok(())
     }

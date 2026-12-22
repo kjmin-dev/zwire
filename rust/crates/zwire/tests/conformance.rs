@@ -503,6 +503,59 @@ fn conformance_collection_transaction() {
 }
 
 #[test]
+fn conformance_collection_settle_batch_vectors() {
+    fn rows(v: &WireValue) -> Vec<(i64, i64)> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let row = row.as_array().unwrap();
+                (row[0].as_i64().unwrap(), row[1].as_i64().unwrap())
+            })
+            .collect()
+    }
+    let root = WireValue::from_json(SPEC_JSON).unwrap();
+    for case in root.as_object().unwrap()["collectionSettleBatchCases"]
+        .as_array()
+        .unwrap()
+    {
+        let case = case.as_object().unwrap();
+        let name = case["name"].as_str().unwrap();
+        let scope = Scope::new();
+        let table =
+            TransactionalCollection::new(&scope, |r: &(i64, i64)| r.0, |a, b| b.1.cmp(&a.1));
+        table.edit(|edit| {
+            for row in rows(&case["initial"]) {
+                edit.upsert(row);
+            }
+        });
+        scope.batch(|| {
+            for step in case["settles"].as_array().unwrap() {
+                let step = step.as_object().unwrap();
+                let fail = step["fail"].as_bool().unwrap();
+                let result = OptimisticLayer::new(&scope).try_settle(|| {
+                    table.edit(|edit| {
+                        for row in rows(&step["upsert"]) {
+                            edit.upsert(row);
+                        }
+                        for id in step["delete"].as_array().unwrap() {
+                            edit.delete(&id.as_i64().unwrap());
+                        }
+                    });
+                    if fail { Err(()) } else { Ok(()) }
+                });
+                assert_eq!(result.is_err(), fail, "case '{name}'");
+            }
+        });
+        assert_eq!(
+            table.get_range(0, 10),
+            rows(&case["expected"]),
+            "case '{name}'"
+        );
+    }
+}
+
+#[test]
 fn conformance_error_recovery_diamond() {
     let root_json = WireValue::from_json(SPEC_JSON).expect("valid conformance.json");
     let dia = root_json.as_object().unwrap()["errorRecoveryDiamond"]

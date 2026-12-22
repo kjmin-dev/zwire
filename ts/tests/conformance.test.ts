@@ -110,6 +110,12 @@ interface ConformanceSpec {
     expectedConflict: boolean;
     expected: Record<string, number>;
   }[];
+  collectionSettleBatchCases: {
+    name: string;
+    initial: ScoredRow[];
+    settles: { upsert: ScoredRow[]; delete: number[]; fail: boolean }[];
+    expected: ScoredRow[];
+  }[];
   collectionTopKCases: CollectionCase[];
   bridgeReplay: {
     initial: Record<string, number>;
@@ -363,6 +369,30 @@ export function test20CrossLanguageConformanceSpec(): void {
   clean.run(() => rows.delete(scenario.draftDelete));
   clean.commit({ verifyReads: true });
   assert.deepEqual(ids(), scenario.committedIds);
+
+  // Each settle in a batch commits or rolls back on its own
+  for (const tc of spec.collectionSettleBatchCases) {
+    const settleScope = createScope();
+    const table = createTransactionalCollection<ScoredRow>({
+      scope: settleScope,
+      getId: ([id]) => id,
+      compare: (a, b) => b[1] - a[1],
+      initial: tc.initial,
+    });
+    batch(() => {
+      for (const step of tc.settles) {
+        const run = () =>
+          createOptimisticLayer(settleScope).settle(() => {
+            for (const row of step.upsert) table.upsert(row);
+            for (const id of step.delete) table.delete(id);
+            if (step.fail) throw new Error('settle rejected');
+          });
+        if (step.fail) assert.throws(run, /settle rejected/);
+        else run();
+      }
+    }, settleScope);
+    assert.deepEqual(table.getRange(0, 10), tc.expected, `conformance settle batch '${tc.name}'`);
+  }
 
   const replayScope = createScope();
   const replay = spec.bridgeReplay;

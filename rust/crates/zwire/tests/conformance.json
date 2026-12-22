@@ -194,6 +194,37 @@
       "expected": { "a": 2, "b": 99, "c": 1 }
     }
   ],
+  "collectionSettleBatchCases": [
+    {
+      "name": "failed_settle_after_successful_settle_in_one_batch",
+      "initial": [[1, 10]],
+      "settles": [
+        { "upsert": [[2, 20]], "delete": [], "fail": false },
+        { "upsert": [[1, 99], [3, 30]], "delete": [2], "fail": true }
+      ],
+      "expected": [[2, 20], [1, 10]]
+    },
+    {
+      "name": "successful_settle_after_failed_settle_in_one_batch",
+      "initial": [[1, 10]],
+      "settles": [
+        { "upsert": [[1, 99], [3, 30]], "delete": [], "fail": true },
+        { "upsert": [[2, 20]], "delete": [1], "fail": false }
+      ],
+      "expected": [[2, 20]]
+    },
+    {
+      "name": "alternating_settles_touching_the_same_row",
+      "initial": [[1, 10], [2, 20]],
+      "settles": [
+        { "upsert": [[1, 11]], "delete": [], "fail": false },
+        { "upsert": [], "delete": [1, 2], "fail": true },
+        { "upsert": [[1, 12]], "delete": [2], "fail": false },
+        { "upsert": [[1, 13], [2, 21]], "delete": [], "fail": true }
+      ],
+      "expected": [[1, 12]]
+    }
+  ],
   "collectionTransaction": {
     "initial": [[1, 10], [2, 20]],
     "optimisticDelete": 2,

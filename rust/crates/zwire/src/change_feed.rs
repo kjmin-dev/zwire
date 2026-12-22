@@ -136,8 +136,14 @@ impl<C: 'static> ChangeFeed<C> {
         !self.feed.borrow().listeners.is_empty()
     }
 
+    /// Origin attributed to changes pushed right now.
+    #[cfg(all(feature = "collections", feature = "tx"))]
+    pub(crate) const fn origin(&self) -> Origin {
+        self.origin.get()
+    }
+
     /// Attributes every change pushed by `f` to `origin`.
-    #[cfg(all(feature = "collections", feature = "protocol"))]
+    #[cfg(all(feature = "collections", any(feature = "protocol", feature = "tx")))]
     pub(crate) fn with_origin<R>(&self, origin: Origin, f: impl FnOnce() -> R) -> R {
         let _restore = DropGuard::new(self.origin.replace(origin), |prev| self.origin.set(prev));
         f()

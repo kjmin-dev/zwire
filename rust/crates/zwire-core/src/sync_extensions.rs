@@ -16,6 +16,8 @@ use core::{
 };
 use std::panic::catch_unwind;
 
+use crate::panics::CallbackPanics;
+
 pub(super) type ComputeObserver = Arc<dyn Fn(NodeId, &SyncVal, bool, u64) + Send + Sync>;
 pub(super) type FlushObserver = Arc<dyn Fn(usize) + Send + Sync>;
 type Transform = Arc<dyn Fn(&SyncVal) -> SyncVal + Send + Sync>;
@@ -583,6 +585,18 @@ impl SyncScope {
         reads: &[SyncReadVersion],
         remote: bool,
     ) -> Result<Option<NodeId>, CoreError> {
+        self.publish_atoms_with(changes, reads, remote, || {})
+    }
+
+    /// Like [`Self::publish_atoms`], but runs `companion` unlocked once the changes are
+    /// installed, before observers and effects see them. A conflict or an error skips it.
+    pub fn publish_atoms_with(
+        &self,
+        changes: &[SyncAtomChange],
+        reads: &[SyncReadVersion],
+        remote: bool,
+        companion: impl FnOnce(),
+    ) -> Result<Option<NodeId>, CoreError> {
         let (events, observers, claimed) = {
             let mut inner = self.lock();
             for read in reads {
@@ -629,7 +643,10 @@ impl SyncScope {
             let claimed = inner.claim_flush_for(None);
             (events, observers, claimed)
         };
-        self.deliver_commits(&events, &observers, claimed);
+        let mut panics = CallbackPanics::default();
+        panics.run(companion);
+        panics.run(|| self.deliver_commits(&events, &observers, claimed));
+        panics.finish();
 
         Ok(None)
     }
@@ -641,10 +658,10 @@ impl SyncScope {
         observers: &[BaseObserver],
         claimed: bool,
     ) {
-        let mut panics = super::CallbackPanics::default();
+        let mut panics = CallbackPanics::default();
         if !events.is_empty() {
             let notify = || {
-                let mut listeners = super::CallbackPanics::default();
+                let mut listeners = CallbackPanics::default();
                 for event in events {
                     for observe in observers {
                         listeners.run(|| observe(event));

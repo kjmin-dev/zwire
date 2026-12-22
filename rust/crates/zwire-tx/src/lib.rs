@@ -23,19 +23,22 @@ use core::fmt;
 use core::mem::DropGuard;
 
 use zwire_core::internal::{
-    AnyVal, DraftInterceptor, LayerIntentRecord, alloc_token, emit_captured_write,
-    eval_computed_for_draft, get_committed_val, get_committed_ver, get_effective_val_and_ver,
-    has_atom_ext, has_write_listeners, is_external_node, poll_external_if_needed,
-    pop_write_capture, push_layer_intent, push_write_capture, recompute_atom_effective_value,
-    restore_atom_snapshot, snapshot_and_strip_layer, strip_layer_intents, with_draft,
-    write_atom_base_raw,
+    AnyVal, DraftInterceptor, LayerIntentRecord, alloc_token, commit_draft_write,
+    emit_captured_write, eval_computed_for_draft, get_committed_val, get_committed_ver,
+    get_effective_val_and_ver, has_atom_ext, has_write_listeners, is_external_node,
+    poll_external_if_needed, pop_write_capture, push_layer_intent, push_write_capture,
+    recompute_atom_effective_value, restore_atom_snapshot, snapshot_and_strip_layer,
+    strip_layer_intents, with_draft,
 };
 use zwire_core::{Atom, CoreError, NodeId, Scope, Signal};
 
 #[cfg(feature = "sync")]
 mod sync_transactions;
 #[cfg(feature = "sync")]
-pub use sync_transactions::{SyncDraft, SyncOptimisticGuard, SyncOptimisticLayer, SyncSettlement};
+pub use sync_transactions::{
+    SyncDraft, SyncOptimisticGuard, SyncOptimisticLayer, SyncSettlement, on_settled,
+    settlement_stack,
+};
 
 /// Base view mode for a speculative [`Draft`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -879,7 +882,7 @@ impl Draft {
         with_draft(sc, None, || {
             atomic_writes(sc, &targets, None, || {
                 for (id, val) in writes {
-                    write_atom_base_raw(sc, id, val);
+                    commit_draft_write(sc, id, val);
                 }
                 // An equality or intent callback can dispose any target during a write.
                 for &id in &targets {

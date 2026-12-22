@@ -1,4 +1,5 @@
-//! Regression tests for change-feed ordering, stale store signals, and rows whose destructor re-enters their collection.
+//! Regression tests for change-feed ordering, transactional rollback, per-row draft commits,
+//! stale store signals, and rows whose destructor re-enters their collection.
 
 use core::cell::{Cell, RefCell};
 use core::cmp::Reverse;
@@ -99,6 +100,11 @@ fn local_feeds(scope: &Scope) -> Vec<LocalFeed> {
             PureReactiveCollection::new(scope, id, |r: &Row| Reverse(r.1)),
             |c: &PureReactiveCollection<_, _, _, _, _>, row| c.upsert(row)
         ),
+        collection!(
+            "TransactionalCollection",
+            TransactionalCollection::new(scope, id, by_score),
+            |c: &TransactionalCollection<Row, u32>, row| c.edit(|e| e.upsert(row))
+        ),
         LocalFeed {
             name: "MapStore",
             write: Rc::new(move |v| w.set_key(1, v)),
@@ -148,6 +154,12 @@ fn sync_feeds(scope: &SyncScope) -> Vec<SyncFeed> {
             SyncPureReactiveCollection::new(scope, id, |r: &Row| Reverse(r.1)),
             |c: &SyncPureReactiveCollection<_, _, _, _, _>, row| c.upsert(row),
             |row: Arc<Row>| row.1
+        ),
+        collection!(
+            "SyncTransactionalCollection",
+            SyncTransactionalCollection::new(scope, id, by_score),
+            |c: &SyncTransactionalCollection<Row, u32>, row| c.edit(|e| e.upsert(row)),
+            |row: Row| row.1
         ),
         SyncFeed {
             name: "SyncMapStore",
@@ -415,6 +427,295 @@ fn a_remote_patch_applied_while_the_feed_is_busy_is_not_echoed() {
     let scope = Scope::new();
     let col = ReactiveCollection::new(&scope, id, by_score);
     check(&scope, col.clone(), |r| col.upsert(r), || col.get(&2));
+    let col = TransactionalCollection::new(&scope, id, by_score);
+    check(
+        &scope,
+        col.clone(),
+        |r| col.edit(|e| e.upsert(r)),
+        || col.get(&2),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Transactional collections
+// ---------------------------------------------------------------------------
+
+fn table(scope: &Scope, rows: &[Row]) -> TransactionalCollection<Row, u32> {
+    let table = TransactionalCollection::new(scope, id, by_score);
+    table.edit(|e| rows.iter().for_each(|r| e.upsert(*r)));
+    table
+}
+
+fn sync_table(scope: &SyncScope, rows: &[Row]) -> SyncTransactionalCollection<Row, u32> {
+    let table = SyncTransactionalCollection::new(scope, id, by_score);
+    table.edit(|e| rows.iter().for_each(|r| e.upsert(*r)));
+    table
+}
+
+#[test]
+fn a_failed_settle_restores_rows_signals_and_feed() {
+    for panics in [false, true] {
+        for clears in [false, true] {
+            let scope = Scope::new();
+            let rows = table(&scope, &[(1, 10), (2, 20)]);
+            let window = rows.range_signal(0, 9);
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::clone(&seen);
+            let _sub = scope.subscribe(window, move |v| sink.borrow_mut().push(v.clone()));
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::clone(&log);
+            let _feed = rows.subscribe_changes(move |c| sink.borrow_mut().extend(scores(c)));
+
+            let mut layer = OptimisticLayer::new(&scope);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                layer.try_settle(|| -> Result<(), ()> {
+                    rows.edit(|e| {
+                        if clears {
+                            e.clear();
+                        }
+                        e.upsert((1, 99));
+                        e.delete(&2);
+                        e.upsert((3, 30));
+                    });
+                    rows.edit(|e| assert!(e.update(&3, |r| (4, r.1 + 1))));
+                    assert_eq!(rows.get_range(0, 9), [(1, 99), (4, 31)]);
+                    assert_eq!(scope.get(window), [(1, 99), (4, 31)]);
+                    assert!(!panics, "server");
+                    Err(())
+                })
+            }));
+            assert_eq!(result.is_err(), panics);
+
+            assert_eq!(rows.get_range(0, 9), [(2, 20), (1, 10)]);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(scope.get(window), [(2, 20), (1, 10)]);
+            assert!(log.borrow().is_empty(), "rolled back edits were announced");
+            // The read inside the settlement refreshed the signal, so it can report the old rows.
+            assert!(seen.borrow().iter().all(|rows| *rows == [(2, 20), (1, 10)]));
+
+            rows.edit(|e| e.upsert((5, 5)));
+            assert_eq!(scope.get(window), [(2, 20), (1, 10), (5, 5)]);
+            assert_eq!(*log.borrow(), [5]);
+        }
+    }
+}
+
+#[test]
+fn nested_settles_roll_back_and_announce_as_a_unit() {
+    let scope = Scope::new();
+    let rows = table(&scope, &[(1, 10)]);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&log);
+    let _feed = rows.subscribe_changes(move |c| sink.borrow_mut().extend(scores(c)));
+    let settle = |fail: bool, body: &dyn Fn()| {
+        let result = OptimisticLayer::new(&scope).try_settle(|| {
+            body();
+            if fail { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(result.is_err(), fail);
+    };
+
+    settle(true, &|| {
+        settle(false, &|| rows.edit(|e| e.upsert((1, 11))));
+        assert_eq!(rows.get(&1), Some((1, 11)));
+    });
+    assert_eq!(rows.get(&1), Some((1, 10)));
+    assert!(log.borrow().is_empty());
+
+    scope.batch(|| {
+        settle(false, &|| {
+            rows.edit(|e| e.upsert((1, 12)));
+            settle(true, &|| rows.edit(|e| e.upsert((1, 13))));
+            assert_eq!(rows.get(&1), Some((1, 12)));
+        });
+        // A direct edit announces the settled change ahead of its own.
+        rows.edit(|e| e.upsert((1, 14)));
+        assert_eq!(*log.borrow(), [12, 14]);
+        settle(true, &|| rows.edit(|e| e.upsert((1, 15))));
+        settle(false, &|| rows.edit(|e| e.upsert((1, 16))));
+    });
+    assert_eq!(*log.borrow(), [12, 14, 16]);
+    assert_eq!(rows.get(&1), Some((1, 16)));
+}
+
+#[test]
+fn draft_commits_touch_only_the_rows_the_draft_edited() {
+    let scope = Scope::new();
+    let rows = table(&scope, &[(1, 1), (2, 2), (3, 3)]);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&log);
+    let _feed = rows.subscribe_changes(move |c| sink.borrow_mut().extend(scores(c)));
+
+    let (mut a, mut b) = (Draft::new(&scope), Draft::new(&scope));
+    a.run(|| rows.edit(|e| e.upsert((1, 10)))).unwrap();
+    b.run(|| rows.edit(|e| e.upsert((2, 20)))).unwrap();
+    assert!(log.borrow().is_empty());
+    rows.edit(|e| e.upsert((3, 30)));
+    a.commit().unwrap();
+    b.commit().unwrap();
+    assert_eq!(rows.get_range(0, 9), [(3, 30), (2, 20), (1, 10)]);
+    rows.edit(|e| e.upsert((4, 4)));
+    assert_eq!(rows.get_range(0, 9), [(3, 30), (2, 20), (1, 10), (4, 4)]);
+    assert_eq!(*log.borrow(), [30, 10, 20, 4]);
+
+    // A draft that starts after another commit must not carry that commit's rows along.
+    let mut c = Draft::new(&scope);
+    c.run(|| {
+        rows.edit(|e| e.upsert((4, 40)));
+        rows.edit(|e| assert_eq!(e.get(&4), Some((4, 40))));
+    })
+    .unwrap();
+    rows.edit(|e| e.upsert((1, 11)));
+    c.commit().unwrap();
+    assert_eq!(rows.get(&1), Some((1, 11)));
+    assert_eq!(rows.get(&4), Some((4, 40)));
+}
+
+#[test]
+fn an_effective_draft_does_not_commit_optimistic_rows() {
+    let scope = Scope::new();
+    let rows = table(&scope, &[(1, 1)]);
+    let mut layer = OptimisticLayer::new(&scope);
+    rows.optimistic(&mut layer, |e| e.upsert((9, 9)));
+    let mut draft = Draft::with_base(&scope, DraftBase::Effective);
+    draft
+        .run(|| {
+            rows.edit(|e| {
+                assert_eq!(e.get(&9), Some((9, 9)));
+                e.upsert((1, 5));
+            });
+            assert_eq!(rows.get_range(0, 9), [(9, 9), (1, 5)]);
+        })
+        .unwrap();
+    draft.commit().unwrap();
+    assert_eq!(rows.get_range(0, 9), [(9, 9), (1, 5)]);
+    layer.revert();
+    assert_eq!(rows.get_range(0, 9), [(1, 5)]);
+}
+
+#[test]
+fn an_optimistic_edit_without_effect_does_not_mask_the_next_commit() {
+    let scope = Scope::new();
+    let rows = table(&scope, &[(1, 1)]);
+    let window = rows.range_signal(0, 9);
+    let mut layer = OptimisticLayer::new(&scope);
+    rows.optimistic(&mut layer, |e| {
+        e.delete(&7);
+    });
+    assert_eq!(scope.get(window), [(1, 1)]);
+    layer.settle_with(|| rows.edit(|e| e.upsert((1, 2))));
+    assert_eq!(scope.get(window), [(1, 2)]);
+
+    let scope = SyncScope::new();
+    let rows = sync_table(&scope, &[(1, 1)]);
+    let window = rows.range_signal(0, 9);
+    let mut layer = SyncOptimisticLayer::new(&scope);
+    rows.optimistic(&mut layer, |e| {
+        e.delete(&7);
+    });
+    assert_eq!(scope.get(window), [(1, 1)]);
+    layer
+        .settle_with(|_| {
+            rows.edit(|e| e.upsert((1, 2)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(scope.get(window), [(1, 2)]);
+}
+
+#[test]
+fn sync_collection_edits_commit_with_their_settlement_or_not_at_all() {
+    let scope = SyncScope::new();
+    let total = scope.atom(0i64);
+    let rows = sync_table(&scope, &[(1, 10), (2, 20)]);
+    let window = rows.range_signal(0, 9);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _sub = scope.subscribe(window, move |v| sink.lock().unwrap().push(v.clone()));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    let _feed = rows.subscribe_changes(move |c| sink.lock().unwrap().extend(scores(c)));
+    let start = [(2, 20), (1, 10)];
+
+    let edit = |stage: &mut SyncSettlement<'_>| {
+        stage.update(total, |t| t + 1).unwrap();
+        rows.edit(|e| {
+            e.upsert((1, 99));
+            e.delete(&2);
+        });
+        rows.edit(|e| assert!(e.update(&1, |r| (3, r.1 + 1))));
+        assert_eq!(
+            rows.get_range(0, 9),
+            [(3, 100)],
+            "the stage reads its own edits"
+        );
+        assert_eq!(rows.len(), 1);
+        thread::scope(|s| {
+            s.spawn(|| assert_eq!(rows.get_range(0, 9), start, "other threads do not"));
+        });
+    };
+
+    let failed = SyncOptimisticLayer::new(&scope).settle_with(|stage| {
+        edit(stage);
+        Err(DraftError::Closed)
+    });
+    assert_eq!(failed, Err(DraftError::Closed));
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        SyncOptimisticLayer::new(&scope).settle_with(|stage| {
+            edit(stage);
+            panic!("server");
+        })
+    }));
+    assert!(panicked.is_err());
+    let conflicted = SyncOptimisticLayer::new(&scope).settle_with(|stage| {
+        edit(stage);
+        scope.set(total, 50);
+        Ok(())
+    });
+    assert!(matches!(conflicted, Err(DraftError::StmConflict { .. })));
+    assert_eq!(rows.get_range(0, 9), start);
+    assert_eq!(scope.get(window), start);
+    assert!(log.lock().unwrap().is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+
+    let mut layer = SyncOptimisticLayer::new(&scope);
+    rows.optimistic(&mut layer, |e| e.upsert((3, 100)));
+    seen.lock().unwrap().clear();
+    layer
+        .settle_with(|stage| {
+            stage.update(total, |t| t + 1)?;
+            rows.edit(|e| e.upsert((3, 100)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(scope.get(total), 51);
+    assert_eq!(rows.get_range(0, 9), [(3, 100), (2, 20), (1, 10)]);
+    assert_eq!(*log.lock().unwrap(), [100]);
+    assert!(seen.lock().unwrap().is_empty(), "the settled row flickered");
+}
+
+#[test]
+fn a_batch_of_sync_settles_rolls_back_only_the_failed_ones() {
+    let scope = SyncScope::new();
+    let rows = sync_table(&scope, &[(1, 10)]);
+    scope.batch(|| {
+        for (score, fail) in [(11, false), (12, true), (13, false), (14, true)] {
+            let result = SyncOptimisticLayer::new(&scope).settle_with(|_| {
+                rows.edit(|e| e.upsert((1, score)));
+                if fail {
+                    Err(DraftError::Closed)
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(
+                rows.get(&1).unwrap().1,
+                if fail { score - 1 } else { score }
+            );
+        }
+    });
+    assert_eq!(rows.get(&1), Some((1, 13)));
 }
 
 // ---------------------------------------------------------------------------
@@ -580,6 +881,25 @@ fn rows_may_read_their_thread_safe_collection_while_being_dropped() {
             },
             |c: &SyncPureReactiveCollection<_, u32, _, _, _>| c.len()
         );
+        exercise!(
+            scope,
+            SyncTransactionalCollection::new(
+                &scope,
+                |r: &Droppy| r.0,
+                |a: &Droppy, b| { b.1.cmp(&a.1) }
+            ),
+            |c: &SyncTransactionalCollection<_, u32>, row: Make<'_>| {
+                c.edit(|e| e.upsert(row(1, 1)));
+                c.edit(|e| e.upsert(row(1, 2)));
+                c.edit(|e| {
+                    e.delete(&1);
+                    e.upsert(row(2, 3));
+                });
+                c.clear();
+            },
+            |c: &SyncTransactionalCollection<_, u32>| c.len()
+        );
+
         let probe = Probe::default();
         let store = SyncMapStore::<u32, Droppy>::new(&scope);
         let reader = store.clone();
@@ -647,6 +967,26 @@ fn rows_may_read_their_collection_while_being_dropped() {
             col.upsert_many([Local(1, 3), Local(2, 4)]);
             assert!(col.update(&1, |r| Local(2, r.1)));
             col.upsert_many([Local(1, 3), Local(1, 4)]);
+            col.clear();
+        },
+    );
+
+    let col = TransactionalCollection::new(&scope, |r: &Local| r.0, |a, b| b.1.cmp(&a.1));
+    let reader = col.clone();
+    run(
+        move || assert!(reader.len() < 9),
+        || {
+            col.edit(|e| e.upsert(Local(1, 1)));
+            col.edit(|e| e.upsert(Local(1, 2)));
+            let failed = OptimisticLayer::new(&scope).try_settle(|| {
+                col.edit(|e| {
+                    e.clear();
+                    e.upsert(Local(2, 2));
+                });
+                Err::<(), ()>(())
+            });
+            assert!(failed.is_err());
+            assert_eq!(col.len(), 1);
             col.clear();
         },
     );
