@@ -459,9 +459,45 @@ function testAgainstModel(): void {
   }
 }
 
+/** A watched computed can start to read a polled source without a change of its value. */
+function testLateExternalSource(): void {
+  const scope = createScope();
+  let polled = 0;
+  const ext = fromExternalSource({ getSnapshot: () => polled, subscribe: () => () => {} }, scope);
+  const on = atom(false, { scope });
+  const other = atom(0, { scope });
+  const inner = computed(() => (on.get() ? ext.get() : 0), { scope });
+  const outer = computed(() => inner.get(), { scope });
+  const stop = subscribe(outer, () => {});
+  const reader = computed(() => outer.get() + other.get(), { scope });
+  reader.get();
+  on.set(true);
+  assert.deepEqual([reader.get(), reader.get()], [0, 0]);
+  stop();
+  for (polled of [5, 6]) assert.deepEqual([reader.get(), reader.get()], [polled, polled]);
+}
+
+/** Clearing a collection changes its views even while nobody watches them. */
+function testClearedView(): void {
+  const scope = createScope();
+  const rows = createCollection<{ id: number }>({
+    scope,
+    getId: (r) => r.id,
+    compare: (a, b) => a.id - b.id,
+  });
+  const top = rows.topK(3);
+  const count = computed(() => top.get().length, { scope });
+  rows.upsert({ id: 1 });
+  assert.equal(count.get(), 1);
+  rows.clear();
+  assert.equal(count.get(), 0);
+}
+
 export function test36ScopeVersion(): void {
   testEverySite();
   testExternalSources();
+  testLateExternalSource();
+  testClearedView();
   testReadsStayFlat();
   testInterleavedReads();
   testAgainstModel();

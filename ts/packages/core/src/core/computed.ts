@@ -201,6 +201,16 @@ export function linkFailed(dep: DepNode): void {
   dep._version++;
 }
 
+/** Its watched consumers may not re-run, but can no longer rely on the scope's version either. */
+function markExternal(node: DepNode): void {
+  for (let l = node._subs; l !== undefined; l = l.b) {
+    if ((l.s.flags & (F_IS_COMPUTED | F_EXTERNAL)) === F_IS_COMPUTED) {
+      l.s.flags |= F_EXTERNAL;
+      markExternal(l.s as ComputedNode<any>);
+    }
+  }
+}
+
 function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
   const pf = node.flags;
   if ((pf & (F_RECURSED_CHECK | F_ERROR)) !== 0 && thaw(node, scope)) return;
@@ -256,6 +266,7 @@ function updateComputed<T>(node: ComputedNode<T>, scope: ScopeImpl): void {
     }
   }
 
+  if ((node.flags & ~pf & F_EXTERNAL) !== 0) markExternal(node);
   const staleErr = cleanupStaleLinks(node);
 
   if (onComp !== undefined) onComp(node, changed, performance.now() - t0);
@@ -356,9 +367,11 @@ function pullSlow(root: ComputedNode<any>, scope: ScopeImpl, base: number): void
         cur._rv = epoch;
       }
       if (stk.length === base) return;
-      // Visited once more, now settled, to pass F_EXTERNAL on.
-      l = stk.pop()!;
-      cur = l.s as ComputedNode<any>;
+      const ext = cur.flags & F_EXTERNAL;
+      const pl = stk.pop()!;
+      cur = pl.s as ComputedNode<any>;
+      cur.flags |= ext;
+      l = pl.n;
       continue;
     }
 
