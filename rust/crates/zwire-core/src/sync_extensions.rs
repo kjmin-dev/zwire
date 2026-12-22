@@ -398,6 +398,8 @@ impl SyncScope {
         if let Some(node) = inner.node_mut(atom.id()) {
             node.flags |= super::F_EXTERNAL;
             let previous = inner.pollers.insert(atom.id(), Arc::new(poll));
+            // Readers have relied on the scope hearing of every change so far.
+            inner.write_epoch += 1;
             drop(inner);
             drop(previous);
         }

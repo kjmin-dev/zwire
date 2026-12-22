@@ -287,3 +287,159 @@ fn random_graphs_agree_with_a_model() {
         }
     }
 }
+
+#[cfg(feature = "sync")]
+mod sync {
+    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    use zwire_core::internal::sync_publish_external_versioned;
+    use zwire_core::{SyncAtom, SyncScope};
+
+    /// Like the local [`super::external`]: silent unless somebody watches.
+    fn external(scope: &SyncScope, cell: &Arc<AtomicI64>) -> SyncAtom<i64> {
+        let atom = scope.atom(cell.load(Ordering::Relaxed));
+        let (weak, source) = (scope.downgrade(), Arc::clone(cell));
+        let (gate, polls) = (AtomicU64::new(0), AtomicU64::new(0));
+        scope.set_external_poller(atom, move || {
+            if let Some(scope) = weak.upgrade() {
+                let poll = polls.fetch_add(1, Ordering::Relaxed) + 1;
+                let value = source.load(Ordering::Relaxed);
+                sync_publish_external_versioned(&scope, atom, &gate, poll, value, true);
+            }
+        });
+        atom
+    }
+
+    #[test]
+    fn every_way_to_change_an_atom_reaches_an_unwatched_reader() {
+        let scope = SyncScope::new();
+        let (other, num) = (scope.atom(0i64), scope.atom(1i64));
+        let text = scope.atom(String::from("a"));
+        let gone = scope.atom(7i64);
+        let gone_mid = scope.computed(move |cx| cx.get(num).min(0) + 8);
+        let late = scope.atom(0i64);
+        let runs = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&runs);
+        let reader = scope.computed(move |cx| {
+            count.fetch_add(1, Ordering::Relaxed);
+            let gone = (cx.try_get(gone), cx.try_get(gone_mid));
+            let gone = (gone.0.unwrap_or(-1), gone.1.unwrap_or(-1));
+            let (other, num, late) = (cx.get(other), cx.get(num), cx.get(late));
+            format!(
+                "{other} {num} {} {} {} {late}",
+                cx.get(text),
+                gone.0,
+                gone.1
+            )
+        });
+        let read = || {
+            let first = scope.get(reader);
+            let before = runs.load(Ordering::Relaxed);
+            assert_eq!(
+                (scope.get(reader), scope.get(reader)),
+                (first.clone(), first.clone())
+            );
+            assert_eq!(runs.load(Ordering::Relaxed), before);
+            first
+        };
+        assert_eq!(read(), "0 1 a 7 8 0");
+        scope.set(num, 2);
+        assert_eq!(read(), "0 2 a 7 8 0");
+        scope.set(text, String::from("b"));
+        assert_eq!(read(), "0 2 b 7 8 0");
+        scope.update(num, |n| n + 1);
+        assert_eq!(read(), "0 3 b 7 8 0");
+        scope.dispose(gone);
+        assert_eq!(read(), "0 3 b -1 8 0");
+        scope.dispose(gone_mid);
+        assert_eq!(read(), "0 3 b -1 -1 0");
+
+        // An atom can get its source after it has been read.
+        let (weak, gate) = (scope.downgrade(), AtomicU64::new(0));
+        scope.set_external_poller(late, move || {
+            let scope = weak.upgrade().unwrap();
+            sync_publish_external_versioned(&scope, late, &gate, 1, 5, true);
+        });
+        assert_eq!(read(), "0 3 b -1 -1 5");
+    }
+
+    #[test]
+    fn a_reader_that_did_not_run_notices_an_external_source_below_it() {
+        for (watch_leaf, watch_mid) in [(false, false), (false, true), (true, true)] {
+            let scope = SyncScope::new();
+            let cell = Arc::new(AtomicI64::new(5));
+            let source = external(&scope, &cell);
+            let (use_source, other) = (scope.atom(false), scope.atom(0i64));
+            let leaf = scope.computed(move |cx| {
+                if cx.get(use_source) {
+                    cx.get(source)
+                } else {
+                    5
+                }
+            });
+            let mid = scope.computed(move |cx| cx.get(leaf) + cx.get(other));
+            let top = scope.computed(move |cx| cx.get(mid) + cx.get(other));
+            let guards = (
+                watch_leaf.then(|| scope.subscribe(leaf, |_| {})),
+                watch_mid.then(|| scope.subscribe(mid, |_| {})),
+            );
+            assert_eq!(scope.get(top), 5);
+            scope.set(use_source, true);
+            assert_eq!((scope.get(top), scope.get(top)), (5, 5));
+            drop(guards);
+            cell.store(6, Ordering::Relaxed);
+            assert_eq!(scope.get(top), 6, "{watch_leaf} {watch_mid}");
+        }
+    }
+
+    /// Two halves of a diamond never disagree, and once the writers are done every reader sees
+    /// the last value.
+    #[test]
+    fn unwatched_readers_agree_while_others_write() {
+        for _ in 0..20 {
+            let scope = SyncScope::new();
+            let (a, b) = (scope.atom(0i64), scope.atom(0i64));
+            let sum = scope.computed(move |cx| cx.get(a) + cx.get(b));
+            let mut top = scope.computed(move |cx| (cx.get(sum), cx.get(a) + cx.get(b)));
+            for _ in 0..6 {
+                let below = top;
+                let left = scope.computed(move |cx| cx.get(below).0);
+                let right = scope.computed(move |cx| cx.get(below).1);
+                top = scope.computed(move |cx| (cx.get(left), cx.get(right)));
+            }
+            let done = AtomicBool::new(false);
+            thread::scope(|threads| {
+                let writers: Vec<_> = [a, b]
+                    .map(|atom| {
+                        let scope = &scope;
+                        threads.spawn(move || (1..=200).for_each(|v| scope.set(atom, v)))
+                    })
+                    .into();
+                for _ in 0..3 {
+                    threads.spawn(|| {
+                        let mut last = 0;
+                        while !done.load(Ordering::Acquire) {
+                            let (left, right) = scope.get(top);
+                            assert_eq!(left, right);
+                            assert!(left >= last, "a reader never goes back");
+                            last = left;
+                            // Watching and letting go moves the nodes between both ways to
+                            // stay current.
+                            if last % 16 == 0 {
+                                drop(scope.subscribe(top, |_| {}));
+                            }
+                        }
+                    });
+                }
+                for writer in writers {
+                    writer.join().unwrap();
+                }
+                assert_eq!(scope.get(top), (400, 400));
+                done.store(true, Ordering::Release);
+            });
+            assert_eq!(scope.get(top), (400, 400));
+        }
+    }
+}
