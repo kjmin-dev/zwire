@@ -881,11 +881,11 @@ export function createWireSession(
             if (!isSynced(name)) continue;
             const binding = collectionBindings.get(name);
             if (!binding) continue;
-            binding.collection.clear();
-            for (let i = 0; i < rows.length; i++) {
-              const item = binding.decodeItem ? binding.decodeItem(rows[i]) : rows[i];
-              binding.collection.upsert(item);
-            }
+            const { collection } = binding;
+            const items = binding.decodeItem ? rows.map((row) => binding.decodeItem!(row)) : rows;
+            collection.clear();
+            if (collection.upsertMany) collection.upsertMany(items);
+            else for (const item of items) collection.upsert(item);
           }
           continueFrom(seq);
           supersede(

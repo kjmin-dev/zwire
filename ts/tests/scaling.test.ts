@@ -6,11 +6,15 @@ import {
 import { registerInstrumentation } from '../packages/core/src/core/instrumentation.ts';
 import type { ScopeImpl } from '../packages/core/src/core/internal.ts';
 import { atom, batch, createScope, type ReactiveScope } from '../packages/core/src/index.ts';
+import { createAtomMap } from '../packages/core/src/optics/index.ts';
 import {
   attachInspector,
+  ReplayLog,
   createSyncBridge,
+  createWireSession,
   hydratable,
   type StatePatch,
+  type WireFrame,
 } from '../packages/core/src/protocol/index.ts';
 import {
   createDeepStore,
@@ -210,6 +214,75 @@ export function test35Scaling(): void {
     assert.deepEqual(pushed[0]!.deletes, ['k0']);
     assert.equal(Object.keys(pushed[0]!.fields!).length, 299);
     assert.equal(pushed[0]!.fields!.k1, 0);
+  }
+
+  // 8) Watched entries over maxEntries are not rescanned by every mount and unmount.
+  {
+    const n = 1000;
+    const map = createAtomMap(createScope(), (k: number) => k, { maxEntries: 10 });
+    const proto: any = Map.prototype;
+    const iterate = Map.prototype[Symbol.iterator];
+    let steps = 0;
+    proto[Symbol.iterator] = function* counted(this: Map<unknown, unknown>) {
+      for (const entry of { [Symbol.iterator]: () => iterate.call(this) }) {
+        steps++;
+        yield entry;
+      }
+    };
+    try {
+      const stops = Array.from({ length: n }, (_, i) => map.get(i).subscribe(() => {}));
+      for (let i = 0; i < 100; i++) map.get(n + i);
+      assert.equal(map.size, n + 1);
+      for (const stop of stops.toReversed()) stop();
+    } finally {
+      proto[Symbol.iterator] = iterate;
+    }
+    assert.ok(steps < n * 5, `${n} mounts and unmounts visited ${steps} entries`);
+    assert.ok(map.size <= 10);
+  }
+
+  // 9) A snapshot replaces a collection in one step, so its listeners hear of it once.
+  {
+    const scope = createScope();
+    const rows = createQueryCollection<Row>({ ...rowOptions(3), scope });
+    let receive!: (frame: WireFrame) => void;
+    const session = createWireSession(
+      scope,
+      { send() {}, subscribe: (cb) => ((receive = cb), () => {}) },
+      { autoHandshake: false, collections: { rows } },
+    );
+    const heard: string[][] = [];
+    rows.subscribeChanges((changes) => heard.push(changes.map((c) => c.op)));
+    receive({
+      v: 5,
+      type: 'snapshot',
+      seq: 4,
+      state: {},
+      collections: {
+        rows: [
+          { id: 1, v: 5 },
+          { id: 9, v: 1 },
+        ],
+      },
+    });
+    assert.deepEqual(heard, [['clear'], ['upsert', 'upsert']]);
+    assert.deepEqual(rows.getRange(0, 9), [
+      { id: 9, v: 1 },
+      { id: 1, v: 5 },
+    ]);
+    session.dispose();
+  }
+
+  // 10) A suffix of a replay log is cut out, whatever came before it.
+  {
+    const log = new ReplayLog(5, 2n ** 60n);
+    for (let i = 0; i < 8; i++) log.append(`t${i}`, []);
+    const head = 2n ** 60n + 8n;
+    for (const back of [1, 2, 5]) {
+      const res = log.since(head - BigInt(back));
+      assert.equal(res.kind === 'patches' && res.frames.length, back);
+    }
+    assert.equal(log.since(head - 6n).kind, 'expired');
   }
 
   storeObservers();
