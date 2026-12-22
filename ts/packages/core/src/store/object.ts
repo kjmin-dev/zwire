@@ -37,6 +37,7 @@ export interface ObjectStore<T extends Record<string, any>> extends Atom<T> {
 }
 
 const UNSET = /* @__PURE__ */ Symbol();
+const MIN_PARKED_SWEEP = 64;
 const EMPTY_TARGET = /* @__PURE__ */ Object.create(null);
 const hasOwn = Object.hasOwn;
 
@@ -97,11 +98,54 @@ function findKeyAtom<T extends Record<string, any>>(
 ): AtomNode<any> | undefined {
   if (s._la !== undefined && s._lk === k) return s._la;
   const idx = s._ki.get(k);
-  if (idx === undefined) return undefined;
+  if (idx === undefined) return s._wk?.get(k)?.deref();
   const atom = s._as[idx]!;
   s._lk = k;
   s._la = atom;
   return atom;
+}
+
+/**
+ * Holds the field() atom of an absent key weakly while nothing uses it: a handle the caller kept
+ * stays the key's atom, a dropped one is freed.
+ */
+function parkKey<T extends Record<string, any>>(
+  s: ObjectStoreImpl<T>,
+  key: string | symbol,
+  atom: AtomNode<any>,
+): void {
+  if (hasOwn(s._d, key) || s._del?.has(key) || atom._ext?.baseVal !== undefined) return;
+  if (atom.flags & F_WATCHING || hasActiveIntents(atom)) return;
+  const idx = s._ki.get(key);
+  if (idx === undefined || s._as[idx] !== atom) return;
+  swapRemoveAt(s, idx);
+  s._pin!.delete(key);
+  const wk = (s._wk ??= new Map());
+  wk.set(key, new WeakRef(atom));
+  if (wk.size >= s._wl) {
+    for (const [k, ref] of wk) if (ref.deref() === undefined) wk.delete(k);
+    s._wl = Math.max(MIN_PARKED_SWEEP, wk.size * 2);
+  }
+}
+
+function unparkKey<T extends Record<string, any>>(
+  s: ObjectStoreImpl<T>,
+  key: string | symbol,
+  atom: AtomNode<any>,
+): void {
+  if (s._wk === undefined || !s._wk.delete(key)) return;
+  s._pin!.add(key);
+  trackKey(s, key, atom);
+}
+
+function trackKey<T extends Record<string, any>>(
+  s: ObjectStoreImpl<T>,
+  key: string | symbol,
+  atom: AtomNode<any>,
+): void {
+  s._ki.set(key, s._ks.length);
+  s._ks.push(key);
+  s._as.push(atom);
 }
 
 function pruneKey<T extends Record<string, any>>(
@@ -109,12 +153,17 @@ function pruneKey<T extends Record<string, any>>(
   key: string | symbol,
   atom: AtomNode<any>,
 ): void {
-  if (s._pin !== undefined && s._pin.has(key)) return;
+  if (s._pin !== undefined && s._pin.has(key)) {
+    parkKey(s, key, atom);
+    return;
+  }
   if (atom.flags & F_WATCHING) return;
   if (hasActiveIntents(atom)) return;
   const idx = s._ki.get(key);
   if (idx === undefined || s._as[idx] !== atom) return;
   swapRemoveAt(s, idx);
+  // A selector still evaluating may have read it: this makes its result stale.
+  atom._version++;
 }
 
 function ensureKeyAtom<T extends Record<string, any>>(
@@ -122,19 +171,16 @@ function ensureKeyAtom<T extends Record<string, any>>(
   key: string | symbol,
   pin: boolean,
 ): AtomNode<any> {
-  if (pin) (s._pin ??= new Set()).add(key);
-  const hit = findKeyAtom(s, key);
-  if (hit !== undefined) return hit;
-  const i = s._ks.length;
-  let atom!: AtomNode<any>;
+  let atom = findKeyAtom(s, key)!;
+  if (pin && (atom === undefined || !s._wk?.has(key))) (s._pin ??= new Set()).add(key);
+  if (atom !== undefined) return atom;
   atom = createAtom(s._sc, (s._d as any)[key], {
     onUnwatched: () => {
       pruneKey(s, key, atom);
     },
   });
-  s._ks.push(key);
-  s._as.push(atom);
-  s._ki.set(key, i);
+  s._wk?.delete(key);
+  trackKey(s, key, atom);
   s._lk = key;
   s._la = atom;
   return atom;
@@ -193,6 +239,7 @@ function commitKeyAtom<T extends Record<string, any>>(
     if (onSW !== undefined) onSW(s, prevSnap, readCommittedSnapshot(s));
     return;
   }
+  if (!isDel) unparkKey(s, k, atom);
   s._sy = true;
   try {
     atom.setValue(value);
@@ -213,6 +260,7 @@ function commitKeyAtom<T extends Record<string, any>>(
     emitAtom(atom, atom._val);
   }
   if (effChanged) bumpRoot(s);
+  if (isDel && s._pin?.has(k)) parkKey(s, k, atom);
   const onSW = s._sc._inst?.onStoreWrite;
   if (onSW !== undefined) onSW(s, prevSnap, readCommittedSnapshot(s));
 }
@@ -259,6 +307,7 @@ function syncFieldChange<T extends Record<string, any>>(
   nextEff: unknown,
 ): void {
   if (s._sy) return;
+  unparkKey(s, key, atom);
   const intents = hasActiveIntents(atom);
   if (!hasOwn(s._d, key) && intents) (s._del ??= new Set()).add(key);
   const del = s._del?.has(key) === true && nextEff === undefined && !intents;
@@ -270,6 +319,7 @@ function syncFieldChange<T extends Record<string, any>>(
   if (rv._subs !== undefined) {
     propagate(rv, rv._subs, s._sc);
   }
+  if (del) parkKey(s, key, atom);
 }
 
 function getSelectorProxy<T extends Record<string, any>>(s: ObjectStoreImpl<T>): T {
@@ -338,6 +388,13 @@ function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next
   s._cv++;
   s._del = undefined;
 
+  if (s._wk !== undefined) {
+    for (const [k, ref] of s._wk) {
+      const a = ref.deref();
+      if (a === undefined) s._wk.delete(k);
+      else if (hasOwn(next, k) || a.flags & F_WATCHING || hasActiveIntents(a)) unparkKey(s, k, a);
+    }
+  }
   if (s._ks.length === 0) {
     finishStoreWrite(s, prevSnap);
     return;
@@ -377,6 +434,7 @@ function applyFullSet<T extends Record<string, any>>(s: ObjectStoreImpl<T>, next
         if (a._ext !== undefined && !Object.is((s._d as any)[k], a._val)) {
           if (hasIntents || hasOwn(next, k)) mutateData(s, k, a._val, false);
         }
+        if (s._pin?.has(k)) parkKey(s, k, a);
       }
     } finally {
       s._sy = false;
@@ -398,6 +456,9 @@ class ObjectStoreImpl<T extends Record<string, any>>
   declare _as: AtomNode<any>[];
   declare _ki: Map<string | symbol, number>;
   declare _pin: Set<string | symbol> | undefined;
+  /** Parked field() atoms, and the size at which collected ones are swept. */
+  declare _wk: Map<string | symbol, WeakRef<AtomNode<any>>> | undefined;
+  declare _wl: number;
   declare _lk: string | symbol | typeof UNSET;
   declare _la: AtomNode<any> | undefined;
   declare _px: T | undefined;
@@ -414,6 +475,8 @@ class ObjectStoreImpl<T extends Record<string, any>>
     this._as = [];
     this._ki = new Map();
     this._pin = undefined;
+    this._wk = undefined;
+    this._wl = MIN_PARKED_SWEEP;
     this._lk = UNSET;
     this._la = undefined;
     this._px = undefined;
@@ -505,10 +568,12 @@ class ObjectStoreImpl<T extends Record<string, any>>
       ext.onValueChange = (a, nextEff) => {
         syncFieldChange(this, k, a, nextEff);
       };
+      parkKey(this, k, atom);
     }
     if (ext.onBaseChange === undefined) {
       ext.onBaseChange = (_a, prevBase) => {
         if (this._sy) return;
+        unparkKey(this, k, atom);
         const wasDel = this._del !== undefined && this._del.delete(k);
         this._cv++;
         const onSW = this._sc._inst?.onStoreWrite;
@@ -532,7 +597,13 @@ class ObjectStoreImpl<T extends Record<string, any>>
     if (scope !== undefined && (scope.mode === 'ssr' || scope.disposed)) return () => {};
     const px = getSelectorProxy(this);
     const comp = new ComputedNode(this._sc, () => selector(px), { equals: options?.equals });
-    return subscribe(comp, listener, scope);
+    try {
+      return subscribe(comp, listener, scope);
+    } catch (err) {
+      // Atoms created for a failed first read were never watched, so nothing else prunes them.
+      for (let i = this._ks.length; i--;) pruneKey(this, this._ks[i]!, this._as[i]!);
+      throw err;
+    }
   }
 
   subscribe(listener: Subscriber<T>): Unsubscribe {

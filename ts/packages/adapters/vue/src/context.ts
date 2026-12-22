@@ -5,6 +5,7 @@ import {
   inject,
   onScopeDispose,
   provide,
+  ssrContextKey,
   toRaw,
   toValue,
   type DefineSetupFnComponent,
@@ -45,15 +46,24 @@ export function assertEffectScope(name: string): void {
   }
 }
 
-function ownScope(parent: ReactiveScope, mode: ScopeMode | undefined): ReactiveScope {
+/** Whether the current component is being rendered by `renderToString()` and the like. */
+function isServerRender(): boolean {
+  return hasInjectionContext() && inject(ssrContextKey, undefined) !== undefined;
+}
+
+function ownScope(
+  parent: ReactiveScope,
+  mode: ScopeMode | undefined,
+  server: boolean,
+): ReactiveScope {
   const effectiveMode = mode ?? parent.mode;
   if (effectiveMode === 'ssr' && parent === defaultScope) {
-    // Vue SSR does not run onScopeDispose(); keep top-level SSR scopes detached from defaultScope.
     return createScope({ mode: 'ssr' });
   }
-  const child = createChildScope(parent, { mode: effectiveMode });
-  onScopeDispose(() => disposeScope(child));
-  return child;
+  // Vue SSR does not run onScopeDispose(), so defaultScope would keep every top-level scope. A
+  // request scope is disposed by the caller, and takes its children along.
+  const detached = server && parent === defaultScope;
+  return createChildScope(parent, { mode: effectiveMode, detached });
 }
 
 /**
@@ -64,7 +74,8 @@ export function provideScope(scope?: ReactiveScope, options?: { mode?: ScopeMode
   assertEffectScope('provideScope');
   const raw = scope !== undefined ? toRaw(scope) : undefined;
   if (raw?.disposed) throw new Error('[@zwire/vue] provideScope() received a disposed scope');
-  const active = raw ?? ownScope(useScope(), options?.mode);
+  const active = raw ?? ownScope(useScope(), options?.mode, isServerRender());
+  if (raw === undefined) onScopeDispose(() => disposeScope(active));
   provide(ScopeKey, active);
   provide(SCOPE_GET, undefined);
   return active;
@@ -74,6 +85,7 @@ export const ScopeProvider: DefineSetupFnComponent<ScopeProviderProps> =
   /* @__PURE__ */ defineComponent(
     (props: ScopeProviderProps, { slots }) => {
       const parent = useScope();
+      const server = isServerRender();
       let owned: ReactiveScope | undefined;
       onScopeDispose(() => {
         if (owned) disposeScope(owned);
@@ -82,7 +94,7 @@ export const ScopeProvider: DefineSetupFnComponent<ScopeProviderProps> =
         const given = props.scope !== undefined ? toRaw(props.scope) : undefined;
         if (given === undefined) {
           if (owned === undefined || owned.disposed) {
-            owned = ownScope(parent, props.mode);
+            owned = ownScope(parent, props.mode, server);
           }
           return owned;
         }

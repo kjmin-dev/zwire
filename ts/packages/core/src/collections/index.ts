@@ -390,6 +390,12 @@ function migrateDenseToMap<T, K>(col: CollectionImpl<T, K>): Map<K, T> {
   return by;
 }
 
+/** Moves to the Map once most slots are holes: a sliding id window would grow `_dense` forever. */
+function shrinkDense<T, K>(col: CollectionImpl<T, K>): void {
+  const len = col._dense!.length;
+  if (len > 64 && col._denseSize * 4 < len) migrateDenseToMap(col);
+}
+
 function storeSet<T, K>(col: CollectionImpl<T, K>, id: K, item: T): void {
   const dense = col._dense;
   if (dense !== undefined) {
@@ -1120,6 +1126,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
     if (dense !== undefined) {
       dense[id as unknown as number] = undefined;
       this._denseSize--;
+      shrinkDense(this);
     } else {
       this._by.delete(id);
     }
@@ -1273,7 +1280,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
     ch.add(listener);
     return () => {
       ch.delete(listener);
-      if (ch.size === 0) this._ch = undefined;
+      if (ch.size === 0 && this._ch === ch) this._ch = undefined;
     };
   }
 

@@ -40,7 +40,7 @@ All subpaths are strict ES2023 ESM with `"sideEffects": false` and zero runtime 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
 | `createScope` | `createScope(options?: ScopeOptions): ReactiveScope` | Creates an isolated reactive graph (`mode: 'client' \| 'ssr'`, optional `scheduler`). In `'ssr'` mode, subscriptions and effects are silent no-ops and never retain listeners. |
-| `createChildScope` | `createChildScope(parent, options?): ReactiveScope` | Creates an isolated graph that inherits the parent mode and scheduler by default. Disposing the parent disposes all descendants. Disposing a child early detaches it from its parent. |
+| `createChildScope` | `createChildScope(parent, options?): ReactiveScope` | Creates an isolated graph that inherits the parent mode and scheduler by default. Disposing the parent disposes all descendants. Disposing a child early detaches it from its parent. With `detached: true` the child still inherits the scheduler and `scoped({ inherit: true })` instances, but the parent neither holds nor disposes it. |
 | `disposeScope` | `disposeScope(scope: ReactiveScope): void` | Disposes `scope`, tears down all active subscriptions, effects, owners, and registered cleanups, and marks `scope.disposed = true`. |
 | `onScopeDispose` | `onScopeDispose(fn: CleanupFn, scope?: ReactiveScope): Unsubscribe` | Registers a LIFO teardown callback on `scope` (runs immediately if already disposed). Returns an unsubscribe handle to detach early. |
 | `flush` | `flush(scope?: ReactiveScope): void` | Synchronously drains pending scheduled effects and flush hooks on `scope` (defaults to `defaultScope`). |
@@ -50,6 +50,10 @@ All subpaths are strict ES2023 ESM with `"sideEffects": false` and zero runtime 
 interface ScopeOptions {
   mode?: 'client' | 'ssr';
   scheduler?: 'sync' | 'microtask' | ((flush: () => void) => void);
+}
+
+interface ChildScopeOptions extends ScopeOptions {
+  detached?: boolean;
 }
 
 interface ReactiveScope {
@@ -241,7 +245,7 @@ TypeScript-specific fine-grained keyed atom maps and type-safe subscribable lens
 
 | Export | Signature | Description |
 | :--- | :--- | :--- |
-| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `set`, `delete`, `clear`, `keys`, `size`) with automatic unwatched-key eviction (`eviction: 'unchanged' \| 'unwatched' \| 'none'`, `ttl`, `maxEntries` LRU eviction). |
+| `createAtomMap` | `createAtomMap<K, V>(createInitial, options?): AtomMap<K, V>` / `createAtomMap<K, V>(scope, createInitial, options?): AtomMap<K, V>` | `O(1)` lazy keyed atom collection (`get`, `peek`, `has`, `set`, `delete`, `clear`, `keys`, `size`) with automatic unwatched-key eviction (`eviction: 'unchanged' \| 'unwatched' \| 'none'`, `ttl`, `maxEntries` LRU eviction). With `ttl`, a key nobody watches expires once it has not been used through `get` or `set` for `ttl` to `2 * ttl` milliseconds. A value written while nobody watched it does not expire, in either mode, unless it equals the initial value. While something still refers to an expired atom (a handle, a computed, a draft), it stays the key's atom, so an `'unwatched'` map resets such a key only once the atom is gone. SSR scopes ignore `ttl`. |
 | `focus` | `focus<T extends object, const P extends DeepPath<T>>(root: WritableSignal<T>, ...path: P): Atom<DeepValue<T, P>>` | Recursive type-safe subscribable lens composable with `OptimisticLayer`, `Draft`, and `SyncBridge`. Handles arrays via immutable `Array.prototype.with`, null-prototype objects, and `__proto__` keys safely. |
 
 ---

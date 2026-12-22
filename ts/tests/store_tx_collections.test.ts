@@ -518,6 +518,18 @@ export function testSettleRollback(): void {
     assert.deepStrictEqual([...replica], [[1, 1]]);
   }
 
+  // A second call to an unsubscribe leaves listeners added in between alone
+  {
+    const c = rowsOf(createScope());
+    const stop = c.subscribeChanges(() => {});
+    stop();
+    let heard = 0;
+    c.subscribeChanges(() => heard++);
+    stop();
+    c.upsert({ id: 1, v: 1 });
+    assert.strictEqual(heard, 1);
+  }
+
   // An inspector still sees each committed collection write once
   {
     const sc = createScope();

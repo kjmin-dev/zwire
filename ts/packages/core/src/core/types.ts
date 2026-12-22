@@ -44,6 +44,14 @@ export interface ScopeOptions {
   scheduler?: FlushScheduler;
 }
 
+export interface ChildScopeOptions extends ScopeOptions {
+  /**
+   * When `true`, disposing the parent does not dispose the child. The child still inherits the
+   * parent's scheduler and `scoped({ inherit: true })` instances.
+   */
+  detached?: boolean;
+}
+
 export interface AtomOptions<T> {
   label?: string;
   equals?: EqualityFn<T>;

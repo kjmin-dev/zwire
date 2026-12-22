@@ -21,6 +21,7 @@ import type { OwnerNode } from './owner.ts';
 import type {
   Atom,
   AtomOptions,
+  ChildScopeOptions,
   CleanupFn,
   ComputedOptions,
   EqualityFn,
@@ -580,27 +581,29 @@ export function registerScopeKey(sc: ScopeImpl, key: string, signal: WritableSig
   keyed.reverse = undefined;
 }
 
-function finishSub(
-  sc: ScopeImpl,
-  eff: EffectNode,
-  link: Link,
-  registerOwner: boolean,
-): Unsubscribe {
-  linkEffect(sc, eff);
-  const unsub = (): void => {
-    if ((eff.flags & F_DISPOSED) === 0) {
-      eff.flags |= F_DISPOSED;
-      eff._f = noop;
-      unlinkEffect(sc, eff);
-      unlinkSub(link);
-    }
-  };
-  const owner = sc._owner;
-  if (registerOwner && owner !== undefined) {
-    if (owner.disposed) runUntracked(sc, unsub);
-    else (owner._cl ??= []).push(unsub);
+/** Ends a subscription, or an `own()` cleanup, which has no link. */
+export function endSub(eff: EffectNode, owner?: OwnerNode): void {
+  if ((eff.flags & F_DISPOSED) !== 0) return;
+  const end = eff._f;
+  eff.flags |= F_DISPOSED;
+  eff._f = noop;
+  owner?._drop(eff);
+  if (eff._d === undefined) end(0);
+  else {
+    unlinkEffect(eff._scope, eff);
+    unlinkSub(eff._d);
   }
-  return unsub;
+}
+
+function hold(eff: EffectNode, owner: OwnerNode | undefined): Unsubscribe {
+  const stop = (): void => endSub(eff, owner);
+  owner?._add(eff, stop);
+  return stop;
+}
+
+/** Runs `fn` once: when the current owner ends, or earlier through the returned function. */
+export function own(sc: ScopeImpl, fn: CleanupFn): Unsubscribe {
+  return hold({ flags: 0, _f: fn } as unknown as EffectNode, sc._owner);
 }
 
 // Not a runUntracked() closure: that would cost every subscribe a heap context.
@@ -653,7 +656,8 @@ export function subscribeDep<T>(
   link.v = target._version;
   eff._f = listener;
 
-  const stop = finishSub(sc, eff, link, registerOwner);
+  linkEffect(sc, eff);
+  const stop = hold(eff, registerOwner ? sc._owner : undefined);
   if (!sc._disposed) return stop;
   stop();
   return noop;
@@ -891,8 +895,11 @@ export function createScope(options?: ScopeOptions): ReactiveScope {
   return new ScopeImpl(options);
 }
 
-/** Create an isolated scope whose lifetime is bounded by its parent. */
-export function createChildScope(parent: ReactiveScope, options?: ScopeOptions): ReactiveScope {
+/** Create an isolated scope whose lifetime is bounded by its parent, unless `detached`. */
+export function createChildScope(
+  parent: ReactiveScope,
+  options?: ChildScopeOptions,
+): ReactiveScope {
   if (parent.disposed) throw new Error('Parent scope disposed');
   const child = new ScopeImpl({
     mode: options?.mode ?? parent.mode,
@@ -902,8 +909,10 @@ export function createChildScope(parent: ReactiveScope, options?: ScopeOptions):
   if (options?.scheduler === undefined) {
     child._sched = (parent as ScopeImpl)._sched;
   }
-  const detach = registerScopeCleanup(parent as ScopeImpl, () => disposeScope(child));
-  registerScopeCleanup(child, detach);
+  if (!options?.detached) {
+    const detach = registerScopeCleanup(parent as ScopeImpl, () => disposeScope(child));
+    registerScopeCleanup(child, detach);
+  }
   return child;
 }
 
@@ -1041,27 +1050,16 @@ export function subscribe<T>(
   }
   if (registerSourceOwner || stop === noop) return stop;
   // An explicitly owned cross-scope subscription ends with either graph or ownerScope's owner.
-  if (ownerScope._disposed) {
-    stop();
+  if (ownerScope._disposed || ownerScope._owner?.disposed) {
+    runUntracked(ownerScope, stop);
     return noop;
   }
-  const detach = (): void => {
-    if (!stop) return;
-    const s = stop;
-    stop = undefined as unknown as Unsubscribe;
+  const detach = own(ownerScope, () => {
     unlinkOwner();
     unlinkSource();
-    s();
-  };
+    stop();
+  });
   const unlinkOwner = registerScopeCleanup(ownerScope, detach);
   const unlinkSource = registerScopeCleanup(source, detach);
-  const owner = ownerScope._owner;
-  if (owner !== undefined) {
-    if (owner.disposed) {
-      runUntracked(ownerScope, detach);
-      return noop;
-    }
-    (owner._cl ??= []).push(detach);
-  }
   return detach;
 }

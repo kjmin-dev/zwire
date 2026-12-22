@@ -831,6 +831,56 @@
         {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 88}]}},
         {"expect": {"state": {"b": 1}}}
       ]
+    },
+    {
+      "name": "an ack at an LSN already applied changes nothing",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1, "patches": [{"key": "b", "origin": "remote", "txId": "s1", "value": 88}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 50}], "seq": 2}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1, "patches": [{"key": "b", "origin": "remote", "txId": "s2", "value": 88}]}},
+        {"expect": {"state": {"b": 50}, "committed": {"b": 50}, "seq": 2}},
+        {"write": {"key": "b", "value": 7}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "other", "seq": 2, "patches": [{"key": "b", "origin": "remote", "txId": "s3", "value": 50}]}},
+        {"expect": {"state": {"b": 7}, "committed": {"b": 7}}}
+      ]
+    },
+    {
+      "name": "an answer to an unknown transaction applies unless the stream delivered it",
+      "role": "client",
+      "initial": {"b": 100, "c": 1},
+      "steps": [
+        {"deliver": {"v": 5, "type": "ack", "txId": "other", "patches": [{"key": "b", "origin": "remote", "txId": "s1", "value": 70}]}},
+        {"expect": {"state": {"b": 70, "c": 1}}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:9", "seq": 1, "patches": [{"key": "b", "origin": "remote", "txId": "s2", "value": 80}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "other", "seq": 1, "patches": [{"key": "c", "origin": "remote", "txId": "s3", "value": 2}]}},
+        {"expect": {"state": {"b": 80, "c": 2}, "seq": 1}}
+      ]
+    },
+    {
+      "name": "an ack brings what the suppressed echo of a plain write did not",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"write": {"key": "b", "value": 5}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 7}], "seq": 1}},
+        {"expect": {"state": {"b": 5}, "seq": 1}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1, "patches": [{"key": "b", "origin": "remote", "txId": "s1", "value": 7}]}},
+        {"expect": {"state": {"b": 7}, "sent": [{"v": 5, "type": "patch", "txId": "cli:1", "patches": [{"key": "b", "origin": "local", "txId": "cli:1", "value": 5}]}]}}
+      ]
+    },
+    {
+      "name": "a nack corrects a plain write whatever its LSN",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 50}], "seq": 1}},
+        {"write": {"key": "b", "value": 5}},
+        {"deliver": {"v": 5, "type": "nack", "txId": "cli:1", "code": "CONFLICT", "seq": 1, "patches": [{"key": "b", "origin": "remote", "txId": "s1", "value": 50}]}},
+        {"expect": {"state": {"b": 50}, "committed": {"b": 50}, "sent": [{"v": 5, "type": "patch", "txId": "cli:1", "patches": [{"key": "b", "origin": "local", "txId": "cli:1", "value": 5}]}]}}
+      ]
     }
   ],
   "errorRecoveryDiamond": {
