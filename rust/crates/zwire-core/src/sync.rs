@@ -3642,16 +3642,18 @@ impl SyncScope {
                 // a concurrent atom write occurred) mutated or became dirty/pending during eval.
                 let node = inner.node(id).ok_or(CoreError::Disposed)?;
                 let current_ver = node.version;
-                let same_draft = match (&node.kind, &prev_draft) {
-                    (SyncNodeKind::Computed(c), Some(prev)) => {
-                        c.draft.as_ref().is_some_and(|d| Arc::ptr_eq(d, prev))
-                    }
-                    (SyncNodeKind::Computed(c), None) => c.draft.is_none(),
-                    _ => return Err(CoreError::Disposed),
-                };
+                // An unpublished draft does not advance the version, so compare it as well.
+                let draft_replaced = verdict.is_some()
+                    && match (&node.kind, &prev_draft) {
+                        (SyncNodeKind::Computed(c), Some(prev)) => {
+                            c.draft.as_ref().is_none_or(|d| !Arc::ptr_eq(d, prev))
+                        }
+                        (SyncNodeKind::Computed(c), None) => c.draft.is_some(),
+                        _ => return Err(CoreError::Disposed),
+                    };
                 let epoch_changed = inner.write_epoch != snap.epoch();
                 let stale = current_ver != start_ver
-                    || !same_draft
+                    || draft_replaced
                     || !inner.all_deps_transitively_valid(&deps, epoch_changed);
                 if stale {
                     if parent_frame.is_some() {
@@ -3698,7 +3700,9 @@ impl SyncScope {
                                     n.version += 1;
                                     if let SyncNodeKind::Computed(c) = &mut n.kind {
                                         c.val = Some(next_val.clone());
-                                        c.draft = None;
+                                        if verdict.is_some() {
+                                            c.draft = None;
+                                        }
                                     }
                                     (next_val, n.version, n.subs_head)
                                 } else {
