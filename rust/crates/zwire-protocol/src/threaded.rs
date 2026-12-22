@@ -71,6 +71,94 @@ pub(crate) fn sync_encode_committed(
     Some((codec.encode)(val))
 }
 
+/// Unsent write of an atom. Threads can observe their commits in a different order than they made
+/// them, so the value is checked against the atom when it is sent.
+#[derive(Clone)]
+pub(crate) struct QueuedPatch {
+    /// The atom, and the oldest version that `patch` includes. `None` for a deleted key.
+    source: Option<(NodeId, u64)>,
+    pub(crate) patch: PendingLocalPatch,
+}
+
+pub(crate) type StateBatch = BTreeMap<String, QueuedPatch>;
+
+impl QueuedPatch {
+    pub(crate) const fn delete() -> Self {
+        Self {
+            source: None,
+            patch: PendingLocalPatch::Delete,
+        }
+    }
+
+    /// Adds a commit to `batch`: as field deltas if `previous` is given, or else as a whole
+    /// value. Returns `false` if there is nothing new to send.
+    pub(crate) fn queue(
+        batch: &mut StateBatch,
+        key: String,
+        event: &SyncCommitEvent,
+        previous: Option<&WireValue>,
+        next: WireValue,
+    ) -> bool {
+        let (atom, version) = (event.target, event.version);
+        let Some(previous) = previous else {
+            let queued = batch.get(&key).and_then(|queued| queued.source);
+            if queued.is_some_and(|(id, newest)| id == atom && newest >= version) {
+                return false;
+            }
+            let patch = PendingLocalPatch::Set(next);
+            let source = Some((atom, version));
+            batch.insert(key, Self { source, patch });
+            return true;
+        };
+        let mut patches = BTreeMap::new();
+        let mut oldest = version;
+        if let Some(queued) = batch.remove(&key) {
+            oldest = queued
+                .source
+                .map_or(version, |(_, queued)| queued.min(version));
+            patches.insert(key.clone(), queued.patch);
+        }
+        let changed = diff_object_into_pending(&mut patches, key, previous, &next);
+        let source = Some((atom, oldest));
+        batch.extend(
+            patches
+                .into_iter()
+                .map(|(key, patch)| (key, Self { source, patch })),
+        );
+        changed
+    }
+
+    /// Makes sure that the patch does not take the peer back to an older value. Call where the
+    /// order of sending is settled.
+    pub(crate) fn refresh(&mut self, scope: &SyncScope, key: &str) -> Freshness {
+        let Some((atom, version)) = self.source else {
+            return Freshness::Latest;
+        };
+        match scope.keyed_base_version(key, atom) {
+            None => Freshness::Detached,
+            Some(latest) if latest == version => Freshness::Latest,
+            Some(_) => {
+                if let Ok(latest) = scope.atom_snapshot(atom)
+                    && let Some(value) = sync_encode_committed(scope, atom, latest.committed())
+                {
+                    self.patch.refresh(value);
+                }
+                Freshness::Superseded
+            }
+        }
+    }
+}
+
+/// What [`QueuedPatch::refresh`] found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Freshness {
+    Latest,
+    /// There were later commits, and the patch has their values now.
+    Superseded,
+    /// The key does not belong to the atom anymore.
+    Detached,
+}
+
 /// Threads that are writing inbound changes right now. Other threads may write local ones meanwhile.
 #[derive(Default)]
 pub(crate) struct ApplyingThreads(Mutex<Vec<ThreadId>>);
@@ -415,8 +503,8 @@ struct History {
 
 #[derive(Default)]
 struct Outgoing {
-    pending: HashMap<ThreadId, BTreeMap<String, (NodeId, u64, PendingLocalPatch)>>,
-    ready: VecDeque<Vec<StatePatch>>,
+    pending: HashMap<ThreadId, StateBatch>,
+    ready: VecDeque<StateBatch>,
     pushing: bool,
 }
 
@@ -577,18 +665,7 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
                 let Some(entries) = out.pending.remove(&thread::current().id()) else {
                     return;
                 };
-                let tx_id = mk_tx_id();
-                let mut live_entries: BTreeMap<String, PendingLocalPatch> = BTreeMap::new();
-                for (key, (id, version, pending_op)) in entries {
-                    if scope.keyed_base_version(&key, id) == Some(version) {
-                        live_entries.insert(key, pending_op);
-                    }
-                }
-                let patches = materialize_pending_patches(live_entries, &tx_id);
-                if patches.is_empty() {
-                    return;
-                }
-                out.ready.push_back(patches);
+                out.ready.push_back(entries);
                 if out.pushing {
                     return;
                 }
@@ -605,18 +682,36 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
                     next
                 };
                 let Some(batch) = next else { break };
-                if disposed.load(Ordering::Acquire) {
-                    continue;
-                }
-                {
+                let push = || {
+                    let mut live = BTreeMap::new();
+                    for (key, mut queued) in batch {
+                        // In whole values, the later commit gets a patch of its own.
+                        let keep = match queued.refresh(&scope, &key) {
+                            Freshness::Latest => true,
+                            Freshness::Superseded => field_deltas,
+                            Freshness::Detached => false,
+                        };
+                        if keep {
+                            live.insert(key, queued.patch);
+                        }
+                    }
+                    if live.is_empty() || disposed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let tx_id = mk_tx_id();
+                    let patches = materialize_pending_patches(live, &tx_id);
+                    if patches.is_empty() {
+                        return;
+                    }
                     let mut records = lock(&history);
                     if records.sent.len() >= history_limit {
                         records.sent.pop_front();
                     }
-                    records.sent.push_back(batch[0].tx_id.clone());
-                }
-                if let Err(payload) =
-                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| adapter.push(&batch)))
+                    records.sent.push_back(tx_id);
+                    drop(records);
+                    adapter.push(&patches);
+                };
+                if let Err(payload) = std::panic::catch_unwind(core::panic::AssertUnwindSafe(push))
                     && first_panic.is_none()
                 {
                     first_panic = Some(payload);
@@ -654,28 +749,9 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
             let prev_wire = field_deltas.then(|| (codec.encode)(&event.previous));
             {
                 let mut out = lock(&outgoing);
-                let entries = out.pending.entry(thread::current().id()).or_default();
-                if entries
-                    .get(&key)
-                    .is_some_and(|(id, ver, _)| *id == event.target && *ver >= event.version)
-                {
+                let batch = out.pending.entry(thread::current().id()).or_default();
+                if !QueuedPatch::queue(batch, key, event, prev_wire.as_ref(), value) {
                     return;
-                }
-                if let Some(prev_w) = prev_wire {
-                    let mut tmp = BTreeMap::new();
-                    if let Some((_, _, existing)) = entries.remove(&key) {
-                        tmp.insert(key.clone(), existing);
-                    }
-                    if diff_object_into_pending(&mut tmp, key.clone(), &prev_w, &value)
-                        && let Some(op) = tmp.remove(&key)
-                    {
-                        entries.insert(key, (event.target, event.version, op));
-                    }
-                } else {
-                    entries.insert(
-                        key,
-                        (event.target, event.version, PendingLocalPatch::Set(value)),
-                    );
                 }
             }
             sc.after_batch(token, Arc::clone(&flush));
