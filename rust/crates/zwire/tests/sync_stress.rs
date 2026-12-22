@@ -3,8 +3,10 @@
 //! re-entrant subscriptions, and concurrent disposal.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use core::time::Duration;
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
+use std::time::Instant;
 
 use zwire::prelude::*;
 
@@ -382,5 +384,61 @@ fn an_effect_that_is_overtaken_while_it_starts_ends_with_the_last_value() {
             assert_eq!(seen, 2, "stale {kind} over a {source}");
         }
         write(0);
+    }
+}
+
+/// Starts an effect while another thread writes. It must be left with the last value.
+#[test]
+fn effects_started_during_writes_end_with_the_last_value() {
+    let budget = Duration::from_secs(2) * u32::try_from(soak_multiplier()).unwrap();
+    let begin = Instant::now();
+    let mut seed = 1u64;
+    let mut jitter = move || {
+        seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        Duration::from_micros((seed >> 33) % 150)
+    };
+    let mut round = 0;
+    while round < 20 || begin.elapsed() < budget {
+        round += 1;
+        let scope = SyncScope::new();
+        for (source, signal, write) in sources(&scope) {
+            for (kind, start) in STARTS {
+                // The hook widens the gap between reading the signal and hearing about changes.
+                let own = scope.computed(move |cx| cx.get(signal));
+                let _gap = scope.on_watched(own, || {
+                    thread::sleep(Duration::from_micros(50));
+                    None
+                });
+                let seen = Arc::new(AtomicI64::new(0));
+                let sink = Arc::clone(&seen);
+                let starter = thread::current().id();
+                let body: Body = Arc::new(move |value| {
+                    // Lets the runs of the writing thread overtake those of this one.
+                    if thread::current().id() == starter {
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                    sink.store(value, Ordering::SeqCst);
+                });
+                let writing = AtomicBool::new(false);
+                let pauses = [jitter(), jitter()];
+                let _effect = thread::scope(|s| {
+                    s.spawn(|| {
+                        write(round);
+                        writing.store(true, Ordering::SeqCst);
+                        for (pause, value) in pauses.into_iter().zip([-round, 0]) {
+                            thread::sleep(pause);
+                            write(value);
+                        }
+                    });
+                    while !writing.load(Ordering::SeqCst) {
+                        thread::yield_now();
+                    }
+                    start(&scope, own.into(), body)
+                });
+                assert_eq!(scope.get(signal), 0);
+                let seen = seen.load(Ordering::SeqCst);
+                assert_eq!(seen, 0, "stale {kind} over a {source} on round {round}");
+            }
+        }
     }
 }

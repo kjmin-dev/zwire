@@ -13,8 +13,9 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use zwire_core::{
-    Atom, AtomOptions, Computed, NodeId, Scope, Scoped, Subscription, SyncAtom, SyncComputed,
-    SyncComputedOptions, SyncScope, WeakScope, WeakSyncScope,
+    Atom, AtomOptions, Computed, NodeId, Scope, Scoped, Subscription, SyncAtom, SyncCleanupFn,
+    SyncComputed, SyncComputedOptions, SyncScope, SyncSubscription, WatchOptions, WeakScope,
+    WeakSyncScope,
 };
 
 /// Fails instead of hanging the suite when `body` deadlocks.
@@ -412,11 +413,7 @@ fn an_effect_cleanup_may_dispose_its_own_effect() {
                 body()
             }),
             1 => scope.split_effect(move |cx| cx.get(a), move |_, _| body()),
-            _ => scope.watch(
-                a,
-                move |_, _| body(),
-                zwire_core::WatchOptions { immediate: true },
-            ),
+            _ => scope.watch(a, move |_, _| body(), WatchOptions { immediate: true }),
         };
         *slot.borrow_mut() = Some(sub);
         runs.set(0);
@@ -731,4 +728,98 @@ fn an_effect_whose_run_was_overtaken_runs_again() {
         let _effect = starting.join().unwrap();
         assert_eq!(*seen.lock().unwrap(), (1, 7));
     });
+}
+
+/// Starts an effect whose first run is suspended while another thread changes the signal, and
+/// returns what the runs saw, in the order in which they finished. Every run but the last must
+/// have been cleaned up.
+fn runs_of_an_overtaken_start(
+    start: impl FnOnce(&SyncScope, SyncAtom<i64>, EffectBody) -> SyncSubscription + Send + 'static,
+) -> Vec<i64> {
+    let scope = SyncScope::new();
+    let a = scope.atom(0i64);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let resume_rx = Mutex::new(resume_rx);
+    let first = AtomicBool::new(true);
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let live = Arc::new(Mutex::new(Vec::new()));
+    let (record, active) = (Arc::clone(&runs), Arc::clone(&live));
+    let body: EffectBody = Arc::new(move |v| {
+        if first.swap(false, Ordering::SeqCst) {
+            entered_tx.send(()).unwrap();
+            resume_rx.lock().unwrap().recv().unwrap();
+        }
+        record.lock().unwrap().push(v);
+        active.lock().unwrap().push(v);
+        let active = Arc::clone(&active);
+        Some(Box::new(move || {
+            let mut active = active.lock().unwrap();
+            let at = active.iter().position(|run| *run == v).unwrap();
+            active.remove(at);
+        }))
+    });
+    let starting = {
+        let scope = scope.clone();
+        thread::spawn(move || start(&scope, a, body))
+    };
+    entered_rx.recv().unwrap();
+    scope.set(a, 1);
+    resume_tx.send(()).unwrap();
+    let effect = starting.join().unwrap();
+    assert_eq!(*live.lock().unwrap(), [1], "resources of the last run");
+    drop(effect);
+    assert!(live.lock().unwrap().is_empty());
+    let runs = runs.lock().unwrap();
+    runs.clone()
+}
+
+type EffectBody = Arc<dyn Fn(i64) -> Option<SyncCleanupFn> + Send + Sync>;
+
+#[test]
+fn an_initial_run_that_was_overtaken_is_followed_by_one_with_the_latest_value() {
+    with_watchdog(|| {
+        let split = runs_of_an_overtaken_start(|scope, a, body| {
+            scope.split_effect(move |cx| cx.get(a), move |v, _| body(*v))
+        });
+        assert_eq!(split, [1, 0, 1]);
+        let watched = runs_of_an_overtaken_start(|scope, a, body| {
+            let options = WatchOptions { immediate: true };
+            scope.watch(a, move |_, v| body(*v), options)
+        });
+        assert_eq!(watched, [1, 0, 1]);
+        let effect =
+            runs_of_an_overtaken_start(|scope, a, body| scope.effect(move |cx| body(cx.get(a))));
+        assert_eq!(effect, [0, 1]);
+    });
+}
+
+#[test]
+fn a_change_made_while_an_effect_subscribes_is_not_missed() {
+    let starts: [fn(&SyncScope, SyncAtom<i64>, EffectBody) -> SyncSubscription; 3] = [
+        |scope, a, body| scope.effect(move |cx| body(cx.get(a))),
+        |scope, a, body| scope.split_effect(move |cx| cx.get(a), move |v, _| body(*v)),
+        |scope, a, body| {
+            let options = WatchOptions { immediate: true };
+            scope.watch(a, move |_, v| body(*v), options)
+        },
+    ];
+    for (kind, start) in starts.into_iter().enumerate() {
+        let scope = SyncScope::new();
+        let a = scope.atom(0i64);
+        // Runs after the effect has read its first value and before it hears about changes.
+        let weak = scope.downgrade();
+        let _hook = scope.on_watched(a, move || {
+            weak.upgrade().unwrap().set(a, 1);
+            None
+        });
+        let seen = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&seen);
+        let body: EffectBody = Arc::new(move |v| {
+            *sink.lock().unwrap() = Some(v);
+            None
+        });
+        let _effect = start(&scope, a, body);
+        assert_eq!(*seen.lock().unwrap(), Some(1), "effect kind {kind}");
+    }
 }
