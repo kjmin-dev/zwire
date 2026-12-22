@@ -26,7 +26,7 @@ import {
   createProjection,
   createSelector,
 } from '../packages/core/src/store/index.ts';
-import { createOptimisticLayer } from '../packages/core/src/tx/index.ts';
+import { createDraft, createOptimisticLayer } from '../packages/core/src/tx/index.ts';
 
 const N = 2_000;
 const noop = (): void => {};
@@ -330,6 +330,35 @@ async function testDeepStorePaths(): Promise<void> {
   }
   const size = trieSize(root);
   assert.ok(size < 2 * N, `${size} trie nodes after ${12 * N} reads`);
+
+  // Paths above a watched leaf go as well, even with a sibling that was only read.
+  const mixed = createDeepStore<{ m: Record<string, { a: number; b: number }> }>(scope, { m: {} });
+  for (let round = 0; round < 5; round++) {
+    const rows = Array.from({ length: 300 }, (_, i) => [`${round}-${i}`, { a: 1, b: 2 }] as const);
+    mixed.setKey('m', Object.fromEntries(rows));
+    const stops = rows.map(([k]) => {
+      const stop = mixed.select((v) => v.m[k]!.a).subscribe(noop);
+      mixed.select((v) => v.m[k]!.b).get();
+      return stop;
+    });
+    for (const stop of stops) stop();
+    mixed.setKey('m', {});
+    await collect();
+  }
+  const top = (mixed as unknown as { _rt: Trie })._rt;
+  for (let round = 0; round < 4; round++) {
+    for (let i = 0; i < 4 * N; i++) mixed.select((v) => v.m[`${round}/${i}`]).get();
+    await collect();
+  }
+  const stale = (node: Trie): number => {
+    let n = 0;
+    for (const [k, entry] of node._ch ?? []) {
+      const child = entry instanceof WeakRef ? entry.deref() : entry;
+      if (child !== undefined) n += (String(k).includes('-') ? 1 : 0) + stale(child);
+    }
+    return n;
+  };
+  assert.ok(stale(top) <= 10, `${stale(top)} of 1500 deleted rows still in the trie`);
   // ...and one that is still referenced keeps its cache and its invalidation.
   assert.strictEqual(kept.get(), 1);
   assert.strictEqual(evals, 1);
@@ -386,70 +415,174 @@ function testDenseCollection(): void {
   disposeScope(scope);
 }
 
-function testAtomMapTtl(): void {
+type Clock = { advance: (ms: number) => void; pending: () => number };
+
+/** Runs `fn` with a manual clock behind setTimeout. */
+async function withClock(fn: (clock: Clock) => Promise<void> | void): Promise<void> {
   const real = { setTimeout, clearTimeout };
   const timers = new Map<number, { at: number; fn: () => void }>();
   let now = 0;
   let ids = 0;
   const advance = (ms: number): void => {
-    now += ms;
-    for (const [id, t] of timers) {
-      if (t.at <= now && timers.delete(id)) t.fn();
+    for (const end = now + ms; now < end;) {
+      now += 10;
+      for (const [id, t] of timers) if (t.at <= now && timers.delete(id)) t.fn();
     }
   };
   Object.assign(globalThis, {
-    setTimeout: (fn: () => void, ms: number) => (timers.set(++ids, { at: now + ms, fn }), ids),
+    setTimeout: (cb: () => void, ms: number) => (timers.set(++ids, { at: now + ms, fn: cb }), ids),
     clearTimeout: (id: number) => timers.delete(id),
   });
   try {
-    const scope = createScope();
-    const base = cleanups(scope);
-    const make = (eviction: 'unwatched' | 'unchanged') =>
-      createAtomMap<string, number>(scope, () => 0, { eviction, ttl: 100 });
-    for (let i = 0; i < N; i++) make('unwatched');
-    assert.strictEqual(cleanups(scope), base, 'a map with no pending timer holds nothing');
-
-    const m = make('unwatched');
-    m.get('read after unwatch').subscribe(noop)();
-    m.get('read after unwatch').get();
-    m.get('only read').get();
-    m.set('only written', 1);
-    const stop = m.get('watched').subscribe(noop);
-    const deleted = m.get('deleted');
-    m.delete('deleted');
-    for (let i = 0; i < 5; i++) {
-      advance(60);
-      m.get('in use');
-    }
-    assert.deepStrictEqual([...m.keys()], ['watched', 'in use'], 'use postpones expiry');
-    assert.strictEqual(timers.size, 1);
-    stop();
-    deleted.subscribe(noop)();
-    advance(100);
-    advance(100);
-    assert.deepStrictEqual([m.size, timers.size, cleanups(scope)], [0, 0, base]);
-
-    // 'unchanged' still keeps a changed value, and an active layer keeps its atom.
-    const kept = make('unchanged');
-    kept.set('changed', 1);
-    kept.get('same');
-    const layer = createOptimisticLayer(scope);
-    layer.update(m.get('pinned'), (v) => v + 1);
-    advance(100);
-    advance(100);
-    assert.deepStrictEqual([[...kept.keys()], [...m.keys()]], [['changed'], ['pinned']]);
-    layer.revert();
-    advance(100);
-    assert.strictEqual(m.size, 0);
-
-    // Pending timers still end with the scope.
-    m.get('pending');
-    assert.strictEqual(cleanups(scope), base + 1);
-    disposeScope(scope);
-    assert.deepStrictEqual([m.size, timers.size], [0, 0]);
+    await fn({ advance, pending: () => timers.size });
   } finally {
     Object.assign(globalThis, real);
   }
+}
+
+function testAtomMapTtl({ advance, pending }: Clock): void {
+  const scope = createScope();
+  const base = cleanups(scope);
+  const make = (eviction: 'unwatched' | 'unchanged') =>
+    createAtomMap<string, number>(scope, () => 0, { eviction, ttl: 100 });
+  for (let i = 0; i < N; i++) make('unwatched');
+  assert.strictEqual(cleanups(scope), base, 'a map with no pending timer holds nothing');
+
+  const m = make('unwatched');
+  for (let i = 0; i < N; i++) m.get(`only read ${i}`).get();
+  assert.strictEqual(pending(), 1, 'one timer serves the map');
+  m.get('read after unwatch').subscribe(noop)();
+  m.get('read after unwatch').get();
+  const changed = m.get('changed while watched').subscribe(noop);
+  m.set('changed while watched', 1);
+  changed();
+  const stop = m.get('watched').subscribe(noop);
+  const deleted = m.get('deleted');
+  m.delete('deleted');
+  for (let i = 0; i < 5; i++) {
+    advance(60);
+    m.get('in use');
+  }
+  assert.deepStrictEqual([...m.keys()], ['watched', 'in use'], 'use postpones expiry');
+  stop();
+  deleted.subscribe(noop)();
+  advance(200);
+  assert.deepStrictEqual([m.size, pending(), cleanups(scope)], [0, 0, base]);
+
+  // An active layer keeps its atom.
+  const layer = createOptimisticLayer(scope);
+  layer.update(m.get('pinned'), (v) => v + 1);
+  advance(300);
+  assert.deepStrictEqual([...m.keys()], ['pinned']);
+  layer.revert();
+  advance(200);
+  assert.strictEqual(m.size, 0);
+
+  // The pending timer still ends with the scope, and an SSR scope has none.
+  m.get('pending');
+  assert.strictEqual(cleanups(scope), base + 1);
+  disposeScope(scope);
+  assert.deepStrictEqual([m.size, pending()], [0, 0]);
+  const ending = createScope();
+  createAtomMap<string, number>(ending, () => 0, { ttl: 100 })
+    .get('watched')
+    .subscribe(noop);
+  advance(200);
+  disposeScope(ending);
+  assert.strictEqual(pending(), 0, 'disposal starts no timer');
+  const ssr = createAtomMap<string, number>(createScope({ mode: 'ssr' }), () => 0, { ttl: 100 });
+  ssr.set('a', 1);
+  ssr.get('b').get();
+  assert.strictEqual(pending(), 0);
+}
+
+/** Expiry frees what nobody can observe any more, and only that. */
+function testAtomMapExpiryLosesNothing({ advance }: Clock): void {
+  for (const eviction of ['unchanged', 'unwatched', 'none'] as const) {
+    const scope = createScope();
+    const make = () => createAtomMap<string, number>(scope, () => 0, { eviction, ttl: 100 });
+    const m = make();
+
+    m.set('written', 7);
+    m.get('late').subscribe(noop)();
+    m.set('late', 8);
+    const polled = m.get('polled');
+    for (let i = 1; i <= 20; i++) {
+      advance(50);
+      polled.set(i);
+    }
+    advance(1_000);
+    assert.strictEqual(m.get('written').get(), 7, `${eviction}: a value nobody ever watched`);
+    assert.strictEqual(m.get('late').get(), 8, `${eviction}: a value written after unwatch`);
+    assert.strictEqual(m.get('polled'), polled);
+    assert.strictEqual(polled.get(), 20, `${eviction}: a value written through a handle`);
+
+    // Whatever still refers to an expired atom refers to the key.
+    const handle = m.get('handle');
+    m.get('watched once').subscribe(noop)();
+    const watchedOnce = m.get('watched once');
+    const read = computed(() => m.get('computed').get(), { scope });
+    read.get();
+    const draft = createDraft(scope);
+    draft.set(m.get('draft'), 9);
+    advance(1_000);
+    if (eviction !== 'none') assert.strictEqual(m.has('handle'), false, `${eviction}: expired`);
+    m.set('handle', 5);
+    assert.strictEqual(handle.get(), 5, `${eviction}: handle`);
+    m.set('watched once', 6);
+    assert.strictEqual(watchedOnce.get(), 6, `${eviction}: handle of a watched key`);
+    m.set('computed', 5);
+    assert.strictEqual(read.get(), 5, `${eviction}: computed`);
+    draft.commit();
+    assert.strictEqual(m.get('draft').get(), 9, `${eviction}: draft`);
+
+    // Writing or watching through the handle brings the entry back.
+    const quiet = m.get('quiet');
+    const heard = m.get('heard');
+    advance(1_000);
+    quiet.set(3);
+    const seen: number[] = [];
+    const stop = heard.subscribe((v) => seen.push(v));
+    assert.deepStrictEqual([m.has('quiet'), m.has('heard')], [true, true], eviction);
+    m.set('heard', 4);
+    stop();
+    assert.deepStrictEqual(seen, [4], eviction);
+    advance(1_000);
+    assert.strictEqual(m.get('quiet').get(), 3, eviction);
+    // ...unless the key was deleted.
+    m.delete('quiet');
+    quiet.set(1);
+    assert.strictEqual(m.has('quiet'), false);
+    disposeScope(scope);
+  }
+}
+
+async function testAtomMapRetention(): Promise<void> {
+  const refs: WeakRef<object>[] = [];
+  const live = (): number => refs.filter((r) => r.deref() !== undefined).length;
+  // A separate frame, so no local outlives it.
+  const fill = (): void => {
+    for (let i = 0; i < 50; i++) {
+      const scope = createScope();
+      createAtomMap<number, number>(scope, () => 0, { ttl: 60_000 }).get(i);
+      refs.push(new WeakRef(scope));
+    }
+  };
+  fill();
+  await collect();
+  assert.ok(live() <= 5, `${live()} of 50 scopes held by a pending timer`);
+  // Expired atoms are freed too.
+  const scope = createScope();
+  const m = createAtomMap<number, { n: number }>(scope, (n) => ({ n }), { ttl: 1 });
+  refs.length = 0;
+  const read = (): void => {
+    for (let i = 0; i < 500; i++) refs.push(new WeakRef(m.get(i)));
+  };
+  read();
+  while (m.size > 0) await sleep(2);
+  await collect();
+  assert.ok(live() <= 5, `${live()} of 500 expired atoms alive`);
+  disposeScope(scope);
 }
 
 function testDetachedChildScope(): void {
@@ -517,7 +650,9 @@ export async function test34Leaks(): Promise<void> {
   await testDeepStorePaths();
   testSelectors();
   testDenseCollection();
-  testAtomMapTtl();
+  await withClock(testAtomMapTtl);
+  await withClock(testAtomMapExpiryLosesNothing);
+  await testAtomMapRetention();
   testDetachedChildScope();
   await testRetainedHeap();
 }
