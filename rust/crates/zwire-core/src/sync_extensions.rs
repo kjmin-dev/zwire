@@ -15,7 +15,9 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use std::panic::catch_unwind;
+use std::thread::ThreadId;
 
+use crate::callbacks::run_callback;
 use crate::panics::CallbackPanics;
 
 pub(super) type ComputeObserver = Arc<dyn Fn(NodeId, &SyncVal, bool, u64) + Send + Sync>;
@@ -52,6 +54,18 @@ impl fmt::Debug for SyncAtomSnapshot {
             .field("id", &self.id)
             .field("version", &self.version)
             .finish_non_exhaustive()
+    }
+}
+
+/// Keeps the closure of a computed alive, and with it the internal atoms the closure owns.
+#[derive(Clone)]
+pub struct SyncComputeGuard(
+    #[expect(dead_code, reason = "held for its drop")] super::SyncComputeFn,
+);
+
+impl fmt::Debug for SyncComputeGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncComputeGuard").finish_non_exhaustive()
     }
 }
 
@@ -499,6 +513,18 @@ impl SyncScope {
         id: NodeId,
         read: impl FnMut(NodeId) -> Result<SyncVal, CoreError>,
     ) -> Result<SyncVal, CoreError> {
+        self.evaluate_overlay_retaining(id, read, &mut BTreeMap::new())
+    }
+
+    /// Like [`Self::evaluate_overlay`], but adds a guard to `guards` for every computed it
+    /// evaluates. While the guards live, so do the internal atoms the computeds own. Drop them
+    /// outside of locks.
+    pub fn evaluate_overlay_retaining(
+        &self,
+        id: NodeId,
+        read: impl FnMut(NodeId) -> Result<SyncVal, CoreError>,
+        guards: &mut BTreeMap<NodeId, SyncComputeGuard>,
+    ) -> Result<SyncVal, CoreError> {
         let reader = Cell::new(Some(read));
         let atom_value = |id| {
             let callback = reader.take().ok_or(CoreError::Cycle)?;
@@ -510,6 +536,7 @@ impl SyncScope {
             &atom_value,
             &RefCell::new(super::BTreeSet::new()),
             &RefCell::new(BTreeMap::new()),
+            &RefCell::new(guards),
         )
     }
 
@@ -519,6 +546,7 @@ impl SyncScope {
         read: &dyn Fn(NodeId) -> Result<SyncVal, CoreError>,
         active: &RefCell<super::BTreeSet<NodeId>>,
         memo: &RefCell<BTreeMap<NodeId, SyncVal>>,
+        guards: &RefCell<&mut BTreeMap<NodeId, SyncComputeGuard>>,
     ) -> Result<SyncVal, CoreError> {
         if let Some(cached) = memo.borrow().get(&id) {
             return Ok(Arc::clone(cached));
@@ -546,7 +574,11 @@ impl SyncScope {
         let _restore = DropGuard::new(id, |id| {
             active.borrow_mut().remove(&id);
         });
-        let next = |dep| self.evaluate_overlay_node(dep, read, active, memo);
+        guards
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| SyncComputeGuard(Arc::clone(&compute)));
+        let next = |dep| self.evaluate_overlay_node(dep, read, active, memo, guards);
         let cx = super::SyncEvalContext {
             scope: self,
             frame: None,
@@ -664,7 +696,7 @@ impl SyncScope {
                 let mut listeners = CallbackPanics::default();
                 for event in events {
                     for observe in observers {
-                        listeners.run(|| observe(event));
+                        listeners.run(|| run_callback(|| observe(event)));
                     }
                 }
                 listeners.finish();
@@ -752,18 +784,30 @@ impl SyncScope {
 
     /// Runs a deduplicated callback at the current thread's outermost batch boundary.
     pub fn after_batch(&self, token: u64, callback: Arc<dyn Fn() + Send + Sync>) {
-        if !self.has_active_batches() {
+        if let Some(callback) = self.after_batch_of(thread::current().id(), token, callback) {
             callback();
-            return;
+        }
+    }
+
+    /// Registers a deduplicated callback to run on `thread` at its outermost batch boundary.
+    /// Hands it back if that thread is not batching.
+    pub fn after_batch_of(
+        &self,
+        thread: ThreadId,
+        token: u64,
+        callback: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        if !self.has_active_batches() {
+            return Some(callback);
         }
         let mut inner = self.lock();
-        if let Some(batch) = inner.thread_batches.get_mut(&thread::current().id()) {
-            let retired = batch.after_batch.insert(token, callback);
+        let Some(batch) = inner.thread_batches.get_mut(&thread) else {
             drop(inner);
-            drop(retired);
-        } else {
-            drop(inner);
-            callback();
-        }
+            return Some(callback);
+        };
+        let retired = batch.after_batch.insert(token, callback);
+        drop(inner);
+        drop(retired);
+        None
     }
 }

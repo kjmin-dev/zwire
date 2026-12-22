@@ -10,7 +10,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::RefCell;
+use core::mem::DropGuard;
 
+#[cfg(feature = "sync")]
+pub use crate::callbacks::{
+    callback_depth, change_writer, run_callback, run_delivery, sync_change_origin,
+    with_sync_change_origin,
+};
+#[cfg(feature = "sync")]
+pub use crate::outbox::SyncOutbox;
 pub use crate::panics::CallbackPanics;
 use crate::scope::{Scope, ScopeInner};
 use crate::types::{
@@ -20,7 +28,7 @@ use crate::types::{
 
 #[cfg(feature = "sync")]
 pub use crate::sync::{
-    SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncReadVersion, SyncVal,
+    SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncComputeGuard, SyncReadVersion, SyncVal,
 };
 
 /// Type-erased reference-counted value stored in a single-threaded [`Scope`].
@@ -80,6 +88,10 @@ pub trait DraftInterceptor {
     ) -> Result<(), CoreError>;
     /// Intercepts a computed read during a draft.
     fn read_computed(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, CoreError>;
+    /// Keeps `guard`, which owns atoms that a read of `id` depends on, until the draft is closed.
+    fn retain(&self, id: NodeId, guard: &dyn Fn() -> Rc<dyn Any>) {
+        let _ = (id, guard);
+    }
 }
 
 /// Callback invoked whenever a committed atom write occurs.
@@ -183,6 +195,14 @@ pub fn has_active_draft(scope: &Scope) -> bool {
     scope.has_active_draft_impl()
 }
 
+/// Lets the active draft, if any, keep the owner of atom `id` alive, so that it can still verify
+/// its reads after the last handle is gone.
+pub fn retain_in_draft(scope: &Scope, id: NodeId, guard: impl Fn() -> Rc<dyn Any>) {
+    if let Some(draft) = scope.active_draft_impl() {
+        draft.retain(id, &guard);
+    }
+}
+
 /// Temporarily installs or clears the active [`DraftInterceptor`] on `scope`, restoring the
 /// previous interceptor on exit or panic.
 pub fn with_draft<R>(
@@ -273,6 +293,31 @@ pub fn pop_write_capture(scope: &Scope, token: u64) {
 /// Returns `true` while an atomic write that can still roll back is capturing writes.
 pub fn is_capturing_writes(scope: &Scope) -> bool {
     scope.is_capturing_writes_impl()
+}
+
+/// Bridge that the changes made right now come from, or 0 for local ones.
+pub fn change_origin(scope: &Scope) -> usize {
+    scope.change_origin_impl()
+}
+
+/// Replaces [`change_origin`] and returns the previous one, which the caller must restore.
+pub fn set_change_origin(scope: &Scope, origin: usize) -> usize {
+    scope.set_change_origin_impl(origin)
+}
+
+/// Attributes the changes and change subscriptions made by `f` to the bridge `origin`.
+///
+/// A collection does not report a bridge's own patches back to it. `origin` is any nonzero
+/// number no other live bridge uses, such as the address of an allocation the bridge owns.
+///
+/// Runs as a batch, so that effects run afterwards: what they write is a local change.
+pub fn with_change_origin<R>(scope: &Scope, origin: usize, f: impl FnOnce() -> R) -> R {
+    scope.batch(|| {
+        let _restore = DropGuard::new(set_change_origin(scope, origin), |previous| {
+            set_change_origin(scope, previous);
+        });
+        f()
+    })
 }
 
 /// Commits a value staged by a draft, given a callback that writes the atom's committed base.

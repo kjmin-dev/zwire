@@ -493,12 +493,15 @@ impl<T: 'static> ComputedOptions<T> {
 #[must_use = "dropping a Subscription immediately unsubscribes; bind it or call `.detach()`"]
 pub struct Subscription {
     cancel: Option<Box<dyn FnOnce()>>,
+    /// Backing node, if cancelling does nothing once that node is gone.
+    node: Option<NodeId>,
 }
 
 impl fmt::Debug for Subscription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Subscription")
             .field("active", &self.cancel.is_some())
+            .field("node", &self.node)
             .finish()
     }
 }
@@ -511,11 +514,26 @@ impl Subscription {
     pub(crate) fn new(cancel: Box<dyn FnOnce()>) -> Self {
         Self {
             cancel: Some(cancel),
+            node: None,
+        }
+    }
+
+    pub(crate) fn for_node(node: NodeId, cancel: Box<dyn FnOnce()>) -> Self {
+        Self {
+            cancel: Some(cancel),
+            node: Some(node),
         }
     }
 
     pub(crate) fn noop() -> Self {
-        Self { cancel: None }
+        Self {
+            cancel: None,
+            node: None,
+        }
+    }
+
+    pub(crate) const fn node(&self) -> Option<NodeId> {
+        self.node
     }
 
     /// Immediately cancels this subscription (idempotent).

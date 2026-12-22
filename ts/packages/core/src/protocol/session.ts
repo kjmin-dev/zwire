@@ -274,6 +274,8 @@ interface PendingOptimisticEntry {
   readonly newer: Map<string, NewerValues>;
   /** Settled at this LSN, whose own frame may still arrive. */
   settledAt?: bigint;
+  /** LSN of the broadcast that settled it. The answer, which may be lost, only completes it. */
+  broadcastAt?: WireSeq;
   resolve: (frame: AckFrame) => void;
   reject: (err: unknown) => void;
   onAck?: (frame: AckFrame) => void;
@@ -355,6 +357,10 @@ export function createWireSession(
   const history = new TransactionHistory(opts?.historySize);
   /** Received transactions that came in an ack or nack. */
   const answered = new Set<string>();
+  /** Transactions completed without their answer. */
+  const completed = new Set<string>();
+  /** Own transactions whose sequenced broadcast was not applied, being an echo. */
+  const echoed = new Set<string>();
   const gapBuffer = new Map<bigint, PatchFrame>();
   const pendingOptimistic = new Map<string, PendingOptimisticEntry>();
 
@@ -583,6 +589,18 @@ export function createWireSession(
     }
   };
 
+  /** Bounds the transactions that wait for an answer although their broadcast settled them. */
+  const completeUnanswered = (): void => {
+    const waiting = [...pendingOptimistic].filter(([, e]) => e.broadcastAt !== undefined);
+    if (waiting.length <= history.limit) return;
+    const [txId, { broadcastAt: seq, onAck, resolve }] = waiting[0]!;
+    pendingOptimistic.delete(txId);
+    remember(completed, txId, history.limit);
+    const ack: AckFrame = { v: WIRE_PROTOCOL_VERSION, type: 'ack', txId, seq };
+    guard(() => onAck?.(ack));
+    resolve(ack);
+  };
+
   const applyPatchFrame = (frame: PatchFrame): void => {
     const seq = seqOf(frame);
     // A sequenced broadcast of an in-flight transaction is its commit, not an echo.
@@ -590,6 +608,9 @@ export function createWireSession(
     // The LSN already identifies a sequenced frame, and a restarted peer may repeat its ids. Only
     // what an ack or nack delivered ahead of the broadcast is a replay.
     const seen = seq === undefined ? undefined : answered;
+    if (seq !== undefined && !entry && history.sent.has(frame.txId)) {
+      remember(echoed, frame.txId, history.limit);
+    }
     const patches = accept(frame.patches, !!entry, seen);
     const cols = accept(frame.collections, !!entry, seen);
     transact(() => {
@@ -597,12 +618,16 @@ export function createWireSession(
       const apply = (): void => write(written, cols);
       if (entry?.layer.active) entry.layer.settle(apply);
       else apply();
-      if (entry) entry.patches = [];
+      if (entry) {
+        entry.patches = [];
+        entry.broadcastAt = frame.seq;
+      }
       rememberAll(patches);
       rememberAll(cols);
       supersede(written, seq, false, entry);
       advance(seq);
     });
+    if (entry) completeUnanswered();
   };
 
   const sendResume = (target: bigint): void => {
@@ -662,8 +687,17 @@ export function createWireSession(
     const entry = pendingOptimistic.get(frame.txId);
     const seq = seqOf(frame);
     const ahead = seq !== undefined && (awaitingSnapshot || seq > lastAppliedSeq + 1n);
-    const answer = accept(frame.patches, true);
-    const cols = accept(frame.collections, true);
+    // The stream has already brought what was committed, and maybe newer values since. It did not
+    // for an echo, for a rejected transaction, or while the frame at `seq` is still missing.
+    const late =
+      !entry &&
+      (seq === undefined
+        ? completed.has(frame.txId)
+        : seq <= lastAppliedSeq &&
+          (completed.has(frame.txId) ||
+            (frame.type === 'ack' && seq !== ackedSeq && !echoed.has(frame.txId))));
+    const answer = late ? [] : accept(frame.patches, true);
+    const cols = late ? [] : accept(frame.collections, true);
     try {
       transact(() => {
         let patches = underNewer(entry, answer, isLocal);
