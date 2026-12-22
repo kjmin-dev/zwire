@@ -638,6 +638,7 @@ trait SessionPeer {
     fn handshake(&self);
     fn resume(&self);
     fn write(&self, key: &str, value: WireValue);
+    fn batch(&self, f: &dyn Fn());
     /// Starts a layer adding to integers and sends `patches` as its transaction.
     fn optimistic(&self, add: &BTreeMap<String, WireValue>, patches: Vec<(String, WireValue)>);
     fn deliver(&self, frame: &WireFrame);
@@ -679,6 +680,13 @@ fn run_session_cases<P: SessionPeer>(new_peer: impl Fn(&BTreeMap<String, WireVal
             }
             if let Some(frame) = step.get("deliver") {
                 peer.deliver(&WireFrame::from_json(&frame.to_json()).unwrap());
+            }
+            if let Some(write) = step.get("unsent") {
+                let write = write.as_object().unwrap();
+                peer.batch(&|| {
+                    peer.write(write["key"].as_str().unwrap(), write["value"].clone());
+                    peer.deliver(&WireFrame::from_json(&write["deliver"].to_json()).unwrap());
+                });
             }
             let Some(expected) = step.get("expect") else {
                 continue;
@@ -778,6 +786,9 @@ mod local_session {
             let size = usize::try_from(size.as_i64().unwrap()).unwrap();
             options = options.replay_log(ReplayLog::new(size));
         }
+        if let Some(field_deltas) = case.get("fieldDeltas") {
+            options = options.field_deltas(field_deltas.as_bool().unwrap());
+        }
         let link = Link::default();
         Peer {
             session: create_wire_session(&scope, link.clone(), options),
@@ -796,6 +807,9 @@ mod local_session {
         }
         fn write(&self, key: &str, value: WireValue) {
             self.scope.set(self.atoms[key], value);
+        }
+        fn batch(&self, f: &dyn Fn()) {
+            self.scope.batch(f);
         }
         fn optimistic(&self, add: &BTreeMap<String, WireValue>, patches: Vec<(String, WireValue)>) {
             let mut layer = OptimisticLayer::new(&self.scope);
@@ -903,6 +917,9 @@ mod concurrent_session {
             let size = usize::try_from(size.as_i64().unwrap()).unwrap();
             options = options.replay_log(ReplayLog::new(size));
         }
+        if let Some(field_deltas) = case.get("fieldDeltas") {
+            options = options.field_deltas(field_deltas.as_bool().unwrap());
+        }
         let link = Link::default();
         Peer {
             session: create_sync_wire_session(&scope, link.clone(), options),
@@ -921,6 +938,9 @@ mod concurrent_session {
         }
         fn write(&self, key: &str, value: WireValue) {
             self.scope.set(self.atoms[key], value);
+        }
+        fn batch(&self, f: &dyn Fn()) {
+            self.scope.batch(f);
         }
         fn optimistic(&self, add: &BTreeMap<String, WireValue>, patches: Vec<(String, WireValue)>) {
             let mut layer = SyncOptimisticLayer::new(&self.scope);

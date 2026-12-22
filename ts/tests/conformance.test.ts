@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createScope, atom, batch, computed } from '../packages/core/src/index.ts';
+import {
+  createScope,
+  atom,
+  batch,
+  computed,
+  type WritableSignal,
+} from '../packages/core/src/index.ts';
 import {
   StmConflictError,
   createDraft,
@@ -170,6 +176,8 @@ interface WireSessionCase {
   sessionId?: string;
   /** Capacity of the replay log, if there is one. */
   replayLog?: number;
+  /** Sends changes of an object as `op: "fields"`. */
+  fieldDeltas?: boolean;
   steps: {
     handshake?: true;
     resume?: true;
@@ -180,6 +188,8 @@ interface WireSessionCase {
       patches: { key: string; value: unknown }[];
     };
     deliver?: object;
+    /** Writes `value`, and delivers a frame before the write is sent. */
+    unsent?: { key: string; value: unknown; deliver: object };
     /** `sent` lists the frames since it was last checked. */
     expect?: {
       state?: Record<string, unknown>;
@@ -194,7 +204,12 @@ interface WireSessionCase {
 function runWireSessionCase(tc: WireSessionCase): void {
   const scope = createScope();
   const atoms = new Map(
-    Object.entries(tc.initial).map(([key, value]) => [key, hydratable(key, value, { scope })]),
+    Object.entries(tc.initial).map(([key, value]): [string, WritableSignal<unknown>] => [
+      key,
+      tc.fieldDeltas && typeof value === 'object'
+        ? hydratable(createObjectStore(scope, value as Record<string, unknown>), key)
+        : hydratable(key, value, { scope }),
+    ]),
   );
   const id = tc.role === 'client' ? 'cli' : 'srv';
   const sent: unknown[] = [];
@@ -217,6 +232,7 @@ function runWireSessionCase(tc: WireSessionCase): void {
       autoHandshake: false,
       ...(tc.sessionId !== undefined ? { sessionId: tc.sessionId } : {}),
       ...(tc.replayLog !== undefined ? { replayLog: new ReplayLog(tc.replayLog) } : {}),
+      ...(tc.fieldDeltas !== undefined ? { fieldDeltas: tc.fieldDeltas } : {}),
     },
   );
   tc.steps.forEach((step, i) => {
@@ -232,6 +248,13 @@ function runWireSessionCase(tc: WireSessionCase): void {
       session.sendOptimistic(layer, step.optimistic.patches).ack.catch(() => {});
     }
     if (step.deliver) deliver(decodeFrame(JSON.stringify(step.deliver)));
+    if (step.unsent) {
+      const { key, value, deliver: frame } = step.unsent;
+      batch(() => {
+        atoms.get(key)!.set(value);
+        deliver(decodeFrame(JSON.stringify(frame)));
+      }, scope);
+    }
     const expected = step.expect;
     if (!expected) return;
     if (expected.state) {

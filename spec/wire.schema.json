@@ -543,6 +543,7 @@
               "role": { "enum": ["client", "server"] },
               "initial": { "$ref": "#/$defs/HydratedState" },
               "sessionId": { "type": "string", "minLength": 1 },
+              "fieldDeltas": { "type": "boolean" },
               "replayLog": { "type": "integer", "minimum": 1 },
               "steps": {
                 "type": "array",
@@ -569,6 +570,14 @@
                             "properties": { "key": { "type": "string" }, "value": { "$ref": "#/$defs/WireValue" } }
                           }
                         }
+                      }
+                    },
+                    "unsent": {
+                      "type": "object", "required": ["key", "value", "deliver"], "additionalProperties": false,
+                      "properties": {
+                        "key": { "type": "string" },
+                        "value": { "$ref": "#/$defs/WireValue" },
+                        "deliver": { "$ref": "#/$defs/WireFrame" }
                       }
                     },
                     "deliver": { "$ref": "#/$defs/WireFrame" },
