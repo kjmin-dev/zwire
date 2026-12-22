@@ -172,7 +172,7 @@ Capability negotiation computes the deterministic lexicographically sorted set i
 
 Any change to:
 - Optimistic layer rebasing, surgical rollback, or atomic `settle` rollback,
-- STM `Draft` (`committed` vs `effective` reads and read-set conflict detection),
+- STM `Draft` (`committed` vs `effective` reads, read-set conflict detection, and per-key commits that leave untouched keys alone),
 - Deterministic collection ordering, tie-breaking, filtered range windows, and Top-K boundary pruning,
 - Inbound replay, outbound echo suppression, and stable transaction IDs across retries,
 - Wire Protocol v5 envelope framing, capability negotiation, LSN gap/resume, ACK/NACK settlement, or

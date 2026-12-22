@@ -5,6 +5,7 @@ import {
   ScopeImpl,
   SharedAtomExt,
   applyAtomEffectiveValue,
+  defineProp,
   emitCapturedWrite,
   endBatch,
   ensureAtomExt,
@@ -476,14 +477,39 @@ function refreshExternal(atom: AtomNode<any>): void {
   }
 }
 
+const DEL = /* @__PURE__ */ Symbol();
+
+/** Staged keys of one store, plus the memoized overlay for the base it was last read over. */
+interface KeyWrites {
+  m: Map<string | symbol, unknown>;
+  b: unknown;
+  o: any;
+}
+
+function overlayKeys(base: any, keys: ReadonlyMap<string | symbol, unknown>): any {
+  let out = base;
+  for (const [k, v] of keys) {
+    const had = Object.hasOwn(base, k);
+    if (v === DEL ? !had : had && Object.is(base[k], v)) continue;
+    if (out === base) {
+      out = Object.assign(Object.getPrototypeOf(base) === null ? Object.create(null) : {}, base);
+    }
+    if (v === DEL) delete out[k];
+    else defineProp(out, k, v);
+  }
+  return out;
+}
+
 class DraftImpl implements Draft, DraftInterceptor {
   declare readonly base: DraftBaseMode;
   declare _sc: ScopeImpl;
   declare _cl: boolean;
   declare _w: Map<AtomNode<any>, unknown>;
   declare _sw: Map<DraftStoreTarget<any>, unknown> | undefined;
+  declare _kw: Map<DraftStoreTarget<any>, KeyWrites> | undefined;
   declare _rv: Map<AtomNode<any>, number>;
   declare _srv: Map<DraftStoreTarget<any>, number> | undefined;
+  declare _krv: Map<DraftStoreTarget<any>, Map<string | symbol, unknown>> | undefined;
   declare _cm: Map<ComputedNode<any>, unknown> | undefined;
 
   constructor(scope: ScopeImpl, base: DraftBaseMode) {
@@ -492,8 +518,10 @@ class DraftImpl implements Draft, DraftInterceptor {
     this._cl = false;
     this._w = new Map();
     this._sw = undefined;
+    this._kw = undefined;
     this._rv = new Map();
     this._srv = undefined;
+    this._krv = undefined;
     this._cm = undefined;
   }
 
@@ -504,8 +532,9 @@ class DraftImpl implements Draft, DraftInterceptor {
   readAtom<T>(atom: AtomNode<T>): T {
     assertOpen(this, atom._scope);
     const ext = atom._ext as SharedAtomExt<T> | undefined;
-    if (ext?.storeParent) {
-      return (this.readStore(ext.storeParent) as Record<PropertyKey, T>)[ext.storeKey!]!;
+    const p = ext?.storeParent;
+    if (p && (this._sw?.has(p) || this._kw?.get(p)?.m.has(ext.storeKey!))) {
+      return this.readKey(p, ext.storeKey!) as T;
     }
     if (this._w.has(atom)) return this._w.get(atom) as T;
     if (atom.flags & F_EXTERNAL) refreshExternal(atom);
@@ -516,33 +545,60 @@ class DraftImpl implements Draft, DraftInterceptor {
 
   writeAtom<T>(atom: AtomNode<T>, next: T | ((prev: T) => T), raw?: boolean): void {
     assertOpen(this, atom._scope);
+    const val =
+      !raw && typeof next === 'function' ? (next as (p: T) => T)(this.readAtom(atom)) : next;
     const ext = atom._ext as SharedAtomExt<T> | undefined;
-    if (ext?.storeParent) {
-      const p = ext.storeParent;
-      const k = ext.storeKey!;
-      this.writeStore(p, (prev: Record<PropertyKey, any>) =>
-        p._draftSetKey!(
-          prev,
-          k,
-          !raw && typeof next === 'function' ? (next as (x: T) => T)(prev[k]) : next,
-        ),
-      );
-      return;
-    }
-    this._w.set(
-      atom,
-      !raw && typeof next === 'function' ? (next as (p: T) => T)(this.readAtom(atom)) : next,
-    );
+    if (ext?.storeParent) this.writeKey(ext.storeParent, ext.storeKey!, val);
+    else this._w.set(atom, val);
   }
 
   readStore<T>(store: DraftStoreTarget<T>): T {
     assertOpen(this, store._dep._scope);
-    if (this._sw !== undefined && this._sw.has(store)) return this._sw.get(store) as T;
-    const srv = (this._srv ??= new Map());
-    if (!srv.has(store)) {
-      srv.set(store, store._draftVersion(this.base));
+    let val: T;
+    if (this._sw?.has(store)) val = this._sw.get(store) as T;
+    else {
+      const srv = (this._srv ??= new Map());
+      if (!srv.has(store)) srv.set(store, store._draftVersion(this.base));
+      val = store._draftRead(this.base);
     }
-    return store._draftRead(this.base);
+    const kw = this._kw?.get(store);
+    if (kw === undefined) return val;
+    if (kw.o === undefined || kw.b !== val) {
+      kw.b = val;
+      kw.o = overlayKeys(val, kw.m);
+    }
+    return kw.o;
+  }
+
+  readKey(store: DraftStoreTarget<any>, key: string | symbol): unknown {
+    assertOpen(this, store._dep._scope);
+    const m = this._kw?.get(store)?.m;
+    if (m?.has(key)) {
+      const v = m.get(key);
+      return v === DEL ? undefined : v;
+    }
+    if (this._sw?.has(store)) return (this._sw.get(store) as any)[key];
+    const val = store._draftRead(this.base)[key];
+    const krv = (this._krv ??= new Map());
+    let reads = krv.get(store);
+    if (reads === undefined) krv.set(store, (reads = new Map()));
+    if (!reads.has(key)) reads.set(key, val);
+    return val;
+  }
+
+  /** Stages one key of a store without reading it, so untouched keys keep concurrent writes. */
+  writeKey(
+    store: DraftStoreTarget<any>,
+    key: string | symbol,
+    val: unknown,
+    isDel?: boolean,
+  ): void {
+    assertOpen(this, store._dep._scope);
+    const map = (this._kw ??= new Map());
+    let kw = map.get(store);
+    if (kw === undefined) map.set(store, (kw = { m: new Map(), b: undefined, o: undefined }));
+    kw.m.set(key, isDel ? DEL : val);
+    kw.o = undefined;
   }
 
   writeStore<T>(store: DraftStoreTarget<T>, next: T | ((prev: T) => T), raw?: boolean): void {
@@ -552,6 +608,7 @@ class DraftImpl implements Draft, DraftInterceptor {
         ? (next as (prev: T) => T)(this.readStore(store))
         : (next as T);
     (this._sw ??= new Map()).set(store, val);
+    this._kw?.delete(store);
   }
 
   readComputed<T>(comp: ComputedNode<T>): T {
@@ -618,30 +675,15 @@ class DraftImpl implements Draft, DraftInterceptor {
 
   commit(options?: DraftCommitOptions): void {
     assertOpen(this);
-    if (options?.verifyReads) {
-      const useEff = this.base === 'effective';
-      for (const [atom, ver] of this._rv) {
-        if (atom.flags & F_EXTERNAL) refreshExternal(atom);
-        if ((useEff ? atom._version : getCommittedVersion(atom)) !== ver) {
-          this.discard();
-          throw new StmConflictError();
-        }
-      }
-      if (this._srv !== undefined) {
-        for (const [store, ver] of this._srv) {
-          if (store._draftVersion(this.base) !== ver) {
-            this.discard();
-            throw new StmConflictError();
-          }
-        }
-      }
+    if (options?.verifyReads && this._stale()) {
+      this.discard();
+      throw new StmConflictError();
     }
-    this._cl = true;
     const writes = this._w;
     const storeWrites = this._sw;
-    this._rv.clear();
-    this._srv?.clear();
-    if (writes.size === 0 && (storeWrites === undefined || storeWrites.size === 0)) return;
+    const keyWrites = this._kw;
+    this._close();
+    if (writes.size === 0 && !storeWrites?.size && !keyWrites?.size) return;
     const sc = this._sc;
     const prevDraft = sc._draft;
     sc._draft = undefined;
@@ -649,25 +691,56 @@ class DraftImpl implements Draft, DraftInterceptor {
       runBatch(sc, () => {
         runAtomic(sc, () => {
           if (storeWrites !== undefined) {
-            for (const [store, val] of storeWrites) store._draftCommit(val);
+            for (const [store, val] of storeWrites) {
+              const kw = keyWrites?.get(store);
+              store._draftCommit(kw ? overlayKeys(val, kw.m) : val);
+            }
+          }
+          if (keyWrites !== undefined) {
+            for (const [store, { m }] of keyWrites) {
+              if (storeWrites?.has(store)) continue;
+              const live = store._draftRead('committed');
+              const next = overlayKeys(live, m);
+              if (next !== live) store._draftCommit(next);
+            }
           }
           for (const [atom, val] of writes) writeAtomBase(atom, val);
         });
       });
     } finally {
-      writes.clear();
-      storeWrites?.clear();
       sc._draft = prevDraft;
     }
   }
 
   discard(): void {
-    if (this._cl) return;
+    if (!this._cl) this._close();
+  }
+
+  private _stale(): boolean {
+    const eff = this.base === 'effective';
+    for (const [atom, ver] of this._rv) {
+      if (atom.flags & F_EXTERNAL) refreshExternal(atom);
+      if ((eff ? atom._version : getCommittedVersion(atom)) !== ver) return true;
+    }
+    if (this._srv !== undefined) {
+      for (const [store, ver] of this._srv) {
+        if (store._draftVersion(this.base) !== ver) return true;
+      }
+    }
+    if (this._krv !== undefined) {
+      for (const [store, reads] of this._krv) {
+        const live = store._draftRead(this.base);
+        for (const [k, v] of reads) if (!Object.is(live[k], v)) return true;
+      }
+    }
+    return false;
+  }
+
+  private _close(): void {
     this._cl = true;
-    this._w.clear();
-    this._sw?.clear();
-    this._rv.clear();
-    this._srv?.clear();
+    this._w = new Map();
+    this._rv = new Map();
+    this._sw = this._kw = this._srv = this._krv = undefined;
   }
 }
 

@@ -70,7 +70,6 @@ export interface DraftStoreTarget<T = any> {
   _draftRead(base: 'committed' | 'effective'): T;
   _draftVersion(base: 'committed' | 'effective'): number;
   _draftCommit(next: T): void;
-  _draftSetKey?(prev: T, key: string | symbol, val: unknown): T;
   _applyFields?(fields?: Record<string, unknown>, deletes?: readonly string[]): void;
 }
 
@@ -80,6 +79,8 @@ export interface DraftInterceptor {
   readComputed<T>(comp: ComputedNode<T>): T;
   readStore<T>(store: DraftStoreTarget<T>): T;
   writeStore<T>(store: DraftStoreTarget<T>, next: T | ((prev: T) => T), raw?: boolean): void;
+  readKey(store: DraftStoreTarget, key: string | symbol): unknown;
+  writeKey(store: DraftStoreTarget, key: string | symbol, val: unknown, isDel?: boolean): void;
 }
 
 export interface ScopeInstrumentation {
