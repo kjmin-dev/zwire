@@ -14,6 +14,8 @@ import {
   getCommittedValue,
   getCommittedVersion,
   isDraftStoreTarget,
+  needsSnapshot,
+  patchKeys,
   popWriteCapture,
   propagate,
   pushWriteCapture,
@@ -30,6 +32,7 @@ import {
   type DraftStoreTarget,
   type LayerIntentRecord,
   type LiftedWritableSignal,
+  type StoreKeyWrite,
   type WriteCaptureFn,
   type WriteCaptureHandle,
 } from '../core/internal.ts';
@@ -112,6 +115,7 @@ type WriteRecord = [
   prevBase: unknown,
   nextBase: unknown,
   prevBaseVer: number,
+  key?: StoreKeyWrite,
 ];
 
 function resolveTarget<T>(
@@ -214,7 +218,7 @@ function runAtomic(
   let storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined;
   let mux!: WriteCaptureHandle;
   let rollingBack = false;
-  const capture: WriteCaptureFn = (target, prevBase, nextBase, prevBaseVer) => {
+  const capture: WriteCaptureFn = (target, prevBase, nextBase, prevBaseVer, key) => {
     if (rollingBack) return;
     if (prevBaseVer < 0) {
       const su = (storeUndo ??= new Map());
@@ -234,9 +238,11 @@ function runAtomic(
       }
     }
     if (shouldForwardCapturedWrite(mux, prevBaseVer)) {
-      (bw ??= []).push([target, prevBase, nextBase, prevBaseVer]);
+      (bw ??= []).push([target, prevBase, nextBase, prevBaseVer, key]);
     }
   };
+  // Undoing a store takes the snapshot from before its first write only.
+  capture.needsSnapshot = (s) => !storeUndo?.has(s);
   mux = pushWriteCapture(sc, capture);
   try {
     fn();
@@ -252,7 +258,21 @@ function runAtomic(
     throw err;
   }
   popWriteCapture(sc, mux, capture);
-  if (bw) for (const r of bw) emitCapturedWrite(mux, ...r);
+  if (bw === undefined) return;
+  const known = new Map<unknown, { d: any; w: StoreKeyWrite[] }>();
+  for (const r of bw) {
+    const [target, , next, ver, key] = r;
+    const at = known.get(target);
+    if (key !== undefined && next === undefined && at !== undefined) {
+      // Its snapshots were skipped, but an observer may have attached since.
+      if (sc._inst && needsSnapshot(sc._inst, target as DraftStoreTarget<any>)) {
+        r[1] = at.w.length ? patchKeys(at.d, at.w) : at.d;
+        r[2] = at.d = patchKeys(r[1] as object, [key]);
+        at.w = [];
+      } else at.w.push(key);
+    } else if (ver < 0) known.set(target, { d: next, w: [] });
+    emitCapturedWrite(mux, ...r);
+  }
 }
 
 function finishSettleAtom(atom: AtomNode<any>): void {

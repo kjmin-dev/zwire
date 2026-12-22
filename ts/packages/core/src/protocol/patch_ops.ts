@@ -8,7 +8,9 @@ import {
   isLiftedSignal,
   resolveDepNode,
   writeSignalBase,
+  type DraftStoreTarget,
   type LiftedWritableSignal,
+  type StoreKeyWrite,
 } from '../core/internal.ts';
 import type { Unsubscribe, WritableSignal } from '../core/types.ts';
 import type { StatePatch } from './index.ts';
@@ -28,15 +30,42 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-export function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
+interface KeyIndex {
+  readonly keys: WeakMap<object, string>;
+  /** Keyed lenses by the root they project. */
+  readonly roots: Map<object, { key: string; sig: LiftedWritableSignal<any> }[]>;
+  add(key: string, sig: WritableSignal<any>): void;
+}
+
+function keyIndex(sc: ScopeImpl): KeyIndex | undefined {
   const keyed = sc._keyed;
-  if (!keyed) return undefined;
-  let reverse = keyed.reverse;
-  if (!reverse) {
-    reverse = keyed.reverse = new WeakMap();
-    for (const [key, signal] of keyed) reverse.set(signal, key);
-  }
-  return reverse.get(target);
+  if (!keyed || keyed.reverse) return keyed?.reverse as KeyIndex | undefined;
+  const keys: KeyIndex['keys'] = new WeakMap();
+  const roots: KeyIndex['roots'] = new Map();
+  const put = (key: string, sig: WritableSignal<any>): void => {
+    keys.set(sig, key);
+    if (sig instanceof AtomNode || isDraftStoreTarget(sig) || !isLiftedSignal(sig)) return;
+    const root = sig._rootSignal();
+    const list = roots.get(root);
+    if (list) list.push({ key, sig });
+    else roots.set(root, [{ key, sig }]);
+  };
+  for (const [key, sig] of keyed) put(key, sig);
+  const index: KeyIndex = {
+    keys,
+    roots,
+    add(key, sig) {
+      // The signal that had the key loses it: start over.
+      if (keyed.has(key)) keyed.reverse = undefined;
+      else put(key, sig);
+    },
+  };
+  keyed.reverse = index;
+  return index;
+}
+
+export function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
+  return keyIndex(sc)?.keys.get(target);
 }
 
 /** Returns `base` with the fields of an `op: 'fields'` patch applied. */
@@ -62,55 +91,50 @@ export function enqueueSetOrDelete(
   }
 }
 
+/** Queues what a store write changed. False if that is nothing a peer can see. */
 export function enqueueStoreDiff(
   pending: Map<string, PendingOp>,
   key: string,
   prevBase: unknown,
-  nextBase: unknown,
+  readNext: () => unknown,
+  kw?: StoreKeyWrite,
 ): boolean {
-  if (!isPlainRecord(prevBase) || !isPlainRecord(nextBase)) {
-    enqueueSetOrDelete(pending, key, nextBase);
+  /** Undefined for a deleted field. */
+  const changed: [string, unknown][] = [];
+  const compare = (k: string, had: boolean, prev: unknown, next: unknown): void => {
+    if (next === undefined ? had : !had || !Object.is(prev, next)) changed.push([k, next]);
+  };
+  if (kw?.plain) {
+    if (typeof kw.k === 'string') compare(kw.k, kw.had, kw.prev, kw.next);
+  } else {
+    const next = readNext();
+    if (!isPlainRecord(prevBase) || !isPlainRecord(next)) {
+      enqueueSetOrDelete(pending, key, next);
+      return true;
+    }
+    for (const k of Object.keys(next)) compare(k, Object.hasOwn(prevBase, k), prevBase[k], next[k]);
+    for (const k of Object.keys(prevBase))
+      if (!Object.hasOwn(next, k)) changed.push([k, undefined]);
+  }
+  if (changed.length === 0) return false;
+
+  let op = pending.get(key);
+  if (op === undefined) {
+    pending.set(key, (op = { kind: 'fields', fields: new Map(), deletes: new Set() }));
+  } else if (op.kind !== 'fields') {
+    // If a full set or delete was already queued in this batch, keep a full set with latest snapshot.
+    pending.set(key, { kind: 'set', value: readNext() });
     return true;
   }
-
-  const prevKeys = Object.keys(prevBase);
-  const nextKeys = Object.keys(nextBase);
-  const changed = new Map<string, unknown>();
-  const deleted = new Set<string>();
-
-  for (let i = 0; i < nextKeys.length; i++) {
-    const k = nextKeys[i]!;
-    const nv = nextBase[k];
-    if (nv === undefined) {
-      if (Object.hasOwn(prevBase, k)) deleted.add(k);
-    } else if (!Object.hasOwn(prevBase, k) || !Object.is(prevBase[k], nv)) {
-      changed.set(k, nv);
+  for (const [k, v] of changed) {
+    if (v === undefined) {
+      op.fields.delete(k);
+      op.deletes.add(k);
+    } else {
+      op.deletes.delete(k);
+      op.fields.set(k, v);
     }
   }
-  for (let i = 0; i < prevKeys.length; i++) {
-    const k = prevKeys[i]!;
-    if (!Object.hasOwn(nextBase, k)) deleted.add(k);
-  }
-  if (changed.size === 0 && deleted.size === 0) return false;
-
-  const existing = pending.get(key);
-  if (existing === undefined) {
-    pending.set(key, { kind: 'fields', fields: changed, deletes: deleted });
-    return true;
-  }
-  if (existing.kind === 'fields') {
-    for (const [fk, fv] of changed) {
-      existing.deletes.delete(fk);
-      existing.fields.set(fk, fv);
-    }
-    for (const dk of deleted) {
-      existing.fields.delete(dk);
-      existing.deletes.add(dk);
-    }
-    return true;
-  }
-  // If a full set or delete was already queued in this batch, keep a full set with latest snapshot.
-  pending.set(key, { kind: 'set', value: nextBase });
   return true;
 }
 
@@ -258,30 +282,37 @@ export function trackLocalWrites(
     const value = sig._readFromRoot!(nextBase);
     if (!Object.is(sig._readFromRoot!(prevBase), value)) enqueue(key, value);
   };
-  const onWrite = (target: object, prev: unknown, next: unknown, fields: boolean): void => {
+  const onWrite = (
+    target: object,
+    prev: unknown,
+    next: unknown,
+    fields: boolean,
+    kw?: StoreKeyWrite,
+  ): void => {
     if (!isLocal()) return;
+    const readNext = (): unknown =>
+      next === undefined && kw ? (target as DraftStoreTarget)._draftRead('committed') : next;
     const key = byTarget.get(target) ?? findSignalKey(sc, target);
     if (key !== undefined) {
       if (!fields) {
-        enqueue(key, next);
+        enqueue(key, readNext());
       } else if (isSynced(key)) {
         clearTombstone(sc, key);
-        if (enqueueStoreDiff(pending, key, prev, next)) schedule();
+        if (enqueueStoreDiff(pending, key, prev, readNext, kw)) schedule();
       }
     }
     const derived = byRoot.get(target);
     if (derived) for (const e of derived) enqueueDerived(e.key, e.sig, prev, next);
-    if (!sc._keyed) return;
-    for (const [k, sig] of sc._keyed) {
-      if (sig instanceof AtomNode || isDraftStoreTarget(sig) || byKey.has(k)) continue;
-      if (isLiftedSignal(sig) && sig._rootSignal() === target) enqueueDerived(k, sig, prev, next);
-    }
+    const keyed = keyIndex(sc)?.roots.get(target);
+    if (keyed)
+      for (const e of keyed) if (!byKey.has(e.key)) enqueueDerived(e.key, e.sig, prev, next);
   };
   return {
     resolve: (key) => byKey.get(key) ?? sc._keyed?.get(key),
     stop: registerInstrumentation(sc, {
       onWrite: (t, p, n) => onWrite(t, p, n, false),
-      onStoreWrite: (t, p, n) => onWrite(t, p, n, useFieldDeltas()),
+      onStoreWrite: (t, p, n, kw) => onWrite(t, p, n, useFieldDeltas(), kw),
+      needsSnapshot: (t) => byRoot.has(t) || keyIndex(sc)?.roots.has(t) === true,
     }),
   };
 }

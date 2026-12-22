@@ -85,6 +85,20 @@ export interface DraftInterceptor {
   writeKey(store: DraftStoreTarget, key: string | symbol, val: unknown, isDel?: boolean): void;
 }
 
+/** A committed write to one key of a store. */
+export interface StoreKeyWrite {
+  readonly k: string | symbol;
+  readonly had: boolean;
+  readonly prev: unknown;
+  /** False if the key was deleted. */
+  readonly has: boolean;
+  readonly next: unknown;
+  /** The store held a plain record, so the rest of it did not change. */
+  readonly plain: boolean;
+  /** Whether the store took a snapshot before the write. */
+  readonly snaps: boolean;
+}
+
 export interface ScopeInstrumentation {
   onCreate?: (node: DepNode, label?: string) => void;
   onWrite?: (
@@ -98,7 +112,15 @@ export interface ScopeInstrumentation {
     layerId: number,
     target?: AtomNode<any>,
   ) => void;
-  onStoreWrite?: (store: DraftStoreTarget<any>, prevBase: unknown, nextBase: unknown) => void;
+  /** A write with a `key` has no snapshots of the store unless an observer needs them. */
+  onStoreWrite?: (
+    store: DraftStoreTarget<any>,
+    prevBase: unknown,
+    nextBase: unknown,
+    key?: StoreKeyWrite,
+  ) => void;
+  /** Asked before a write to one key, as a snapshot costs a copy of the store. Default: true. */
+  needsSnapshot?: (store: DraftStoreTarget<any>) => boolean;
   onCompute?: (comp: ComputedNode<any>, changed: boolean, durationMs: number) => void;
   onFlush?: (effectCount: number) => void;
   onError?: (err: unknown, source: 'compute' | 'effect' | 'flushHook') => void;
@@ -577,8 +599,8 @@ export function registerScopeCleanup(sc: ScopeImpl, fn: CleanupFn): Unsubscribe 
 export function registerScopeKey(sc: ScopeImpl, key: string, signal: WritableSignal<any>): void {
   if (sc._disposed) return;
   const keyed: KeyedSignals = (sc._keyed ??= new Map());
+  keyed.reverse?.add(key, signal);
   keyed.set(key, signal);
-  keyed.reverse = undefined;
 }
 
 /** Ends a subscription, or an `own()` cleanup, which has no link. */
@@ -793,7 +815,8 @@ export function resolveDepNode(sig: unknown): DepNode | undefined {
 }
 
 interface KeyedSignals extends Map<string, WritableSignal<any>> {
-  reverse?: WeakMap<object, string>;
+  /** Index kept by the protocol module, told of a key before it is set. */
+  reverse?: { add(key: string, signal: WritableSignal<any>): void };
 }
 
 export class ScopeImpl implements ReactiveScope {
