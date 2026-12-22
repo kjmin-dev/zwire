@@ -630,6 +630,10 @@ impl DraftOverlay {
         Ok(val)
     }
 
+    fn take_staged(&self, id: NodeId) -> Option<AnyVal> {
+        self.state.borrow_mut().writes.remove(&id)
+    }
+
     fn write_atom_raw(&self, id: NodeId, next: AnyVal) -> Result<(), DraftError> {
         let mut st = self.state.borrow_mut();
         if st.closed {
@@ -724,6 +728,10 @@ impl DraftInterceptor for RcDraftInterceptor {
             .computed_memo
             .insert(id, Rc::clone(&val));
         Ok(val)
+    }
+
+    fn take_staged(&self, id: NodeId) -> Option<AnyVal> {
+        self.0.take_staged(id)
     }
 
     fn retain(&self, id: NodeId, guard: &dyn Fn() -> Rc<dyn Any>) {

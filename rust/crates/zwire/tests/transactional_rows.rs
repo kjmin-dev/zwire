@@ -1,7 +1,10 @@
 //! What reading inside a settlement costs, and edits after the scope is gone.
 #![cfg(feature = "sync")]
 
+use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::panic::catch_unwind;
 use std::sync::{Arc, Mutex};
 
 use zwire::prelude::*;
@@ -131,4 +134,60 @@ fn edits_still_reach_listeners_after_the_scope_is_disposed() {
     sync_rows.edit(|e| e.upsert((1, 1)));
     let change = CollectionChange::Upsert((1, 1));
     assert_eq!(*seen.lock().unwrap(), [change.clone(), change]);
+}
+
+/// A draft changes its staged rows in place. Readers must not notice, whatever they hold on to.
+#[test]
+fn edits_in_one_draft_build_on_each_other() {
+    let scope = Scope::new();
+    let rows = TransactionalCollection::new(&scope, |r: &(u32, i64)| r.0, |a, b| a.1.cmp(&b.1));
+    rows.edit(|e| (0..5).for_each(|id| e.upsert((id, 0))));
+    let top = rows.top_k_signal(100);
+    let mut model: BTreeMap<u32, i64> = (0..5).map(|id| (id, 0)).collect();
+    let mut draft = Draft::new(&scope);
+    let mut held = Vec::new();
+    draft
+        .run(|| {
+            for i in 0..60u32 {
+                let (id, score) = (i * 7 % 11, i64::from(i));
+                match i % 5 {
+                    0..=2 => {
+                        rows.edit(|e| e.upsert((id, score)));
+                        model.insert(id, score);
+                    }
+                    3 => {
+                        rows.edit(|e| {
+                            assert_eq!(e.delete(&id).map(|r| r.1), model.remove(&id));
+                        });
+                    }
+                    _ if i == 29 => {
+                        rows.clear();
+                        model.clear();
+                    }
+                    _ => {
+                        // Nothing of an edit that fails is kept.
+                        let failed = catch_unwind(AssertUnwindSafe(|| {
+                            rows.edit(|e| {
+                                e.upsert((99, 99));
+                                panic!("edit");
+                            });
+                        }));
+                        assert!(failed.is_err());
+                    }
+                }
+                let mut expected: Vec<_> = model.iter().map(|(&id, &score)| (id, score)).collect();
+                expected.sort_by_key(|&(id, score)| (score, id));
+                assert_eq!(scope.get(top), expected);
+                assert_eq!(rows.get(&id), model.get(&id).map(|&score| (id, score)));
+                held.push((scope.get_rc(top), expected));
+            }
+        })
+        .unwrap();
+    for (seen, expected) in &held {
+        assert_eq!(&**seen, expected);
+    }
+    assert_eq!(rows.len(), 5, "the draft is still open");
+    draft.commit_verified().unwrap();
+    let expected = &held.last().unwrap().1;
+    assert_eq!(&scope.get(top), expected);
 }

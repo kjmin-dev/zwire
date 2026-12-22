@@ -8,8 +8,8 @@ use core::fmt;
 
 use zwire_collections::Collection;
 use zwire_core::internal::{
-    CallbackPanics, alloc_token, change_origin, get_committed_val, has_active_draft, has_atom_ext,
-    is_capturing_writes, retain_in_draft, set_draft_commit,
+    CallbackPanics, alloc_token, change_in_draft, change_origin, get_committed_val,
+    has_active_draft, has_atom_ext, is_capturing_writes, retain_in_draft, set_draft_commit,
 };
 use zwire_core::{Atom, CleanupFn, Computed, Scope};
 use zwire_tx::{OptimisticLayer, on_settled};
@@ -554,22 +554,28 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
                 }
             }),
         );
-        self.scope.update(shared.overlay.handle(), |state| {
+        let atom = shared.overlay.handle();
+        let own = self.scope.try_with(atom, |state| {
             let mut own = Rows::default();
             edit(&mut RowEdit {
                 lookup: &|id| shared.row(state, id),
                 rows: &mut own,
                 get_id: &*shared.get_id,
             });
-            let mut next = state.clone();
-            drop(next.rows.apply(own.clone()));
-            let staged = next.staged.get_or_insert_with(|| StagedRows {
+            own
+        });
+        let Ok(own) = own else {
+            return;
+        };
+        let both = (own.clone(), own);
+        let displaced = change_in_draft(&self.scope, atom.id(), |state: &mut LocalState<T, K>| {
+            let staged = state.staged.get_or_insert_with(|| StagedRows {
                 rows: Rows::default(),
                 shared: Rc::clone(shared),
             });
-            drop(staged.rows.apply(own));
-            next
+            (state.rows.apply(both.0), staged.rows.apply(both.1))
         });
+        drop(displaced);
     }
 
     /// Records a replayable row mutation on an existing optimistic layer.
