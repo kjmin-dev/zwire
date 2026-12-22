@@ -37,10 +37,9 @@ const F_CHECK_MASK = F_UNWATCHED | F_PULL_MASK;
 const F_STALE = F_DIRTY | F_RETRY;
 const F_ATOM_EXT = F_IS_ATOM | F_EXTERNAL;
 
-/** Held in `_val` while F_ERROR is set, so the last good value and version survive the failure. */
+/** Held in `_rv` while F_ERROR is set; `_val` stays the last good value and `n` its version. */
 interface Failure {
   e: unknown;
-  v: any;
   n: number;
 }
 
@@ -150,18 +149,22 @@ function cleanupStaleLinks(node: ComputedNode<any>): unknown {
 function fail(node: ComputedNode<any>, scope: ScopeImpl, err: any, retry: number): void {
   cleanupStaleLinks(node);
   node._r = undefined;
-  node._val = { e: err, v: node._val, n: node._version } satisfies Failure;
+  node._rv = { e: err, n: node._version } satisfies Failure;
   // Good versions count up from 0, so a negated evaluation id never collides with one.
   node._version = -node._c;
   const f = node.flags;
   node.flags =
-    (f & ~(F_STALE | F_HAS_VALUE)) |
+    (f & ~F_STALE) |
     F_ERROR |
     (retry | (f & F_TAINTED) || isNotReady(err) || typeof err?.then === 'function' ? F_STALE : 0);
-  safeOnError(scope, err, (f & F_USER_EFFECT) !== 0 ? 'effect' : 'compute', true);
+  // Rethrown from a failed dependency, which has reported it already.
+  for (let l = node._deps; l !== undefined; l = l.n) {
+    if ((l.d.flags & F_ERROR) !== 0 && (l.d as ComputedNode<any>)._rv.e === err) return;
+  }
+  safeOnError(scope, err, (f & F_USER_EFFECT) !== 0 ? 'effect' : 'compute');
 }
 
-/** Restores the last good value before a re-run. True if the node already failed in this pull. */
+/** Restores the last good version before a re-run. True if the node already failed in this pull. */
 function thaw(node: ComputedNode<any>, scope: ScopeImpl): boolean {
   const f = node.flags;
   if ((f & F_RECURSED_CHECK) !== 0) {
@@ -170,9 +173,8 @@ function thaw(node: ComputedNode<any>, scope: ScopeImpl): boolean {
     throw new Error('Cycle');
   }
   if ((f & F_RETRY) !== 0 && node._c > scope._ep) return true;
-  const box = node._val as Failure;
-  node._val = box.v;
-  node._version = box.n;
+  node._version = (node._rv as Failure).n;
+  node._rv = 0;
   return false;
 }
 
@@ -363,7 +365,8 @@ export class ComputedNode<T = any> extends BaseNode<T> implements Computed<T> {
   declare _u: Link | undefined;
   declare _c: number;
   declare _r: DepNode | undefined;
-  declare _rv: number;
+  /** Version of `_r`, or the Failure. */
+  declare _rv: any;
 
   constructor(scope: ScopeImpl, fn: (prev?: T) => T, options?: ComputedOptions<T>) {
     super(scope, F_COMP_INIT, undefined as unknown as T, options);
@@ -396,7 +399,9 @@ export class ComputedNode<T = any> extends BaseNode<T> implements Computed<T> {
         sub.flags |= (this.flags & F_RETRY) << 1; // F_TAINTED
         linkDep(this, sub);
       }
-      throw (this._val as Failure).e;
+      const err = (this._rv as Failure).e;
+      if (sub === undefined && scope._batchDepth > 0) scope._lastComputeErr = err;
+      throw err;
     }
   }
 

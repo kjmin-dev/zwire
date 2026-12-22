@@ -12,8 +12,8 @@ use zwire_core::internal::{
 use zwire_core::{Atom, CleanupFn, Computed, NodeId, Scope};
 
 use crate::CollectionChange;
+use crate::change_feed::{ChangeFeed, LOCAL};
 
-type PureChangeListener<T, K> = (u64, Rc<dyn Fn(&[CollectionChange<T, K>])>);
 type BoxedIdFn<T, K> = Box<dyn Fn(&T) -> K>;
 
 struct WatchedTopK {
@@ -46,7 +46,7 @@ where
     views: Rc<RefCell<Vec<WatchedTopK>>>,
     cached_top_k: RefCell<BTreeMap<usize, Computed<Vec<T>>>>,
     revision: Cell<Option<Atom<u64>>>,
-    change_listeners: Rc<RefCell<Vec<PureChangeListener<T, K>>>>,
+    feed: Rc<ChangeFeed<CollectionChange<T, K>>>,
     flush_token: u64,
     flush_scheduled: Rc<Cell<bool>>,
 }
@@ -127,7 +127,7 @@ where
             views: Rc::new(RefCell::new(Vec::new())),
             cached_top_k: RefCell::new(BTreeMap::new()),
             revision: Cell::new(None),
-            change_listeners: Rc::new(RefCell::new(Vec::new())),
+            feed: ChangeFeed::new(),
             flush_token,
             flush_scheduled: Rc::new(Cell::new(false)),
         }
@@ -149,37 +149,24 @@ where
         }
     }
 
-    fn emit_changes(&self, changes: &[CollectionChange<T, K>]) {
-        if changes.is_empty() {
-            return;
-        }
-        let listeners: Vec<_> = {
-            let list = self.change_listeners.borrow();
-            if list.is_empty() {
-                return;
-            }
-            list.iter().map(|(_, cb)| Rc::clone(cb)).collect()
-        };
-        for cb in listeners {
-            cb(changes);
-        }
+    /// Notifies signals, then delivers the changes queued at the commit point.
+    fn publish(&self) {
+        self.feed.deliver_after(|| {
+            self.notify_top_k();
+            self.bump_revision();
+        });
     }
 
     /// Subscribes to local row mutations (`Upsert`, `Delete`, `Clear`).
+    ///
+    /// Every listener sees changes in commit order: a write made while a change is being
+    /// delivered is queued behind it. A panicking listener does not stop the others.
     pub fn subscribe_changes(
         &self,
         listener: impl Fn(&[CollectionChange<T, K>]) + 'static,
     ) -> CleanupFn {
         let token = alloc_token(&self.scope);
-        self.change_listeners
-            .borrow_mut()
-            .push((token, Rc::new(listener)));
-        let weak = Rc::downgrade(&self.change_listeners);
-        Box::new(move || {
-            if let Some(list) = weak.upgrade() {
-                list.borrow_mut().retain(|(id, _)| *id != token);
-            }
-        })
+        self.feed.subscribe(token, LOCAL, Rc::new(listener))
     }
 
     /// Total number of stored items (including items excluded by the filter).
@@ -226,14 +213,14 @@ where
 
     /// Inserts or replaces an item and incrementally updates any affected watched Top-K signals.
     pub fn upsert(&self, item: T) {
-        let track = !self.change_listeners.borrow().is_empty();
-        let change = track.then(|| CollectionChange::Upsert(item.clone()));
-        self.inner.borrow_mut().upsert(item);
-        self.notify_top_k();
-        self.bump_revision();
-        if let Some(c) = change {
-            self.emit_changes(&[c]);
-        }
+        let change = self
+            .feed
+            .is_active()
+            .then(|| CollectionChange::Upsert(item.clone()));
+        let displaced = self.inner.borrow_mut().replace(item);
+        self.feed.push(change.into_iter().collect());
+        drop(displaced);
+        self.publish();
     }
 
     /// Updates an existing row by key, migrating keys when the returned item has a new ID.
@@ -243,24 +230,21 @@ where
         };
         let next = f(&prev);
         let next_id = (self.id)(&next);
-        let track = !self.change_listeners.borrow().is_empty();
         let mut changes = Vec::new();
-        {
-            let mut col = self.inner.borrow_mut();
+        if self.feed.is_active() {
             if &next_id != id {
-                drop(col.delete(id));
-                if track {
-                    changes.push(CollectionChange::Delete(id.clone()));
-                }
+                changes.push(CollectionChange::Delete(id.clone()));
             }
-            if track {
-                changes.push(CollectionChange::Upsert(next.clone()));
-            }
-            col.upsert(next);
+            changes.push(CollectionChange::Upsert(next.clone()));
         }
-        self.notify_top_k();
-        self.bump_revision();
-        self.emit_changes(&changes);
+        let displaced = {
+            let mut col = self.inner.borrow_mut();
+            let migrated = if &next_id == id { None } else { col.delete(id) };
+            (migrated, col.replace(next))
+        };
+        self.feed.push(changes);
+        drop(displaced);
+        self.publish();
         true
     }
 
@@ -269,55 +253,45 @@ where
     where
         I: IntoIterator<Item = T>,
     {
-        let track = !self.change_listeners.borrow().is_empty();
-        if track {
-            let batch: Vec<T> = items.into_iter().collect();
-            if batch.is_empty() {
-                return;
-            }
-            let changes: Vec<_> = batch
-                .iter()
-                .cloned()
-                .map(CollectionChange::Upsert)
-                .collect();
-            self.inner.borrow_mut().upsert_many(batch);
-            self.notify_top_k();
-            self.bump_revision();
-            self.emit_changes(&changes);
-        } else {
-            self.inner.borrow_mut().upsert_many(items);
-            self.notify_top_k();
-            self.bump_revision();
+        let batch: Vec<T> = items.into_iter().collect();
+        if batch.is_empty() {
+            return;
         }
+        let mut changes = Vec::new();
+        if self.feed.is_active() {
+            changes.extend(batch.iter().cloned().map(CollectionChange::Upsert));
+        }
+        let displaced = self.inner.borrow_mut().replace_many(batch);
+        self.feed.push(changes);
+        drop(displaced);
+        self.publish();
     }
 
     /// Deletes an item by key, returning the owned value if present.
     pub fn delete(&self, id: &K) -> Option<T> {
         let removed = self.inner.borrow_mut().delete(id)?;
-        self.notify_top_k();
-        self.bump_revision();
-        if !self.change_listeners.borrow().is_empty() {
-            self.emit_changes(&[CollectionChange::Delete(id.clone())]);
+        if self.feed.is_active() {
+            self.feed
+                .push(alloc::vec![CollectionChange::Delete(id.clone())]);
         }
+        self.publish();
         Some(removed)
     }
 
     /// Removes all items from the collection.
     pub fn clear(&self) {
-        let changed = {
+        let removed = {
             let mut col = self.inner.borrow_mut();
             if col.is_empty() {
-                false
-            } else {
-                col.clear();
-                true
+                return;
             }
+            col.take_all()
         };
-        if changed {
-            self.notify_top_k();
-            self.bump_revision();
-            self.emit_changes(&[CollectionChange::Clear]);
+        if self.feed.is_active() {
+            self.feed.push(alloc::vec![CollectionChange::Clear]);
         }
+        drop(removed);
+        self.publish();
     }
 
     /// Reactive sorted window signal `[offset, offset + limit)`.
@@ -663,6 +637,8 @@ where
 }
 
 #[cfg(feature = "protocol")]
+use crate::change_feed::origin_of;
+#[cfg(feature = "protocol")]
 impl<T, K, S, IdFn, SkFn, Flt> zwire_protocol::CollectionBridgeTarget
     for PureReactiveCollection<T, K, S, IdFn, SkFn, Flt>
 where
@@ -677,7 +653,7 @@ where
         &self,
         patch: &zwire_protocol::CollectionPatch,
     ) -> Result<(), zwire_protocol::WireError> {
-        match patch.op {
+        self.feed.with_origin(origin_of(self), || match patch.op {
             zwire_protocol::CollectionPatchOp::Upsert => {
                 let wire = patch
                     .item
@@ -699,7 +675,7 @@ where
                 self.clear();
                 Ok(())
             }
-        }
+        })
     }
 
     fn subscribe_changes(
@@ -707,22 +683,29 @@ where
         listener: Rc<dyn Fn(&[zwire_protocol::CollectionWireDelta])>,
     ) -> CleanupFn {
         let get_id = Rc::clone(&self.id);
-        Self::subscribe_changes(self, move |changes| {
-            let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
-                .iter()
-                .map(|c| match c {
-                    CollectionChange::Upsert(item) => zwire_protocol::CollectionWireDelta::Upsert {
-                        id: get_id(item).to_wire(),
-                        item: item.to_wire(),
-                    },
-                    CollectionChange::Delete(id) => {
-                        zwire_protocol::CollectionWireDelta::Delete(id.to_wire())
-                    }
-                    CollectionChange::Clear => zwire_protocol::CollectionWireDelta::Clear,
-                })
-                .collect();
-            listener(&wire_deltas);
-        })
+        let token = alloc_token(&self.scope);
+        self.feed.subscribe(
+            token,
+            origin_of(self),
+            Rc::new(move |changes: &[CollectionChange<T, K>]| {
+                let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
+                    .iter()
+                    .map(|c| match c {
+                        CollectionChange::Upsert(item) => {
+                            zwire_protocol::CollectionWireDelta::Upsert {
+                                id: get_id(item).to_wire(),
+                                item: item.to_wire(),
+                            }
+                        }
+                        CollectionChange::Delete(id) => {
+                            zwire_protocol::CollectionWireDelta::Delete(id.to_wire())
+                        }
+                        CollectionChange::Clear => zwire_protocol::CollectionWireDelta::Clear,
+                    })
+                    .collect();
+                listener(&wire_deltas);
+            }),
+        )
     }
 
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
@@ -740,8 +723,10 @@ where
         for row in rows {
             items.push(T::from_wire(row)?);
         }
-        self.clear();
-        self.upsert_many(items);
+        self.feed.with_origin(origin_of(self), || {
+            self.clear();
+            self.upsert_many(items);
+        });
         Ok(())
     }
 }

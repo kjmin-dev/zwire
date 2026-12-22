@@ -227,13 +227,13 @@ fn replace_entry_value_parts<T, K>(
     next_rev: &mut u64,
     slot: u32,
     value: T,
-) {
+) -> T {
     let rev = next_nonzero_rev(next_rev);
     let entry = entries[slot as usize]
         .as_mut()
         .expect("replacing live slot");
-    entry.value = value;
     entry.rev = rev;
+    core::mem::replace(&mut entry.value, value)
 }
 
 impl<T> TopKWatch<T> {
@@ -491,6 +491,14 @@ where
     /// Inserts or replaces an item by its extracted key, incrementally updating the sorted index
     /// and marking only Top-K views whose boundary could be affected.
     pub fn upsert(&mut self, item: T) {
+        drop(self.replace(item));
+    }
+
+    /// Like [`Self::upsert`], but hands back the item it displaced.
+    ///
+    /// Lets a caller that guards the collection run the displaced item's destructor after
+    /// releasing the guard.
+    pub fn replace(&mut self, item: T) -> Option<T> {
         let id = (self.get_id)(&item);
         if let Some(&slot) = self.by_id.get(&id) {
             let old_in = {
@@ -507,14 +515,15 @@ where
                 self.mark_views_before(slot, true);
             }
 
+            let displaced;
             if old_in && new_in {
                 if order == Ordering::Equal {
-                    self.replace_entry_value(slot, item);
+                    displaced = self.replace_entry_value(slot, item);
                 } else {
                     let old_idx = self.index_item(slot);
                     let bi = self.find_block(old_idx);
                     let old_pos = self.lower_bound(&self.blocks[bi], old_idx);
-                    self.replace_entry_value(slot, item);
+                    displaced = self.replace_entry_value(slot, item);
                     let new_idx = self.index_item(slot);
                     let fits_left = bi == 0
                         || self.cmp_index_items(
@@ -542,20 +551,20 @@ where
             } else if old_in {
                 let old_idx = self.index_item(slot);
                 self.index_remove(old_idx);
-                self.replace_entry_value(slot, item);
+                displaced = self.replace_entry_value(slot, item);
             } else if new_in {
-                self.replace_entry_value(slot, item);
+                displaced = self.replace_entry_value(slot, item);
                 let new_idx = self.index_item(slot);
                 self.index_insert(new_idx);
             } else {
-                self.replace_entry_value(slot, item);
+                displaced = self.replace_entry_value(slot, item);
             }
 
             self.version += 1;
             if new_in {
                 self.mark_views_after(slot, true);
             }
-            return;
+            return Some(displaced);
         }
 
         let new_in = self.filter.matches(&item);
@@ -569,6 +578,7 @@ where
         if new_in {
             self.mark_views_after(slot, true);
         }
+        None
     }
 
     /// Inserts or replaces a batch of items. Uses fast bulk sorting when inserting into an empty
@@ -577,12 +587,29 @@ where
     where
         I: IntoIterator<Item = T>,
     {
+        self.upsert_batch(items, &mut drop);
+    }
+
+    /// Like [`Self::upsert_many`], but hands back every item it displaced.
+    pub fn replace_many<I>(&mut self, items: I) -> Vec<T>
+    where
+        I: IntoIterator<Item = T>,
+    {
+        let mut displaced = Vec::new();
+        self.upsert_batch(items, &mut |item| displaced.push(item));
+        displaced
+    }
+
+    fn upsert_batch<I>(&mut self, items: I, displaced: &mut impl FnMut(T))
+    where
+        I: IntoIterator<Item = T>,
+    {
         let mut iter = items.into_iter();
         let Some(first) = iter.next() else {
             return;
         };
         let Some(second) = iter.next() else {
-            self.upsert(first);
+            self.replace(first).into_iter().for_each(displaced);
             return;
         };
 
@@ -597,12 +624,12 @@ where
                 match self.by_id.entry(id) {
                     MapEntry::Occupied(occ) => {
                         let slot = *occ.get();
-                        replace_entry_value_parts(
+                        displaced(replace_entry_value_parts(
                             &mut self.entries,
                             &mut self.next_rev,
                             slot,
                             item,
-                        );
+                        ));
                     }
                     MapEntry::Vacant(vac) => {
                         let key = vac.key().clone();
@@ -660,11 +687,11 @@ where
                 }
                 if old_in && new_in {
                     if order == Ordering::Equal {
-                        self.replace_entry_value(slot, item);
+                        displaced(self.replace_entry_value(slot, item));
                     } else {
                         let old_idx = self.index_item(slot);
                         self.index_remove(old_idx);
-                        self.replace_entry_value(slot, item);
+                        displaced(self.replace_entry_value(slot, item));
                         let new_idx = self.index_item(slot);
                         self.index_insert(new_idx);
                     }
@@ -673,7 +700,7 @@ where
                         let old_idx = self.index_item(slot);
                         self.index_remove(old_idx);
                     }
-                    self.replace_entry_value(slot, item);
+                    displaced(self.replace_entry_value(slot, item));
                     if new_in {
                         let new_idx = self.index_item(slot);
                         self.index_insert(new_idx);
@@ -730,7 +757,7 @@ where
             self.index_remove(old_idx);
         }
         self.by_id.remove(id);
-        self.free_slot(slot);
+        drop(self.free_slot(slot));
 
         let (target_slot, displaced_in) = if let Some(&disp_slot) = self.by_id.get(&next_id) {
             let disp_in = self.filter.matches(&self.entry(disp_slot).value);
@@ -738,7 +765,7 @@ where
                 let disp_idx = self.index_item(disp_slot);
                 self.index_remove(disp_idx);
             }
-            self.replace_entry_value(disp_slot, next);
+            drop(self.replace_entry_value(disp_slot, next));
             if new_in {
                 let new_idx = self.index_item(disp_slot);
                 self.index_insert(new_idx);
@@ -880,6 +907,18 @@ where
         if had_indexed {
             self.mark_all_views_dirty();
         }
+    }
+
+    /// Removes all items like [`Self::clear`] and returns them unordered.
+    ///
+    /// Dropping the iterator drops the items, so a caller that guards the collection can run
+    /// their destructors after releasing the guard.
+    pub fn take_all(&mut self) -> impl Iterator<Item = T> + use<T, K, IdFn, Cmp, Flt, Sk> {
+        let entries = core::mem::take(&mut self.entries);
+        // `clear` returns early when only vacant slots are left.
+        self.free_slots.clear();
+        self.clear();
+        entries.into_iter().flatten().map(|e| e.value)
     }
 
     /// Borrows a sorted window, skipping entire index blocks before the offset.
@@ -1178,8 +1217,8 @@ where
         )
     }
 
-    fn replace_entry_value(&mut self, slot: u32, value: T) {
-        replace_entry_value_parts(&mut self.entries, &mut self.next_rev, slot, value);
+    fn replace_entry_value(&mut self, slot: u32, value: T) -> T {
+        replace_entry_value_parts(&mut self.entries, &mut self.next_rev, slot, value)
     }
 
     fn free_slot(&mut self, slot: u32) -> Option<Entry<T, K>> {

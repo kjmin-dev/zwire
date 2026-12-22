@@ -51,10 +51,7 @@ function createSplitEffect<T>(
   let prevVal: T | undefined;
   let caughtCompute = false;
   const runApply = (val: T): void => {
-    if (caughtCompute) {
-      caughtCompute = false;
-      return;
-    }
+    if (caughtCompute) return;
     cleanOwner(owner);
     if (owner.disposed) return;
     const prev = prevVal;
@@ -64,6 +61,7 @@ function createSplitEffect<T>(
   const comp = new ComputedNode<T>(
     scope,
     (prev) => {
+      caughtCompute = false;
       try {
         return compute(prev);
       } catch (err) {

@@ -414,12 +414,9 @@ export function safeOnError(
   scope: ScopeImpl,
   err: unknown,
   source: 'compute' | 'effect' | 'flushHook',
-  fromUpdate?: boolean,
 ): void {
   const onError = scope._inst?.onError;
-  // A consumer rethrowing an upstream error within one flush is the same failure.
-  if (onError === undefined || scope._lastComputeErr === err || isNotReady(err)) return;
-  if (fromUpdate && scope._batchDepth > 0) scope._lastComputeErr = err;
+  if (onError === undefined || isNotReady(err)) return;
   try {
     onError(err, source);
   } catch {
@@ -429,8 +426,9 @@ export function safeOnError(
 
 function reportDrainErr(scope: ScopeImpl, err: unknown): void {
   const isHook = scope._lastHookErr === err;
-  if (isHook) scope._lastHookErr = NO_ERR;
-  safeOnError(scope, err, isHook ? 'flushHook' : 'effect');
+  // Computeds report their own failures, before the error reaches a subscriber.
+  if (scope._lastComputeErr !== err) safeOnError(scope, err, isHook ? 'flushHook' : 'effect');
+  scope._lastComputeErr = scope._lastHookErr = NO_ERR;
 }
 
 function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
@@ -450,6 +448,7 @@ function flushScopeNow(scope: ScopeImpl): void {
   scope._batchDepth++;
   const prevSub = scope._sub;
   scope._sub = undefined;
+  scope._lastComputeErr = NO_ERR;
   let count = 0;
   try {
     count = _flushFast(scope);
@@ -457,7 +456,6 @@ function flushScopeNow(scope: ScopeImpl): void {
     count += _drainErr(scope, err);
     throw err;
   } finally {
-    if (scope._batchDepth === 1) scope._lastComputeErr = scope._lastHookErr = NO_ERR;
     scope._sub = prevSub;
     scope._batchDepth--;
     const inst = scope._inst;

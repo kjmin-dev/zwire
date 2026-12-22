@@ -55,4 +55,6 @@ bids.upsert({ id: 99, price: 42, qty: 1 });
 Rust provides both standalone `#![no_std]` data structures (`Collection`, `KeyedCollection` backed by `BTreeSet<(S, K, u32)>`) and scope-integrated reactive wrappers in the `zwire` umbrella crate:
 
 - **`ReactiveCollection` / `PureReactiveCollection`**: Single-threaded `Scope`-bound collections (`PureReactiveCollection` reaches `171.9 ns/op` on 50k upserts + Top-50).
+- **`TransactionalCollection` / `SyncTransactionalCollection`**: Edits made inside an optimistic settlement commit or roll back with it, and an STM `Draft` commits only the rows it edited.
+- **`subscribe_changes(listener)`**: Reports committed row changes in commit order, also across threads and when a listener writes back. On `Sync` collections the thread that is already delivering passes on changes committed meanwhile, so a listener may run on another thread than the writer.
 - **`SyncReactiveCollection` / `SyncPureReactiveCollection`**: Thread-safe `SyncScope`-bound collections (`535.7 ns/op` under 4-thread contention). Mutations run under an `RwLock` and publish versioned immutable snapshots via `sync_publish_external_versioned` after releasing the lock—deadlock-free and monotonic under concurrent writers.
