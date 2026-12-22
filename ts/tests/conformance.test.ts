@@ -13,7 +13,9 @@ import {
 } from '../packages/core/src/collections/index.ts';
 import { decodePatches } from '../packages/core/src/protocol/transports/wire.ts';
 import {
+  ReplayLog,
   createSyncBridge,
+  createWireSession,
   decodeCollectionPatches,
   decodeFrame,
   decodeWireMessage,
@@ -23,6 +25,7 @@ import {
   hydratable,
   hydrate,
   type StatePatch,
+  type WireFrame,
 } from '../packages/core/src/protocol/index.ts';
 
 interface OptimisticOp {
@@ -126,6 +129,7 @@ interface ConformanceSpec {
   invalidStatePatches: string[];
   invalidWireFrames: string[];
   invalidCollectionPatches: string[];
+  wireSessionCases: WireSessionCase[];
   errorRecoveryDiamond: {
     depth: number;
     initial: number;
@@ -146,6 +150,91 @@ interface ConformanceSpec {
     expectedTotalNotifications: number;
     expectedTraceHash: string;
   };
+}
+
+interface WireSessionCase {
+  name: string;
+  role: 'client' | 'server';
+  initial: Record<string, unknown>;
+  sessionId?: string;
+  /** Capacity of the replay log, if there is one. */
+  replayLog?: number;
+  steps: {
+    handshake?: true;
+    resume?: true;
+    write?: { key: string; value: unknown };
+    /** Starts a layer adding to integers and sends `patches` as its transaction. */
+    optimistic?: {
+      add: Record<string, number>;
+      patches: { key: string; value: unknown }[];
+    };
+    deliver?: object;
+    /** `sent` lists the frames since it was last checked. */
+    expect?: {
+      state?: Record<string, unknown>;
+      committed?: Record<string, unknown>;
+      seq?: number;
+      status?: string;
+      sent?: object[];
+    };
+  }[];
+}
+
+function runWireSessionCase(tc: WireSessionCase): void {
+  const scope = createScope();
+  const atoms = new Map(
+    Object.entries(tc.initial).map(([key, value]) => [key, hydratable(key, value, { scope })]),
+  );
+  const id = tc.role === 'client' ? 'cli' : 'srv';
+  const sent: unknown[] = [];
+  let deliver!: (frame: WireFrame) => void;
+  let txSeq = 0;
+  const session = createWireSession(
+    scope,
+    {
+      send: (frame) => void sent.push(JSON.parse(encodeFrame(frame))),
+      subscribe(onFrame) {
+        deliver = onFrame;
+        return () => {};
+      },
+    },
+    {
+      role: tc.role,
+      peerId: id,
+      createTxId: () => `${id}:${++txSeq}`,
+      capabilities: ['ack', 'resume'],
+      autoHandshake: false,
+      ...(tc.sessionId !== undefined ? { sessionId: tc.sessionId } : {}),
+      ...(tc.replayLog !== undefined ? { replayLog: new ReplayLog(tc.replayLog) } : {}),
+    },
+  );
+  tc.steps.forEach((step, i) => {
+    const at = `${tc.name}, step ${i}`;
+    if (step.handshake) session.handshake();
+    if (step.resume) session.resume();
+    if (step.write) atoms.get(step.write.key)!.set(step.write.value);
+    if (step.optimistic) {
+      const layer = createOptimisticLayer(scope);
+      for (const [key, add] of Object.entries(step.optimistic.add)) {
+        layer.update(atoms.get(key)!, (v) => (v as number) + add);
+      }
+      session.sendOptimistic(layer, step.optimistic.patches).ack.catch(() => {});
+    }
+    if (step.deliver) deliver(decodeFrame(JSON.stringify(step.deliver)));
+    const expected = step.expect;
+    if (!expected) return;
+    if (expected.state) {
+      const state = Object.fromEntries([...atoms].map(([key, a]) => [key, a.get()]));
+      assert.deepStrictEqual(state, expected.state, at);
+    }
+    if (expected.committed) {
+      assert.deepStrictEqual({ ...dehydrate(scope) }, expected.committed, at);
+    }
+    if (expected.seq !== undefined) assert.strictEqual(session.lastAppliedSeq, expected.seq, at);
+    if (expected.status) assert.strictEqual(session.state, expected.status, at);
+    if (expected.sent) assert.deepStrictEqual(sent.splice(0), expected.sent, at);
+  });
+  session.dispose();
 }
 
 function modE(x: number, m: number): number {
@@ -448,6 +537,9 @@ export function test20CrossLanguageConformanceSpec(): void {
   for (const bad of spec.invalidWireFrames) {
     assert.throws(() => decodeFrame(bad), `expected invalid v5 WireFrame to be rejected: ${bad}`);
   }
+
+  // v5 session recovery and settlement
+  for (const tc of spec.wireSessionCases) runWireSessionCase(tc);
 
   // v5 Delta & CollectionPatch canonical round-trip & negative validation
   {

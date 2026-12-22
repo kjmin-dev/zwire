@@ -355,6 +355,7 @@
         "v5WireFixtures",
         "invalidStatePatches",
         "invalidWireFrames",
+        "wireSessionCases",
         "errorRecoveryDiamond",
         "differentialFuzz"
       ],
@@ -530,6 +531,62 @@
         "invalidWireFrames": {
           "type": "array",
           "items": { "type": "string" }
+        },
+        "wireSessionCases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "role", "initial", "steps"],
+            "properties": {
+              "name": { "type": "string" },
+              "role": { "enum": ["client", "server"] },
+              "initial": { "$ref": "#/$defs/HydratedState" },
+              "sessionId": { "type": "string", "minLength": 1 },
+              "replayLog": { "type": "integer", "minimum": 1 },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "maxProperties": 1,
+                  "properties": {
+                    "handshake": { "const": true },
+                    "resume": { "const": true },
+                    "write": {
+                      "type": "object", "required": ["key", "value"], "additionalProperties": false,
+                      "properties": { "key": { "type": "string" }, "value": { "$ref": "#/$defs/WireValue" } }
+                    },
+                    "optimistic": {
+                      "type": "object", "required": ["add", "patches"], "additionalProperties": false,
+                      "properties": {
+                        "add": { "type": "object", "additionalProperties": { "type": "integer" } },
+                        "patches": {
+                          "type": "array",
+                          "items": {
+                            "type": "object", "required": ["key", "value"], "additionalProperties": false,
+                            "properties": { "key": { "type": "string" }, "value": { "$ref": "#/$defs/WireValue" } }
+                          }
+                        }
+                      }
+                    },
+                    "deliver": { "$ref": "#/$defs/WireFrame" },
+                    "expect": {
+                      "type": "object", "additionalProperties": false,
+                      "properties": {
+                        "state": { "$ref": "#/$defs/HydratedState" },
+                        "committed": { "$ref": "#/$defs/HydratedState" },
+                        "seq": { "type": "integer", "minimum": 0 },
+                        "status": { "enum": ["ready", "resuming"] },
+                        "sent": { "type": "array", "items": { "$ref": "#/$defs/WireFrame" } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         },
         "errorRecoveryDiamond": {
           "type": "object",

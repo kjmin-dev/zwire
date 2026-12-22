@@ -241,6 +241,396 @@
     "{\"v\":5,\"type\":\"ping\",\"extra\":true}",
     "{\"v\":5,\"type\":\"error\",\"code\":\"INTERNAL\",\"message\":\"boom\"}"
   ],
+  "wireSessionCases": [
+    {
+      "name": "a new log at the same or a higher number is recovered by a snapshot",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 0, "sessionId": "log-1"}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 1}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 2}], "seq": 2}},
+        {"expect": {"sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"]}], "seq": 2}},
+        {"optimistic": {"add": {"b": 10}, "patches": [{"key": "b", "value": 12}]}},
+        {"handshake": true},
+        {"expect": {"sent": [{"v": 5, "type": "patch", "txId": "cli:1", "requiresAck": true, "patches": [{"key": "b", "origin": "local", "txId": "cli:1", "value": 12}]}, {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 2, "sessionId": "log-1"}]}},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 2, "sessionId": "log-2", "resumed": false}},
+        {"expect": {"status": "resuming", "seq": 0}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:3", "patches": [{"key": "b", "origin": "remote", "txId": "srv:3", "value": 30}], "seq": 3}},
+        {"expect": {"state": {"b": 12}, "sent": [{"v": 5, "type": "resume", "afterSeq": "18446744073709551615", "sessionId": "log-2"}]}},
+        {"deliver": {"v": 5, "type": "snapshot", "seq": 2, "state": {"b": 20}}},
+        {"expect": {"status": "ready", "seq": 3, "committed": {"b": 30}, "state": {"b": 40}, "sent": []}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:4", "patches": [{"key": "b", "origin": "remote", "txId": "srv:4", "value": 40}], "seq": 4}},
+        {"deliver": {"v": 5, "type": "nack", "txId": "cli:1", "code": "CONFLICT"}},
+        {"expect": {"seq": 4, "state": {"b": 40}}}
+      ]
+    },
+    {
+      "name": "a log behind the client restarts the numbering and its transaction ids",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 0}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 1}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 2}], "seq": 2}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:3", "patches": [{"key": "b", "origin": "remote", "txId": "srv:3", "value": 3}], "seq": 3}},
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 1, "resumed": false}},
+        {"deliver": {"v": 5, "type": "snapshot", "seq": 1, "state": {"b": 50}}},
+        {"expect": {"status": "ready", "seq": 1, "state": {"b": 50}}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 60}], "seq": 2}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:3", "patches": [{"key": "b", "origin": "remote", "txId": "srv:3", "value": 70}], "seq": 3}},
+        {"expect": {"seq": 3, "state": {"b": 70}, "sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"]}, {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 3}]}}
+      ]
+    },
+    {
+      "name": "a snapshot at a lower number is applied without a handshake",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 1}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 2}], "seq": 2}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:3", "patches": [{"key": "b", "origin": "remote", "txId": "srv:3", "value": 3}], "seq": 3}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:5", "patches": [{"key": "b", "origin": "remote", "txId": "srv:5", "value": 5}], "seq": 5}},
+        {"resume": true},
+        {"deliver": {"v": 5, "type": "snapshot", "seq": 1, "state": {"b": 50}}},
+        {"expect": {"status": "ready", "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 60}], "seq": 2}},
+        {"expect": {"seq": 2, "state": {"b": 60}}}
+      ]
+    },
+    {
+      "name": "a client at zero still notices another log",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 0, "sessionId": "log-1"}},
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 0, "sessionId": "log-2", "resumed": false}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 30}], "seq": 1}},
+        {"expect": {"sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"]}, {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 0, "sessionId": "log-1"}, {"v": 5, "type": "resume", "afterSeq": "18446744073709551615", "sessionId": "log-2"}], "seq": 0, "state": {"b": 100}}},
+        {"deliver": {"v": 5, "type": "snapshot", "seq": 0, "state": {"b": 20}}},
+        {"expect": {"status": "ready", "seq": 1, "state": {"b": 30}}}
+      ]
+    },
+    {
+      "name": "a peer that ignores log identity is asked for its whole log",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 0, "sessionId": "log-1"}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 1}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 2}], "seq": 2}},
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-2", "resumed": true}},
+        {"expect": {"sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"]}, {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 2, "sessionId": "log-1"}, {"v": 5, "type": "resume", "afterSeq": 0, "sessionId": "log-2"}], "status": "resuming"}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:3", "patches": [{"key": "b", "origin": "remote", "txId": "srv:3", "value": 30}], "seq": 3}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 10}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 20}], "seq": 2}},
+        {"expect": {"status": "ready", "seq": 3, "state": {"b": 30}}}
+      ]
+    },
+    {
+      "name": "a surviving log replays",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 0, "sessionId": "log-1"}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 1}], "seq": 1}},
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1", "resumed": true}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 2}], "seq": 2}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:3", "patches": [{"key": "b", "origin": "remote", "txId": "srv:3", "value": 3}], "seq": 3}},
+        {"expect": {"status": "ready", "seq": 3, "state": {"b": 3}, "sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"]}, {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 1, "sessionId": "log-1"}]}}
+      ]
+    },
+    {
+      "name": "RESUME_EXPIRED continues from the reported head",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 1}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 2}], "seq": 2}},
+        {"resume": true},
+        {"deliver": {"v": 5, "type": "error", "code": "RESUME_EXPIRED", "message": "no snapshot", "recoverable": true, "seq": 7}},
+        {"expect": {"status": "ready", "seq": 7, "state": {"b": 2}}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:8", "patches": [{"key": "b", "origin": "remote", "txId": "srv:8", "value": 8}], "seq": 8}},
+        {"expect": {"seq": 8, "state": {"b": 8}}}
+      ]
+    },
+    {
+      "name": "resumes only within its own log",
+      "role": "server",
+      "initial": {"b": 0},
+      "sessionId": "log-1",
+      "replayLog": 2,
+      "steps": [
+        {"write": {"key": "b", "value": 1}},
+        {"write": {"key": "b", "value": 2}},
+        {"write": {"key": "b", "value": 3}},
+        {"expect": {"sent": [{"v": 5, "type": "patch", "seq": 1, "txId": "srv:1", "patches": [{"key": "b", "origin": "local", "txId": "srv:1", "value": 1}]}, {"v": 5, "type": "patch", "seq": 2, "txId": "srv:2", "patches": [{"key": "b", "origin": "local", "txId": "srv:2", "value": 2}]}, {"v": 5, "type": "patch", "seq": 3, "txId": "srv:3", "patches": [{"key": "b", "origin": "local", "txId": "srv:3", "value": 3}]}]}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 2, "sessionId": "log-1"}},
+        {"expect": {"sent": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1", "resumed": true}, {"v": 5, "type": "patch", "seq": 3, "txId": "srv:3", "patches": [{"key": "b", "origin": "local", "txId": "srv:3", "value": 3}]}]}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 2}},
+        {"expect": {"sent": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1", "resumed": true}, {"v": 5, "type": "patch", "seq": 3, "txId": "srv:3", "patches": [{"key": "b", "origin": "local", "txId": "srv:3", "value": 3}]}]}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 3}},
+        {"expect": {"sent": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1", "resumed": true}]}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"]}},
+        {"expect": {"sent": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1"}]}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 2, "sessionId": "log-0"}},
+        {"expect": {"sent": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1", "resumed": false}, {"v": 5, "type": "snapshot", "seq": 3, "state": {"b": 3}}]}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 4, "sessionId": "log-1"}},
+        {"expect": {"sent": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1", "resumed": false}, {"v": 5, "type": "snapshot", "seq": 3, "state": {"b": 3}}]}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 4}},
+        {"expect": {"sent": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1", "resumed": false}, {"v": 5, "type": "snapshot", "seq": 3, "state": {"b": 3}}]}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 0}},
+        {"expect": {"sent": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1", "resumed": false}, {"v": 5, "type": "snapshot", "seq": 3, "state": {"b": 3}}]}},
+        {"deliver": {"v": 5, "type": "resume", "afterSeq": 2, "sessionId": "log-1"}},
+        {"expect": {"sent": [{"v": 5, "type": "patch", "seq": 3, "txId": "srv:3", "patches": [{"key": "b", "origin": "local", "txId": "srv:3", "value": 3}]}]}},
+        {"deliver": {"v": 5, "type": "resume", "afterSeq": 9}},
+        {"expect": {"sent": [{"v": 5, "type": "snapshot", "seq": 3, "state": {"b": 3}}]}},
+        {"deliver": {"v": 5, "type": "resume", "afterSeq": "18446744073709551615", "sessionId": "log-1"}},
+        {"expect": {"sent": [{"v": 5, "type": "snapshot", "seq": 3, "state": {"b": 3}}]}},
+        {"deliver": {"v": 5, "type": "resume", "afterSeq": 2, "sessionId": "log-0"}},
+        {"expect": {"sent": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 3, "sessionId": "log-1", "resumed": false}, {"v": 5, "type": "snapshot", "seq": 3, "state": {"b": 3}}]}}
+      ]
+    },
+    {
+      "name": "without an identity trusts a number up to its head",
+      "role": "server",
+      "initial": {"b": 0},
+      "replayLog": 2,
+      "steps": [
+        {"write": {"key": "b", "value": 1}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 1, "sessionId": "log-0"}},
+        {"deliver": {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume"], "afterSeq": 2}},
+        {"expect": {"sent": [{"v": 5, "type": "patch", "seq": 1, "txId": "srv:1", "patches": [{"key": "b", "origin": "local", "txId": "srv:1", "value": 1}]}, {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 1, "resumed": true}, {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 1, "resumed": false}, {"v": 5, "type": "snapshot", "seq": 1, "state": {"b": 1}}]}}
+      ]
+    },
+    {
+      "name": "a plain ack commits what was sent and echoes nothing",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"expect": {"state": {"b": 90}, "committed": {"b": 100}}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"state": {"b": 90}, "committed": {"b": 90}, "sent": [{"v": 5, "type": "patch", "txId": "cli:1", "requiresAck": true, "patches": [{"key": "b", "origin": "local", "txId": "cli:1", "value": 90}]}]}}
+      ]
+    },
+    {
+      "name": "ack patches commit under any transaction id",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1, "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 90}]}},
+        {"expect": {"committed": {"b": 90}, "state": {"b": 90}, "seq": 1}},
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 80}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:x", "value": 77}]}},
+        {"expect": {"committed": {"b": 77}, "state": {"b": 77}}},
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 67}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:3", "patches": [{"key": "b", "origin": "remote", "txId": "cli:3", "value": 60}]}},
+        {"expect": {"committed": {"b": 60}, "state": {"b": 60}, "sent": [{"v": 5, "type": "patch", "txId": "cli:1", "requiresAck": true, "patches": [{"key": "b", "origin": "local", "txId": "cli:1", "value": 90}]}, {"v": 5, "type": "patch", "txId": "cli:2", "requiresAck": true, "patches": [{"key": "b", "origin": "local", "txId": "cli:2", "value": 80}]}, {"v": 5, "type": "patch", "txId": "cli:3", "requiresAck": true, "patches": [{"key": "b", "origin": "local", "txId": "cli:3", "value": 67}]}]}}
+      ]
+    },
+    {
+      "name": "ack patches override only the keys they name",
+      "role": "client",
+      "initial": {"b": 100, "c": 1},
+      "steps": [
+        {"optimistic": {"add": {"b": -10, "c": 1}, "patches": [{"key": "b", "value": 90}, {"key": "c", "value": 2}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 88}]}},
+        {"expect": {"committed": {"b": 88, "c": 2}, "state": {"b": 88, "c": 2}}}
+      ]
+    },
+    {
+      "name": "a newer authoritative value wins over a plain ack",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 50}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"state": {"b": 50}, "committed": {"b": 50}}}
+      ]
+    },
+    {
+      "name": "an ack at a later LSN wins over an older value",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 50}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 2}},
+        {"expect": {"state": {"b": 90}, "committed": {"b": 90}, "seq": 2}}
+      ]
+    },
+    {
+      "name": "a value newer than the LSN of the ack wins",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "c", "origin": "remote", "txId": "srv:1", "value": 40}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 50}], "seq": 2}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1}},
+        {"expect": {"state": {"b": 50}}}
+      ]
+    },
+    {
+      "name": "a value after the ack applies",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 50}], "seq": 1}},
+        {"expect": {"state": {"b": 50}, "committed": {"b": 50}}}
+      ]
+    },
+    {
+      "name": "a sequenced broadcast commits an in-flight transaction",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 88}], "seq": 1}},
+        {"expect": {"state": {"b": 88}, "committed": {"b": 88}, "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 40}], "seq": 2}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1}},
+        {"expect": {"state": {"b": 40}, "seq": 2, "sent": [{"v": 5, "type": "patch", "txId": "cli:1", "requiresAck": true, "patches": [{"key": "b", "origin": "local", "txId": "cli:1", "value": 90}]}]}}
+      ]
+    },
+    {
+      "name": "an unsequenced echo commits nothing",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 90}]}},
+        {"expect": {"committed": {"b": 100}}},
+        {"deliver": {"v": 5, "type": "nack", "txId": "cli:1", "code": "CONFLICT"}},
+        {"expect": {"state": {"b": 100}, "committed": {"b": 100}}}
+      ]
+    },
+    {
+      "name": "the frame at the LSN of an ack still applies",
+      "role": "client",
+      "initial": {"b": 100, "c": 1},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1}},
+        {"expect": {"seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 90}, {"key": "c", "origin": "remote", "txId": "cli:1", "value": 2}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 0}], "seq": 1}},
+        {"expect": {"state": {"b": 90, "c": 2}, "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "patches": [{"key": "b", "origin": "remote", "txId": "srv:2", "value": 7}], "seq": 2}},
+        {"expect": {"state": {"b": 7, "c": 2}, "seq": 2}}
+      ]
+    },
+    {
+      "name": "an ack that overtakes older frames stays on top of them",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 2}},
+        {"expect": {"state": {"b": 90}, "status": "resuming", "seq": 0, "sent": [{"v": 5, "type": "patch", "txId": "cli:1", "requiresAck": true, "patches": [{"key": "b", "origin": "local", "txId": "cli:1", "value": 90}]}, {"v": 5, "type": "resume", "afterSeq": 0}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 50}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 90}], "seq": 2}},
+        {"expect": {"state": {"b": 90}, "status": "ready", "seq": 2}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:3", "patches": [{"key": "b", "origin": "remote", "txId": "srv:3", "value": 7}], "seq": 3}},
+        {"expect": {"state": {"b": 7}}}
+      ]
+    },
+    {
+      "name": "transactions on one key settle in any order",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"optimistic": {"add": {"b": -20}, "patches": [{"key": "b", "value": 70}]}},
+        {"optimistic": {"add": {"b": -30}, "patches": [{"key": "b", "value": 40}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:2"}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:3"}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"state": {"b": 40}, "committed": {"b": 40}}}
+      ]
+    },
+    {
+      "name": "a corrective nack leaves later transactions alone",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"optimistic": {"add": {"b": -20}, "patches": [{"key": "b", "value": 70}]}},
+        {"deliver": {"v": 5, "type": "nack", "txId": "cli:1", "code": "CONFLICT", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 95}]}},
+        {"expect": {"state": {"b": 75}, "committed": {"b": 95}}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:2"}},
+        {"expect": {"state": {"b": 70}, "committed": {"b": 70}}}
+      ]
+    },
+    {
+      "name": "a local write made since the transaction outlives its answer",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"write": {"key": "b", "value": 500}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 90}]}},
+        {"expect": {"state": {"b": 500}, "committed": {"b": 500}}},
+        {"optimistic": {"add": {"b": 1}, "patches": [{"key": "b", "value": 501}]}},
+        {"write": {"key": "b", "value": 600}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "cli:3", "patches": [{"key": "b", "origin": "remote", "txId": "cli:3", "value": 501}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:3"}},
+        {"expect": {"state": {"b": 600}, "committed": {"b": 600}}}
+      ]
+    },
+    {
+      "name": "newer fields merge with a confirmed value",
+      "role": "client",
+      "initial": {"p": {"a": 1, "x": 1, "y": 1}},
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [{"key": "p", "value": {"a": 2, "x": 1, "y": 1}}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "p", "op": "fields", "fields": {"x": 9}, "origin": "remote", "txId": "srv:1", "deletes": ["y"]}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"state": {"p": {"a": 2, "x": 9}}, "committed": {"p": {"a": 2, "x": 9}}}},
+        {"optimistic": {"add": {}, "patches": [{"key": "p", "value": {"a": 3, "x": 9}}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:2", "patches": [{"key": "p", "op": "fields", "fields": {"a": 4}, "origin": "remote", "txId": "cli:2"}]}},
+        {"expect": {"state": {"p": {"a": 4, "x": 9}}}}
+      ]
+    },
+    {
+      "name": "a snapshot is newer than what was in flight",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "snapshot", "seq": 4, "state": {"b": 60}}},
+        {"expect": {"state": {"b": 50}}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"state": {"b": 60}, "committed": {"b": 60}, "seq": 4}}
+      ]
+    },
+    {
+      "name": "a repeated answer changes nothing",
+      "role": "client",
+      "initial": {"b": 100},
+      "steps": [
+        {"optimistic": {"add": {"b": -10}, "patches": [{"key": "b", "value": 90}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 88}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "patches": [{"key": "b", "origin": "remote", "txId": "srv:1", "value": 1}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "patches": [{"key": "b", "origin": "remote", "txId": "cli:1", "value": 88}]}},
+        {"expect": {"state": {"b": 1}}}
+      ]
+    }
+  ],
   "errorRecoveryDiamond": {
     "depth": 28,
     "initial": 1,

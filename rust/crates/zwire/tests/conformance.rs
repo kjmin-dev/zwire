@@ -632,3 +632,344 @@ fn conformance_error_recovery_diamond() {
         assert_eq!(notif.load(Ordering::SeqCst), exp_notif);
     }
 }
+
+/// One session under test, driven by `wireSessionCases`.
+trait SessionPeer {
+    fn handshake(&self);
+    fn resume(&self);
+    fn write(&self, key: &str, value: WireValue);
+    /// Starts a layer adding to integers and sends `patches` as its transaction.
+    fn optimistic(&self, add: &BTreeMap<String, WireValue>, patches: Vec<(String, WireValue)>);
+    fn deliver(&self, frame: &WireFrame);
+    fn state(&self) -> BTreeMap<String, WireValue>;
+    fn committed(&self) -> BTreeMap<String, WireValue>;
+    fn seq(&self) -> u64;
+    fn status(&self) -> WireSessionState;
+    fn take_sent(&self) -> Vec<WireValue>;
+}
+
+fn run_session_cases<P: SessionPeer>(new_peer: impl Fn(&BTreeMap<String, WireValue>) -> P) {
+    let root = WireValue::from_json(SPEC_JSON).unwrap();
+    for case in root.as_object().unwrap()["wireSessionCases"]
+        .as_array()
+        .unwrap()
+    {
+        let case = case.as_object().unwrap();
+        let name = case["name"].as_str().unwrap();
+        let peer = new_peer(case);
+        for (i, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let step = step.as_object().unwrap();
+            if step.contains_key("handshake") {
+                peer.handshake();
+            }
+            if step.contains_key("resume") {
+                peer.resume();
+            }
+            if let Some(write) = step.get("write") {
+                let write = write.as_object().unwrap();
+                peer.write(write["key"].as_str().unwrap(), write["value"].clone());
+            }
+            if let Some(tx) = step.get("optimistic") {
+                let tx = tx.as_object().unwrap();
+                let patches = tx["patches"].as_array().unwrap().iter().map(|p| {
+                    let p = p.as_object().unwrap();
+                    (p["key"].as_str().unwrap().to_owned(), p["value"].clone())
+                });
+                peer.optimistic(tx["add"].as_object().unwrap(), patches.collect());
+            }
+            if let Some(frame) = step.get("deliver") {
+                peer.deliver(&WireFrame::from_json(&frame.to_json()).unwrap());
+            }
+            let Some(expected) = step.get("expect") else {
+                continue;
+            };
+            let expected = expected.as_object().unwrap();
+            if let Some(state) = expected.get("state") {
+                assert_eq!(
+                    &peer.state(),
+                    state.as_object().unwrap(),
+                    "{name}, step {i}"
+                );
+            }
+            if let Some(committed) = expected.get("committed") {
+                let committed = committed.as_object().unwrap();
+                assert_eq!(&peer.committed(), committed, "{name}, step {i}");
+            }
+            if let Some(seq) = expected.get("seq") {
+                assert_eq!(peer.seq(), u64::from_wire(seq).unwrap(), "{name}, step {i}");
+            }
+            if let Some(status) = expected.get("status") {
+                let status = match status.as_str().unwrap() {
+                    "ready" => WireSessionState::Ready,
+                    "resuming" => WireSessionState::Resuming,
+                    other => panic!("unknown status {other}"),
+                };
+                assert_eq!(peer.status(), status, "{name}, step {i}");
+            }
+            if let Some(sent) = expected.get("sent") {
+                assert_eq!(
+                    peer.take_sent(),
+                    sent.as_array().unwrap(),
+                    "{name}, step {i}"
+                );
+            }
+        }
+    }
+}
+
+const fn add_int(value: &WireValue, add: i64) -> WireValue {
+    WireValue::Int(value.as_i64().unwrap() + add)
+}
+
+mod local_session {
+    use super::*;
+
+    type OnFrame = Rc<dyn Fn(&WireFrame)>;
+
+    #[derive(Clone, Default)]
+    struct Link {
+        sent: Rc<RefCell<Vec<WireValue>>>,
+        on_frame: Rc<RefCell<Option<OnFrame>>>,
+    }
+    impl WireFrameAdapter for Link {
+        fn send(&self, frame: &WireFrame) {
+            let json = WireValue::from_json(&frame.to_json()).unwrap();
+            self.sent.borrow_mut().push(json);
+        }
+        fn subscribe(&self, on_frame: Box<dyn Fn(&WireFrame)>) -> zwire::core::CleanupFn {
+            *self.on_frame.borrow_mut() = Some(Rc::from(on_frame));
+            Box::new(|| {})
+        }
+    }
+
+    struct Peer {
+        scope: Scope,
+        atoms: BTreeMap<String, Atom<WireValue>>,
+        link: Link,
+        session: WireSession,
+    }
+
+    fn new_peer(case: &BTreeMap<String, WireValue>) -> Peer {
+        let scope = Scope::new();
+        let atoms = case["initial"].as_object().unwrap().iter();
+        let atoms = atoms
+            .map(|(key, value)| (key.clone(), hydratable(&scope, key.clone(), value.clone())))
+            .collect();
+        let is_client = case["role"].as_str() == Some("client");
+        let id = if is_client { "cli" } else { "srv" };
+        let tx_seq = Cell::new(0);
+        let mut options = WireSessionOptions::new()
+            .role(if is_client {
+                WireSessionRole::Client
+            } else {
+                WireSessionRole::Server
+            })
+            .peer_id(id)
+            .capabilities(vec![WireCapability::Ack, WireCapability::Resume])
+            .auto_handshake(false)
+            .create_tx_id(move || {
+                tx_seq.set(tx_seq.get() + 1);
+                format!("{id}:{}", tx_seq.get())
+            });
+        if let Some(session_id) = case.get("sessionId") {
+            options = options.session_id(session_id.as_str().unwrap());
+        }
+        if let Some(size) = case.get("replayLog") {
+            let size = usize::try_from(size.as_i64().unwrap()).unwrap();
+            options = options.replay_log(ReplayLog::new(size));
+        }
+        let link = Link::default();
+        Peer {
+            session: create_wire_session(&scope, link.clone(), options),
+            scope,
+            atoms,
+            link,
+        }
+    }
+
+    impl SessionPeer for Peer {
+        fn handshake(&self) {
+            self.session.handshake(None);
+        }
+        fn resume(&self) {
+            self.session.resume(None);
+        }
+        fn write(&self, key: &str, value: WireValue) {
+            self.scope.set(self.atoms[key], value);
+        }
+        fn optimistic(&self, add: &BTreeMap<String, WireValue>, patches: Vec<(String, WireValue)>) {
+            let mut layer = OptimisticLayer::new(&self.scope);
+            for (key, add) in add {
+                let add = add.as_i64().unwrap();
+                layer.update(self.atoms[key], move |v| add_int(v, add));
+            }
+            let settled = Rc::new(RefCell::new(layer));
+            let reverted = Rc::clone(&settled);
+            self.session.send_optimistic(
+                patches,
+                SettlementCallbacks::new(
+                    move |apply| settled.borrow_mut().settle_with(apply),
+                    move || reverted.borrow_mut().revert(),
+                ),
+            );
+        }
+        fn deliver(&self, frame: &WireFrame) {
+            let on_frame = self.link.on_frame.borrow().clone().unwrap();
+            on_frame(frame);
+        }
+        fn state(&self) -> BTreeMap<String, WireValue> {
+            let atoms = self.atoms.iter();
+            atoms
+                .map(|(key, &atom)| (key.clone(), self.scope.get(atom)))
+                .collect()
+        }
+        fn committed(&self) -> BTreeMap<String, WireValue> {
+            dehydrate(&self.scope)
+        }
+        fn seq(&self) -> u64 {
+            self.session.last_applied_seq()
+        }
+        fn status(&self) -> WireSessionState {
+            self.session.state()
+        }
+        fn take_sent(&self) -> Vec<WireValue> {
+            self.link.sent.take()
+        }
+    }
+
+    #[test]
+    fn conformance_wire_session_cases() {
+        run_session_cases(new_peer);
+    }
+}
+
+#[cfg(feature = "sync")]
+mod concurrent_session {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    type OnFrame = Arc<dyn Fn(&WireFrame) + Send + Sync>;
+
+    #[derive(Clone, Default)]
+    struct Link {
+        sent: Arc<Mutex<Vec<WireValue>>>,
+        on_frame: Arc<Mutex<Option<OnFrame>>>,
+    }
+    impl SyncWireFrameAdapter for Link {
+        fn send(&self, frame: &WireFrame) {
+            let json = WireValue::from_json(&frame.to_json()).unwrap();
+            self.sent.lock().unwrap().push(json);
+        }
+        fn subscribe(&self, on_frame: OnFrame) -> SyncCleanupFn {
+            *self.on_frame.lock().unwrap() = Some(on_frame);
+            Box::new(|| {})
+        }
+    }
+
+    struct Peer {
+        scope: SyncScope,
+        atoms: BTreeMap<String, SyncAtom<WireValue>>,
+        link: Link,
+        session: SyncWireSession,
+    }
+
+    fn new_peer(case: &BTreeMap<String, WireValue>) -> Peer {
+        let scope = SyncScope::new();
+        let atoms = case["initial"].as_object().unwrap().iter();
+        let atoms = atoms
+            .map(|(key, value)| {
+                let atom = sync_hydratable(&scope, key.clone(), value.clone());
+                (key.clone(), atom)
+            })
+            .collect();
+        let is_client = case["role"].as_str() == Some("client");
+        let id = if is_client { "cli" } else { "srv" };
+        let tx_seq = AtomicU64::new(0);
+        let mut options = SyncWireSessionOptions::new()
+            .role(if is_client {
+                WireSessionRole::Client
+            } else {
+                WireSessionRole::Server
+            })
+            .peer_id(id)
+            .capabilities(vec![WireCapability::Ack, WireCapability::Resume])
+            .auto_handshake(false)
+            .create_tx_id(move || format!("{id}:{}", tx_seq.fetch_add(1, Ordering::Relaxed) + 1));
+        if let Some(session_id) = case.get("sessionId") {
+            options = options.session_id(session_id.as_str().unwrap());
+        }
+        if let Some(size) = case.get("replayLog") {
+            let size = usize::try_from(size.as_i64().unwrap()).unwrap();
+            options = options.replay_log(ReplayLog::new(size));
+        }
+        let link = Link::default();
+        Peer {
+            session: create_sync_wire_session(&scope, link.clone(), options),
+            scope,
+            atoms,
+            link,
+        }
+    }
+
+    impl SessionPeer for Peer {
+        fn handshake(&self) {
+            self.session.handshake(None);
+        }
+        fn resume(&self) {
+            self.session.resume(None);
+        }
+        fn write(&self, key: &str, value: WireValue) {
+            self.scope.set(self.atoms[key], value);
+        }
+        fn optimistic(&self, add: &BTreeMap<String, WireValue>, patches: Vec<(String, WireValue)>) {
+            let mut layer = SyncOptimisticLayer::new(&self.scope);
+            for (key, add) in add {
+                let add = add.as_i64().unwrap();
+                layer.update(self.atoms[key], move |v| add_int(v, add));
+            }
+            let settled = Arc::new(Mutex::new(layer));
+            let reverted = Arc::clone(&settled);
+            let patches = patches.into_iter();
+            self.session.send_optimistic(
+                patches
+                    .map(|(key, value)| StatePatch::set(key, value, PatchOrigin::Local, ""))
+                    .collect(),
+                SyncSettlementCallbacks::new(
+                    move |apply| {
+                        settled.lock().unwrap().settle();
+                        apply();
+                    },
+                    move || reverted.lock().unwrap().revert(),
+                ),
+            );
+        }
+        fn deliver(&self, frame: &WireFrame) {
+            let on_frame = self.link.on_frame.lock().unwrap().clone().unwrap();
+            on_frame(frame);
+        }
+        fn state(&self) -> BTreeMap<String, WireValue> {
+            let atoms = self.atoms.iter();
+            atoms
+                .map(|(key, &atom)| (key.clone(), self.scope.get(atom)))
+                .collect()
+        }
+        fn committed(&self) -> BTreeMap<String, WireValue> {
+            sync_dehydrate(&self.scope)
+        }
+        fn seq(&self) -> u64 {
+            self.session.last_applied_seq()
+        }
+        fn status(&self) -> WireSessionState {
+            self.session.state()
+        }
+        fn take_sent(&self) -> Vec<WireValue> {
+            core::mem::take(&mut *self.link.sent.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn conformance_wire_session_cases() {
+        run_session_cases(new_peer);
+    }
+}
