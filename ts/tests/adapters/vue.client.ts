@@ -564,7 +564,47 @@ try {
     assert.strictEqual(heldBy(), 1);
     heldView.unmount();
     assert.strictEqual(heldBy(), 0);
+
+    // ...including the scopes a provider creates while rendering, as its `scope` prop comes and goes
+    const given = shallowRef<ReactiveScope | undefined>();
+    const elsewhere = createScope();
+    const toggled = mountInto({
+      render: () =>
+        h(ScopeProvider, { scope: enclosing }, () =>
+          h(ScopeProvider, { scope: given.value }, () => h(ModelView)),
+        ),
+    });
+    for (let i = 0; i < 20; i++) {
+      given.value = i % 2 === 0 ? elsewhere : undefined;
+      await nextTick();
+    }
+    assert.strictEqual(heldBy(), 1);
+    toggled.unmount();
+    assert.strictEqual(heldBy(), 0);
+    disposeScope(elsewhere);
+
+    // A pending <Suspense> subtree already ends with the enclosing scope
+    let waiting: ReactiveScope | undefined;
+    const pendingView = mountInto({
+      render: () =>
+        h(ScopeProvider, { scope: enclosing }, () =>
+          h(Suspense, null, {
+            default: () =>
+              h(
+                defineComponent({
+                  async setup() {
+                    waiting = provideScope();
+                    await new Promise<void>(() => {});
+                    return () => 'never';
+                  },
+                }),
+              ),
+          }),
+        ),
+    });
     disposeScope(enclosing);
+    assert.strictEqual(waiting!.disposed, true);
+    pendingView.unmount();
 
     // `mode` applies to the ownedScope scope, `options.scope` overrides, and the parent cascades
     const parent = createScope();
