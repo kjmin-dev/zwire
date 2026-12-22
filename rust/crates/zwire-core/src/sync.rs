@@ -2641,11 +2641,74 @@ impl SyncScope {
         }))
     }
 
+    /// Runs a new effect for the first time. `initial` was read before it subscribed to `sig`, so
+    /// the value can have changed in between without an announcement. After that, another thread
+    /// can run the effect for a later change while this run is still going on. This one then
+    /// finishes last, and is followed by one with the latest value.
+    fn run_initially<V: Send + Sync + 'static>(
+        &self,
+        sig: SyncSignal<V>,
+        run: &(impl Fn(&V, Option<&V>) -> Option<SyncCleanupFn> + ?Sized),
+        initial: Arc<V>,
+        latest: &Mutex<Option<Arc<V>>>,
+        cleanup_slot: &Mutex<Option<SyncCleanupFn>>,
+        active: &AtomicBool,
+    ) {
+        fn lock<T>(slot: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        let mut value = self
+            .try_get_arc(sig)
+            .unwrap_or_else(|_| Arc::clone(&initial));
+        // Values are dropped after the lock is released.
+        let outdated = {
+            let mut latest = lock(latest);
+            match &*latest {
+                Some(newer) if !Arc::ptr_eq(newer, &initial) => {
+                    Some(core::mem::replace(&mut value, Arc::clone(newer)))
+                }
+                _ => latest.replace(Arc::clone(&value)),
+            }
+        };
+        drop((outdated, initial));
+        self.batch(|| {
+            let mut prev: Option<Arc<V>> = None;
+            loop {
+                if let Some(cleanup) = run(&value, prev.as_deref()) {
+                    if active.load(Ordering::Acquire) {
+                        let displaced = lock(cleanup_slot).replace(cleanup);
+                        if let Some(old) = displaced {
+                            old();
+                        }
+                    } else {
+                        cleanup();
+                    }
+                }
+                // Changes made by this run itself are not announced before the batch ends.
+                let newer = lock(latest).clone();
+                let Some(newer) = newer.filter(|newer| !Arc::ptr_eq(newer, &value)) else {
+                    break;
+                };
+                let outdated = lock(cleanup_slot).take();
+                if let Some(cleanup) = outdated {
+                    cleanup();
+                }
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                prev = Some(core::mem::replace(&mut value, newer));
+            }
+        });
+    }
+
     /// Separates a pure tracked computation (`track`) with `PartialEq` early-cutoff from an
     /// untracked thread-safe side effect (`run`).
     ///
     /// `run` executes eagerly once with `(&initial, None)`, and on every subsequent change of
-    /// `track` with `(&next, Some(&prev))` outside internal locks. Dropping the returned
+    /// `track` with `(&next, Some(&prev))` outside internal locks. If another thread changes the
+    /// value during the first run, the latest value follows on the calling thread.
+    /// Dropping the returned
     /// [`SyncSubscription`] automatically disposes the internal [`SyncComputed<V>`].
     pub fn split_effect<V: PartialEq + Send + Sync + 'static>(
         &self,
@@ -2753,21 +2816,14 @@ impl SyncScope {
             }))
         };
 
-        self.batch(|| {
-            if let Some(init_cleanup) = run(&init_arc, None) {
-                if active.load(Ordering::Acquire) {
-                    let displaced = cleanup_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .replace(init_cleanup);
-                    if let Some(old) = displaced {
-                        old();
-                    }
-                } else {
-                    init_cleanup();
-                }
-            }
-        });
+        self.run_initially(
+            tracked.into(),
+            &*run,
+            init_arc,
+            &prev_val,
+            &cleanup_slot,
+            &active,
+        );
 
         guard_sub
     }
@@ -2775,7 +2831,8 @@ impl SyncScope {
     /// Watches `sig` for changes, invoking `cb(prev, next)` outside internal locks with optional
     /// cleanup support.
     ///
-    /// When `options.immediate` is `true`, `cb(None, &current)` runs eagerly upon registration.
+    /// When `options.immediate` is `true`, `cb(None, &current)` runs eagerly upon registration. If
+    /// another thread changes the value meanwhile, the latest one follows on the calling thread.
     pub fn watch<T: Send + Sync + 'static>(
         &self,
         sig: impl Into<SyncSignal<T>>,
@@ -2868,21 +2925,8 @@ impl SyncScope {
         };
 
         if options.immediate {
-            self.batch(|| {
-                if let Some(init_cleanup) = cb(None, &init_arc) {
-                    if active.load(Ordering::Acquire) {
-                        let displaced = cleanup_slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .replace(init_cleanup);
-                        if let Some(old) = displaced {
-                            old();
-                        }
-                    } else {
-                        init_cleanup();
-                    }
-                }
-            });
+            let run = |next: &T, prev: Option<&T>| cb(prev, next);
+            self.run_initially(sig, &run, init_arc, &prev_val, &cleanup_slot, &active);
         }
 
         guard_sub
@@ -3631,9 +3675,13 @@ impl SyncScope {
                 let inner = self.read_lock();
                 let node = inner.node(id).ok_or(CoreError::Disposed)?;
                 match &node.kind {
-                    // An overlapping evaluation already committed the current inputs.
+                    // An overlapping evaluation already committed the current inputs. An effect
+                    // that was overtaken must run again all the same: its older run has finished
+                    // last, so what it did is what the outside world is left with.
                     SyncNodeKind::Computed(SyncComputedData { val: Some(val), .. })
-                        if parent_frame.is_none() && (node.flags & F_CHECK_MASK) == 0 =>
+                        if parent_frame.is_none()
+                            && (node.flags & F_CHECK_MASK) == 0
+                            && (retries == 0 || (node.flags & F_USER_EFFECT) == 0) =>
                     {
                         return Ok((val.clone(), node.version));
                     }

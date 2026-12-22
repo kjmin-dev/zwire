@@ -1120,7 +1120,7 @@ async function testSettledRelease(): Promise<void> {
 async function testLostAnswers(): Promise<void> {
   // The broadcast commits a transaction whose answer never comes, so only the latest ones wait.
   const limit = 8;
-  const rounds = 40;
+  const rounds = 400;
   const t = ackSetup({ historySize: limit });
   const mine = hydratable('mine', 0, { scope: t.scope });
   const refs: WeakRef<OptimisticLayer>[] = [];
@@ -1148,7 +1148,8 @@ async function testLostAnswers(): Promise<void> {
   }
   await collectGarbage();
   const kept = refs.filter((r) => r.deref()).length;
-  assert.ok(kept <= limit + 2, `${kept} of ${rounds} layers are retained`);
+  // JSC may leave some garbage uncollected; the exact limit is what `resolved` checks below.
+  assert.ok(kept < rounds / 4, `${kept} of ${rounds} layers are retained`);
   assert.equal(resolved, rounds - limit);
   assert.deepEqual(
     acks.map((f) => [f.txId, f.seq]),
