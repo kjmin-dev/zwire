@@ -1,4 +1,5 @@
 //! Thread-safe protocol adapters backed by per-scope registries and atomic publication.
+use crate::inspector::{DevtoolsEvent, push_bounded};
 use crate::sync_bridge::{
     MAX_SENT_TX_IDS, PatchOp, PendingLocalPatch, accept_transactions, diff_object_into_pending,
     materialize_pending_patches,
@@ -780,4 +781,119 @@ pub fn attach_sync_inspector(scope: &SyncScope, hooks: SyncInspectorHook) -> Syn
         guards.push(scope.on_error(move |msg, source| cb(msg, source)));
     }
     SyncInspectorGuard(guards)
+}
+
+/// Thread-safe bounded ring-buffer `DevTools` event recorder for [`SyncScope`].
+///
+/// Detaches automatically on [`Drop`].
+#[derive(Debug)]
+#[must_use = "bind the recorder to keep recording events"]
+pub struct SyncDevtoolsRecorder {
+    events: Arc<Mutex<VecDeque<DevtoolsEvent>>>,
+    guard: Option<SyncInspectorGuard>,
+}
+
+impl SyncDevtoolsRecorder {
+    /// Returns a chronological snapshot of recorded [`DevtoolsEvent`] entries.
+    #[must_use]
+    pub fn events(&self) -> Vec<DevtoolsEvent> {
+        let buf = lock(&self.events);
+        buf.iter().cloned().collect()
+    }
+
+    /// Clears all buffered events while keeping the recorder attached.
+    pub fn clear_events(&self) {
+        lock(&self.events).clear();
+    }
+
+    /// Detaches all registered inspector hooks immediately.
+    pub fn dispose(&mut self) {
+        drop(self.guard.take());
+    }
+}
+
+impl Drop for SyncDevtoolsRecorder {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+/// Attaches a bounded [`SyncDevtoolsRecorder`] to `scope`, retaining up to `max_events` recent
+/// [`DevtoolsEvent`] entries in chronological order.
+pub fn attach_sync_devtools_recorder(scope: &SyncScope, max_events: usize) -> SyncDevtoolsRecorder {
+    let events = Arc::new(Mutex::new(VecDeque::with_capacity(max_events.min(256))));
+    let weak = scope.downgrade();
+    let on_write = {
+        let buf = Arc::clone(&events);
+        Arc::new(move |ev: &SyncCommitEvent| {
+            let key = weak.upgrade().and_then(|sc| sc.atom_key(ev.target));
+            let mut guard = lock(&buf);
+            push_bounded(
+                &mut guard,
+                max_events,
+                DevtoolsEvent::Write {
+                    target: ev.target,
+                    key,
+                    version: ev.version,
+                },
+            );
+        })
+    };
+    let on_compute = {
+        let buf = Arc::clone(&events);
+        Arc::new(
+            move |target: NodeId, _val: &SyncVal, changed: bool, version: u64| {
+                let mut guard = lock(&buf);
+                push_bounded(
+                    &mut guard,
+                    max_events,
+                    DevtoolsEvent::Compute {
+                        target,
+                        changed,
+                        version,
+                    },
+                );
+            },
+        )
+    };
+    let on_flush = {
+        let buf = Arc::clone(&events);
+        Arc::new(move |effect_count: usize| {
+            let mut guard = lock(&buf);
+            push_bounded(
+                &mut guard,
+                max_events,
+                DevtoolsEvent::Flush { effect_count },
+            );
+        })
+    };
+    let on_error = {
+        let buf = Arc::clone(&events);
+        Arc::new(move |msg: &str, source: ErrorSource| {
+            let mut guard = lock(&buf);
+            push_bounded(
+                &mut guard,
+                max_events,
+                DevtoolsEvent::Error {
+                    source,
+                    message: String::from(msg),
+                },
+            );
+        })
+    };
+
+    let guard = attach_sync_inspector(
+        scope,
+        SyncInspectorHook {
+            on_write: Some(on_write),
+            on_compute: Some(on_compute),
+            on_flush: Some(on_flush),
+            on_error: Some(on_error),
+        },
+    );
+
+    SyncDevtoolsRecorder {
+        events,
+        guard: Some(guard),
+    }
 }

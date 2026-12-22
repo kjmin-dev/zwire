@@ -10,6 +10,7 @@ extern crate alloc;
 
 mod changes;
 mod derive;
+mod export;
 mod flags;
 pub mod internal;
 mod owner;
@@ -19,6 +20,7 @@ mod sync;
 mod types;
 
 pub use changes::Changes;
+pub use export::{format_graph_dot, format_graph_mermaid};
 pub use owner::{Owner, Scoped};
 pub use scope::{BatchGuard, EvalContext, Scope, WeakScope};
 #[cfg(feature = "sync")]

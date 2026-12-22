@@ -67,6 +67,22 @@ export type DevtoolsEvent =
       readonly timestamp: number;
       readonly source: 'compute' | 'effect' | 'flushHook';
       readonly error: unknown;
+    }
+  | {
+      readonly type: 'optimisticLayer';
+      readonly timestamp: number;
+      readonly phase: 'create' | 'update' | 'revert' | 'settle' | 'error';
+      readonly layerId: number;
+      readonly nodeId?: number;
+      readonly label?: string;
+    }
+  | {
+      readonly type: 'storeWrite';
+      readonly timestamp: number;
+      readonly nodeId?: number;
+      readonly label?: string;
+      readonly prev?: unknown;
+      readonly next?: unknown;
     };
 
 export interface DevtoolsOptions {
@@ -74,6 +90,8 @@ export interface DevtoolsOptions {
   readonly maxEvents?: number;
   /** Include current/committed values in graph snapshots and write events (default: false). */
   readonly includeValues?: boolean;
+  /** Allow editing primitive atom values from `mountDevtools` when `includeValues` is also true (default: false). */
+  readonly editable?: boolean;
 }
 
 export interface DevtoolsHandle {
@@ -152,11 +170,22 @@ function formatGraphDot(nodes: readonly GraphNode[]): string {
   return lines.join('\n');
 }
 
-/**
- * Attach DevTools graph inspection and bounded event recording to any existing `ReactiveScope`.
- * Nodes are tracked via `WeakRef` so attaching DevTools preserves normal garbage collection.
- */
-export function attachDevtools(scope?: ReactiveScope, options?: DevtoolsOptions): DevtoolsHandle {
+function isPrimitiveValue(value: unknown): value is string | number | boolean | null {
+  return (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  );
+}
+
+function attachDevtoolsInternal(
+  scope?: ReactiveScope,
+  options?: DevtoolsOptions,
+): {
+  readonly handle: DevtoolsHandle;
+  setAtomValue(this: void, nodeId: number, value: unknown): boolean;
+} {
   const sc = resolveScope(scope);
   const maxEvents = Math.max(0, Math.floor(options?.maxEvents ?? 256));
   const includeValues = options?.includeValues ?? false;
@@ -262,6 +291,37 @@ export function attachDevtools(scope?: ReactiveScope, options?: DevtoolsOptions)
         timestamp: Date.now(),
         source,
         error,
+      });
+    },
+    onOptimisticLayer(phase, layerId, target) {
+      if (target) {
+        const nodeId = trackDep(target, labels.get(target));
+        pushEvent({
+          type: 'optimisticLayer',
+          timestamp: Date.now(),
+          phase,
+          layerId,
+          nodeId,
+          label: labels.get(target),
+        });
+      } else {
+        pushEvent({
+          type: 'optimisticLayer',
+          timestamp: Date.now(),
+          phase,
+          layerId,
+        });
+      }
+    },
+    onStoreWrite(store, prevBase, nextBase) {
+      const dep = store instanceof AtomNode || store instanceof ComputedNode ? store : undefined;
+      const nodeId = dep ? trackDep(dep, labels.get(dep)) : undefined;
+      const label = dep ? labels.get(dep) : undefined;
+      pushEvent({
+        type: 'storeWrite',
+        timestamp: Date.now(),
+        ...(nodeId !== undefined ? { nodeId, label } : {}),
+        ...(includeValues ? { prev: prevBase, next: nextBase } : {}),
       });
     },
   });
@@ -391,14 +451,34 @@ export function attachDevtools(scope?: ReactiveScope, options?: DevtoolsOptions)
     clearAll();
   }
 
+  function setAtomValue(nodeId: number, value: unknown): boolean {
+    if (disposed || sc.disposed || !isPrimitiveValue(value)) return false;
+    const node = nodes.get(nodeId)?.ref.deref();
+    if (!(node instanceof AtomNode) || (node.flags & F_DISPOSED) !== 0) return false;
+    if (!isPrimitiveValue(node._val)) return false;
+    node.set(value);
+    return true;
+  }
+
   return {
-    inspectGraph,
-    events,
-    clearEvents,
-    toMermaid,
-    toDot,
-    dispose,
+    handle: {
+      inspectGraph,
+      events,
+      clearEvents,
+      toMermaid,
+      toDot,
+      dispose,
+    },
+    setAtomValue,
   };
+}
+
+/**
+ * Attach DevTools graph inspection and bounded event recording to any existing `ReactiveScope`.
+ * Nodes are tracked via `WeakRef` so attaching DevTools preserves normal garbage collection.
+ */
+export function attachDevtools(scope?: ReactiveScope, options?: DevtoolsOptions): DevtoolsHandle {
+  return attachDevtoolsInternal(scope, options).handle;
 }
 
 /** Record node identities weakly so opening DevTools preserves normal GC behavior. */
@@ -442,12 +522,19 @@ export function mountDevtools(
 ): DevtoolsPanel {
   const sc = resolveScope(scope);
   if (sc.disposed) throw new Error('Cannot mount DevTools on a disposed scope');
-  const recorder = attachDevtools(scope, options);
-  const panel = createPanel(container, recorder, options?.includeValues ?? false);
+  const includeValues = options?.includeValues ?? false;
+  const { handle: recorder, setAtomValue } = attachDevtoolsInternal(scope, options);
+  const panel = createPanel(
+    container,
+    recorder,
+    includeValues,
+    options?.editable && includeValues ? setAtomValue : undefined,
+  );
   const schedule = panel.schedule;
   const detach = registerInstrumentation(sc, {
     onCreate: schedule,
     onWrite: schedule,
+    onStoreWrite: schedule,
     onCompute: schedule,
     onOptimisticLayer: schedule,
     onFlush: schedule,

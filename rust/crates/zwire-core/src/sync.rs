@@ -3207,6 +3207,18 @@ impl SyncScope {
         result
     }
 
+    /// Exports the live reactive dependency graph as a Mermaid `graph LR` diagram.
+    #[must_use]
+    pub fn to_mermaid(&self) -> String {
+        crate::export::format_graph_mermaid(&self.inspect_graph())
+    }
+
+    /// Exports the live reactive dependency graph as a Graphviz DOT `digraph zwire` diagram.
+    #[must_use]
+    pub fn to_dot(&self) -> String {
+        crate::export::format_graph_dot(&self.inspect_graph())
+    }
+
     /// Disposes the entire scope, cascading bottom-up LIFO through all live owners, running all
     /// cleanups and unwatch hooks outside internal locks, and releasing all live arena nodes.
     /// Safe to call repeatedly.

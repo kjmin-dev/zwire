@@ -951,3 +951,67 @@ fn wire_v5_nack_collections_and_ack_nack_gap_detection() {
     ));
     session.dispose();
 }
+
+#[test]
+fn devtools_recorder_ring_buffer_clear_and_dispose() {
+    let scope = Scope::new();
+    let count = hydratable(&scope, "count", 0i32);
+    let doubled = scope.computed(move |ctx| ctx.get(count) * 2);
+    let _sub = scope.subscribe(doubled, |_| {});
+
+    let mut recorder = crate::attach_devtools_recorder(&scope, 3);
+    scope.set(count, 1);
+    scope.set(count, 2);
+    let evs = recorder.events();
+    assert_eq!(evs.len(), 3);
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, crate::DevtoolsEvent::Write { key: Some(k), .. } if k == "count"))
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, crate::DevtoolsEvent::Flush { .. }))
+    );
+
+    recorder.clear_events();
+    assert_eq!(recorder.events(), Vec::new());
+
+    recorder.dispose();
+    scope.set(count, 3);
+    assert_eq!(recorder.events(), Vec::new());
+
+    // max_events == 0 records nothing
+    let zero = crate::attach_devtools_recorder(&scope, 0);
+    scope.set(count, 4);
+    assert_eq!(zero.events(), Vec::new());
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn sync_devtools_recorder_ring_buffer_clear_and_dispose() {
+    let scope = zwire_core::SyncScope::new();
+    let count = crate::sync_hydratable(&scope, "count", 0i32);
+    let doubled = scope.computed(move |ctx| ctx.get(count) * 2);
+    let _sub = scope.subscribe(doubled, |_| {});
+
+    let mut recorder = crate::attach_sync_devtools_recorder(&scope, 3);
+    scope.set(count, 1);
+    scope.set(count, 2);
+    let evs = recorder.events();
+    assert_eq!(evs.len(), 3);
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, crate::DevtoolsEvent::Write { key: Some(k), .. } if k == "count"))
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, crate::DevtoolsEvent::Flush { .. }))
+    );
+
+    recorder.clear_events();
+    assert_eq!(recorder.events(), Vec::new());
+
+    recorder.dispose();
+    scope.set(count, 3);
+    assert_eq!(recorder.events(), Vec::new());
+}

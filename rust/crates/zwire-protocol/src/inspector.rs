@@ -1,5 +1,8 @@
+use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use zwire_core::internal::{AnyVal, ScopeInstrumentation, find_atom_key, register_instrumentation};
 use zwire_core::{ErrorSource, HookGuard, NodeId, Scope};
@@ -129,4 +132,162 @@ pub fn attach_inspector(scope: &Scope, inspector: InspectorHook) -> HookGuard {
     };
 
     register_instrumentation(scope, hooks)
+}
+
+/// Recorded `DevTools` trace event stored in a bounded ring buffer by [`DevtoolsRecorder`] or
+/// `SyncDevtoolsRecorder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevtoolsEvent {
+    /// A committed atom write occurred.
+    Write {
+        /// Target atom node identifier.
+        target: NodeId,
+        /// Optional registered hydration/sync key.
+        key: Option<String>,
+        /// New committed base version.
+        version: u64,
+    },
+    /// A computed node recalculated.
+    Compute {
+        /// Target computed node identifier.
+        target: NodeId,
+        /// Whether the computed value changed relative to its previous value.
+        changed: bool,
+        /// Current version of the computed node.
+        version: u64,
+    },
+    /// A scope flush completed.
+    Flush {
+        /// Number of subscriber callbacks invoked during the flush.
+        effect_count: usize,
+    },
+    /// An error occurred during compute, flush hook, or effect execution.
+    Error {
+        /// Subsystem where the error originated.
+        source: ErrorSource,
+        /// Diagnostic error message.
+        message: String,
+    },
+}
+
+pub(crate) fn push_bounded(
+    buf: &mut VecDeque<DevtoolsEvent>,
+    max_events: usize,
+    ev: DevtoolsEvent,
+) {
+    if max_events == 0 {
+        return;
+    }
+    if buf.len() == max_events {
+        drop(buf.pop_front());
+    }
+    buf.push_back(ev);
+}
+
+/// Bounded ring-buffer `DevTools` event recorder for a single-threaded [`Scope`].
+///
+/// Detaches automatically on [`Drop`].
+#[derive(Debug)]
+#[must_use = "bind the recorder to keep recording events"]
+pub struct DevtoolsRecorder {
+    events: Rc<RefCell<VecDeque<DevtoolsEvent>>>,
+    guard: Option<HookGuard>,
+}
+
+impl DevtoolsRecorder {
+    /// Returns a chronological snapshot of recorded [`DevtoolsEvent`] entries.
+    #[must_use]
+    pub fn events(&self) -> Vec<DevtoolsEvent> {
+        self.events.borrow().iter().cloned().collect()
+    }
+
+    /// Clears all buffered events while keeping the recorder attached.
+    pub fn clear_events(&self) {
+        self.events.borrow_mut().clear();
+    }
+
+    /// Detaches the underlying inspector hook immediately.
+    pub fn dispose(&mut self) {
+        drop(self.guard.take());
+    }
+}
+
+impl Drop for DevtoolsRecorder {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+/// Attaches a bounded [`DevtoolsRecorder`] to `scope`, retaining up to `max_events` recent
+/// [`DevtoolsEvent`] entries in chronological order.
+pub fn attach_devtools_recorder(scope: &Scope, max_events: usize) -> DevtoolsRecorder {
+    let events = Rc::new(RefCell::new(VecDeque::with_capacity(max_events.min(256))));
+    let on_write = {
+        let buf = Rc::clone(&events);
+        Rc::new(move |ev: &WriteTraceEvent| {
+            push_bounded(
+                &mut buf.borrow_mut(),
+                max_events,
+                DevtoolsEvent::Write {
+                    target: ev.target,
+                    key: ev.key.clone(),
+                    version: ev.version,
+                },
+            );
+        })
+    };
+    let on_compute = {
+        let buf = Rc::clone(&events);
+        Rc::new(move |ev: &ComputeTraceEvent| {
+            push_bounded(
+                &mut buf.borrow_mut(),
+                max_events,
+                DevtoolsEvent::Compute {
+                    target: ev.target,
+                    changed: ev.changed,
+                    version: ev.version,
+                },
+            );
+        })
+    };
+    let on_flush = {
+        let buf = Rc::clone(&events);
+        Rc::new(move |ev: &FlushTraceEvent| {
+            push_bounded(
+                &mut buf.borrow_mut(),
+                max_events,
+                DevtoolsEvent::Flush {
+                    effect_count: ev.effect_count,
+                },
+            );
+        })
+    };
+    let on_error = {
+        let buf = Rc::clone(&events);
+        Rc::new(move |msg: &str, source: ErrorSource| {
+            push_bounded(
+                &mut buf.borrow_mut(),
+                max_events,
+                DevtoolsEvent::Error {
+                    source,
+                    message: String::from(msg),
+                },
+            );
+        })
+    };
+
+    let guard = attach_inspector(
+        scope,
+        InspectorHook {
+            on_write: Some(on_write),
+            on_compute: Some(on_compute),
+            on_flush: Some(on_flush),
+            on_error: Some(on_error),
+        },
+    );
+
+    DevtoolsRecorder {
+        events,
+        guard: Some(guard),
+    }
 }

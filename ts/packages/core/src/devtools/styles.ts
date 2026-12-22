@@ -12,9 +12,11 @@ header .title{font-size:16px;letter-spacing:-.3px}
 .live{color:var(--mint);text-transform:uppercase;letter-spacing:1px;font-size:11px}
 .live.paused{color:#ffd28a}
 .live:before,.tag:before{content:'';display:inline-block;vertical-align:2px;width:6px;height:6px;background:currentColor;border-radius:50%;margin-right:6px}
-button,select{background:#1b2533;color:inherit;border:1px solid #394659;border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
+button,select,input{background:#1b2533;color:inherit;border:1px solid #394659;border-radius:6px;padding:6px 10px;font:inherit}
+button,select{cursor:pointer}
+input.search{width:150px;padding:5px 8px;font-size:12px}
 button:hover,select:hover{background:#263346}
-button:focus-visible,select:focus-visible,.viewport:focus-visible{outline:2px solid #fff;outline-offset:-3px}
+button:focus-visible,select:focus-visible,input:focus-visible,.viewport:focus-visible{outline:2px solid #fff;outline-offset:-3px}
 button:disabled{opacity:.55;cursor:default}
 button[aria-pressed=true]{border-color:var(--mint);background:#173632;color:var(--mint)}
 .workspace{display:grid;grid-template-columns:minmax(0,1fr) 230px;border-bottom:1px solid var(--line)}
@@ -23,12 +25,18 @@ button[aria-pressed=true]{border-color:var(--mint);background:#173632;color:var(
 .canvas{position:relative}
 svg{position:absolute;inset:0;pointer-events:none;fill:none;stroke:#516079;stroke-width:1.5}
 path.active{stroke:var(--mint);stroke-width:2}
-.atom,.write{--accent:var(--mint)}
+.atom,.write,.storeWrite{--accent:var(--mint)}
 .computed,.compute{--accent:#b69bff}
 .effect,.flush{--accent:#ffc678}
-.subscription{--accent:#80bfff}
+.subscription,.optimisticLayer{--accent:#80bfff}
 .error{--accent:#ff8c99}
 .node{position:absolute;display:grid;align-content:center;gap:2px;text-align:left;background:#171f2d;padding:6px 11px;border-radius:9px}
+.node.dimmed{opacity:.28}
+.struct{margin-top:12px;border-top:1px solid var(--line);padding-top:8px}
+.struct summary{cursor:pointer;color:var(--dim);font:12px/1.5 var(--mono)}
+.struct pre{margin:6px 0 0;padding:8px;background:#0b111b;border:1px solid var(--line);border-radius:6px;font:11px/1.45 var(--mono);overflow:auto;max-height:140px}
+.editor{display:flex;gap:6px;margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
+.editor input{flex:1;min-width:0;font:12px/1.4 var(--mono);padding:5px 8px}
 .node b,.subject,.detail{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .node b{color:var(--text);font-weight:600}
 .node small{display:flex;justify-content:space-between;font-size:11px}
