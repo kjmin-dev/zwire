@@ -1115,6 +1115,29 @@ fn scope_drop_runs_active_on_watched_cleanups() {
     );
 }
 
+#[cfg(feature = "sync")]
+#[test]
+fn sync_keys_name_one_live_atom_each() {
+    use crate::{SyncAtom, SyncAtomOptions, SyncScope};
+    let scope = SyncScope::new();
+    let keyed = |key: &str| scope.atom_with_eq(0i64, SyncAtomOptions::new().key(key.to_owned()));
+    let (a, b) = (keyed("a"), keyed("shared"));
+    let key_of = |atom: SyncAtom<i64>| scope.atom_key(atom.id());
+
+    scope.register_atom_key(a, "shared".to_owned()).unwrap();
+    assert_eq!((key_of(a).as_deref(), key_of(b)), (Some("shared"), None));
+    assert_eq!(scope.keyed_atom("a"), None, "an atom has one key");
+
+    // The atom that lost its key must not take it from the new holder.
+    scope.dispose(b);
+    assert_eq!(scope.keyed_atom("shared"), Some(a.id()));
+    scope.dispose(a);
+    assert_eq!((scope.keyed_atom("shared"), key_of(a)), (None, None));
+    let reused = keyed("again");
+    assert_eq!(key_of(reused).as_deref(), Some("again"));
+    assert_eq!(scope.atom_keys().len(), 1);
+}
+
 #[test]
 fn register_keyed_atom_rebind_clears_previous_owner_key() {
     let scope = Scope::new();

@@ -751,6 +751,8 @@ struct SyncScopeInner {
     compute_observers: BTreeMap<u64, extensions::ComputeObserver>,
     flush_observers: BTreeMap<u64, extensions::FlushObserver>,
     keys: BTreeMap<String, NodeId>,
+    /// Inverse of `keys`.
+    key_of: BTreeMap<NodeId, String>,
     labels: BTreeMap<NodeId, String>,
     pollers: BTreeMap<NodeId, Arc<dyn Fn() + Send + Sync>>,
     teardowns: Teardowns<Teardown>,
@@ -787,6 +789,7 @@ impl SyncScopeInner {
             compute_observers: BTreeMap::new(),
             flush_observers: BTreeMap::new(),
             keys: BTreeMap::new(),
+            key_of: BTreeMap::new(),
             labels: BTreeMap::new(),
             pollers: BTreeMap::new(),
             teardowns: Teardowns::default(),
@@ -845,6 +848,21 @@ impl SyncScopeInner {
             self.pollers.get(&id).cloned()
         } else {
             None
+        }
+    }
+
+    /// Makes `key` the only key of `id`, taking it from the atom that holds it.
+    fn assign_key(&mut self, id: NodeId, key: String) {
+        self.release_key(id);
+        if let Some(previous) = self.keys.insert(key.clone(), id) {
+            self.key_of.remove(&previous);
+        }
+        self.key_of.insert(id, key);
+    }
+
+    fn release_key(&mut self, id: NodeId) {
+        if let Some(key) = self.key_of.remove(&id) {
+            self.keys.remove(&key);
         }
     }
 
@@ -2054,7 +2072,7 @@ impl SyncScope {
             drop(inner.add_hook_entry(id, tok, on_watched, on_unwatched));
         }
         if let Some(key) = key {
-            inner.keys.insert(key, id);
+            inner.assign_key(id, key);
         }
         if let Some(label) = label {
             inner.labels.insert(id, label);
@@ -3122,7 +3140,7 @@ impl SyncScope {
             }
             inner.write_epoch += 1;
             let disposed = inner.retire_node(id);
-            inner.keys.retain(|_, registered| *registered != id);
+            inner.release_key(id);
             inner.labels.remove(&id);
             disposed
         };
@@ -3362,6 +3380,7 @@ impl SyncScope {
             let compute_observers = core::mem::take(&mut inner.compute_observers);
             let flush_observers = core::mem::take(&mut inner.flush_observers);
             inner.keys.clear();
+            inner.key_of.clear();
             inner.labels.clear();
             let pollers = core::mem::take(&mut inner.pollers);
             let extensions = core::mem::take(&mut inner.extensions);
