@@ -3230,30 +3230,38 @@ impl SyncScope {
                 .collect()
         };
 
-        self.batch(|| {
-            for oid in root_owners.into_iter().rev() {
-                self.dispose_owner(oid);
-            }
+        // Finish the teardown even if user code panics: a second call returns immediately.
+        let mut panics = CallbackPanics::default();
+        let mut nodes = CallbackPanics::default();
+        panics.run(|| {
+            self.batch(|| {
+                for oid in root_owners.into_iter().rev() {
+                    nodes.run(|| self.dispose_owner(oid));
+                }
 
-            let live_ids: Vec<NodeId> = {
-                let inner = self.read_lock();
-                let sid = inner.scope_id;
-                inner
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, slot)| {
-                        slot.node.as_ref().map(|_| NodeId {
-                            scope_id: sid,
-                            index: idx as u32,
-                            generation: slot.generation,
+                let live_ids: Vec<NodeId> = {
+                    let inner = self.read_lock();
+                    let sid = inner.scope_id;
+                    inner
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, slot)| {
+                            slot.node.as_ref().map(|_| NodeId {
+                                scope_id: sid,
+                                index: idx as u32,
+                                generation: slot.generation,
+                            })
                         })
-                    })
-                    .collect()
-            };
-            for id in live_ids.into_iter().rev() {
-                let _ = self.dispose_id(id);
-            }
+                        .collect()
+                };
+                for id in live_ids.into_iter().rev() {
+                    nodes.run(|| {
+                        let _ = self.dispose_id(id);
+                    });
+                }
+                nodes.finish();
+            });
         });
 
         let (
@@ -3297,15 +3305,17 @@ impl SyncScope {
                 scheduler,
             )
         };
-        drop((
-            error_hooks,
-            observers,
-            compute_observers,
-            flush_observers,
-            pollers,
-            extensions,
-            scheduler,
-        ));
+        panics.run(|| {
+            drop((
+                error_hooks,
+                observers,
+                compute_observers,
+                flush_observers,
+                pollers,
+                extensions,
+                scheduler,
+            ));
+        });
         for cleanup in dispose_cleanups.into_iter().rev() {
             run_sync_unwatch_callback(cleanup);
         }
@@ -3314,6 +3324,7 @@ impl SyncScope {
                 run_sync_unwatch_callback(cleanup);
             }
         }
+        panics.finish();
     }
 
     pub(crate) fn alloc_owner(&self, parent: Option<OwnerId>) -> OwnerId {
@@ -4298,7 +4309,10 @@ impl SyncScope {
                 break;
             }
         }
-        if let Some(payload) = first_panic {
+        // A caller that is already unwinding keeps its own panic; this one was reported above.
+        if let Some(payload) = first_panic
+            && !thread::panicking()
+        {
             std::panic::resume_unwind(payload);
         }
     }

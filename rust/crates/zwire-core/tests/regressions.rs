@@ -4,7 +4,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::panic::AssertUnwindSafe;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::panic::catch_unwind;
 use std::rc::Rc;
@@ -13,7 +13,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use zwire_core::{
-    Atom, Scope, Subscription, SyncAtom, SyncComputedOptions, SyncScope, WeakScope, WeakSyncScope,
+    Atom, AtomOptions, Computed, NodeId, Scope, Scoped, Subscription, SyncAtom, SyncComputed,
+    SyncComputedOptions, SyncScope, WeakScope, WeakSyncScope,
 };
 
 /// Fails instead of hanging the suite when `body` deadlocks.
@@ -27,6 +28,30 @@ fn with_watchdog(body: impl FnOnce() + Send + 'static) {
         Ok(()) | Err(RecvTimeoutError::Disconnected) => worker.join().expect("test body panicked"),
         Err(RecvTimeoutError::Timeout) => panic!("deadlock: the test body never finished"),
     }
+}
+
+/// Runs `body` in a child process so that an abort fails one test instead of the whole suite.
+fn in_child(test: &str, body: impl FnOnce()) {
+    const KEY: &str = "ZWIRE_REGRESSION_CHILD";
+    if std::env::var(KEY).as_deref() == Ok(test) {
+        body();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--nocapture"])
+        .env(KEY, test)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{test} failed in a child process ({}):\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn message(payload: &(dyn core::any::Any + Send)) -> &str {
+    payload.downcast_ref::<&str>().copied().unwrap_or("?")
 }
 
 /// Payload whose destructor reads and writes its own scope.
@@ -400,4 +425,206 @@ fn an_effect_cleanup_may_dispose_its_own_effect() {
         assert_eq!(runs.get(), 0, "variant {kind} ran after disposing itself");
         assert!(slot.borrow().is_none());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Panics overlapping an unwind
+// ---------------------------------------------------------------------------
+
+#[test]
+fn batch_panic_survives_panicking_subscribers() {
+    in_child("batch_panic_survives_panicking_subscribers", || {
+        let scope = Scope::new();
+        let a = scope.atom(0i64);
+        let armed = Rc::new(Cell::new(true));
+        let trip = Rc::clone(&armed);
+        let _bad = scope.subscribe(a, move |_| assert!(!trip.get(), "subscriber"));
+        let trip = Rc::clone(&armed);
+        let _worse = scope.effect(move |cx| {
+            assert!(cx.get(a) == 0 || !trip.get(), "effect");
+            None
+        });
+        let seen = Rc::new(Cell::new(0));
+        let sink = Rc::clone(&seen);
+        let _good = scope.subscribe(a, move |v| sink.set(*v));
+
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            scope.batch(|| {
+                scope.batch(|| {
+                    scope.set(a, 1);
+                    panic!("body");
+                });
+            });
+        }))
+        .unwrap_err();
+        assert_eq!(message(&*payload), "body");
+        assert_eq!(seen.get(), 1, "sibling effects still drain");
+
+        armed.set(false);
+        scope.set(a, 2);
+        assert_eq!(seen.get(), 2, "the scope stays usable");
+        // Outside an unwind the subscriber panic still reaches the writer.
+        armed.set(true);
+        let payload = catch_unwind(AssertUnwindSafe(|| scope.set(a, 3))).unwrap_err();
+        assert_eq!(message(&*payload), "subscriber");
+        assert_eq!(seen.get(), 3);
+    });
+}
+
+#[test]
+fn sync_batch_panic_survives_panicking_subscribers() {
+    in_child("sync_batch_panic_survives_panicking_subscribers", || {
+        let scope = SyncScope::new();
+        let a = scope.atom(0i64);
+        let _bad = scope.subscribe(a, |v| assert!(*v != 1, "subscriber"));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::clone(&seen);
+        let _good = scope.subscribe(a, move |v| {
+            sink.store(usize::try_from(*v).unwrap(), Ordering::SeqCst);
+        });
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            scope.batch(|| {
+                scope.set(a, 1);
+                panic!("body");
+            });
+        }))
+        .unwrap_err();
+        assert_eq!(message(&*payload), "body");
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        scope.set(a, 2);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn disposal_during_an_unwind_contains_subscriber_panics() {
+    struct DisposeOnDrop(Scope, Computed<i64>);
+    impl Drop for DisposeOnDrop {
+        fn drop(&mut self) {
+            self.0.dispose(self.1);
+        }
+    }
+    struct SyncDisposeOnDrop(SyncScope, SyncComputed<i64>);
+    impl Drop for SyncDisposeOnDrop {
+        fn drop(&mut self) {
+            self.0.dispose(self.1);
+        }
+    }
+
+    in_child(
+        "disposal_during_an_unwind_contains_subscriber_panics",
+        || {
+            let scope = Scope::new();
+            let inner = scope.computed(|_| 1i64);
+            let outer = scope.computed(move |cx| cx.try_get(inner).unwrap_or(-1));
+            let _sub = scope.subscribe(outer, |_| panic!("subscriber"));
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = DisposeOnDrop(scope.clone(), inner);
+                panic!("body");
+            }))
+            .unwrap_err();
+            assert_eq!(message(&*payload), "body");
+
+            let scope = SyncScope::new();
+            let inner = scope.computed(|_| 1i64);
+            let outer = scope.computed(move |cx| cx.try_get(inner).unwrap_or(-1));
+            let _sub = scope.subscribe(outer, |_| panic!("subscriber"));
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = SyncDisposeOnDrop(scope.clone(), inner);
+                panic!("body");
+            }))
+            .unwrap_err();
+            assert_eq!(message(&*payload), "body");
+        },
+    );
+}
+
+#[test]
+fn dispose_scope_finishes_after_panicking_cleanups_and_reports_the_first() {
+    in_child(
+        "dispose_scope_finishes_after_panicking_cleanups_and_reports_the_first",
+        || {
+            let scope = Scope::new();
+            let order = Rc::new(RefCell::new(Vec::new()));
+            let log = |name: &'static str| {
+                let order = Rc::clone(&order);
+                move || order.borrow_mut().push(name)
+            };
+            let _live = scope.atom(1i64);
+            scope.on_dispose(log("scope"));
+            scope.on_dispose(|| panic!("scope cleanup"));
+
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                let mut root = scope.owner();
+                root.on_cleanup(log("root"));
+                let mut left = root.child_root();
+                left.on_cleanup(log("left"));
+                let mut right = root.child_root();
+                right.on_cleanup(log("right"));
+                right.on_cleanup(|| panic!("right cleanup"));
+                let mut other = scope.owner();
+                other.on_cleanup(|| panic!("other cleanup"));
+                scope.dispose_scope();
+            }))
+            .unwrap_err();
+
+            assert_eq!(message(&*payload), "other cleanup");
+            assert_eq!(*order.borrow(), ["right", "left", "root", "scope"]);
+            assert_eq!(scope.live_node_count(), 0);
+            assert!(scope.is_disposed());
+        },
+    );
+}
+
+#[test]
+fn dropping_a_scoped_value_during_an_unwind_contains_cleanup_panics() {
+    in_child(
+        "dropping_a_scoped_value_during_an_unwind_contains_cleanup_panics",
+        || {
+            let ran = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&ran);
+            let payload = catch_unwind(AssertUnwindSafe(|| {
+                let _scoped = Scoped::new(|scope| {
+                    scope.on_dispose(move || flag.set(true));
+                    scope.on_dispose(|| panic!("cleanup"));
+                });
+                panic!("body");
+            }))
+            .unwrap_err();
+            assert_eq!(message(&*payload), "body");
+            assert!(ran.get());
+        },
+    );
+}
+
+#[test]
+fn sync_dispose_scope_finishes_when_a_value_panics_on_drop() {
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            assert!(thread::panicking(), "bomb");
+        }
+    }
+    in_child(
+        "sync_dispose_scope_finishes_when_a_value_panics_on_drop",
+        || {
+            let scope = SyncScope::new();
+            let _live = scope.atom(1i64);
+            let _bomb: SyncAtom<Bomb> =
+                scope.atom_with(Bomb, zwire_core::SyncAtomOptions::new().label("bomb"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&ran);
+            scope.on_dispose(move || flag.store(true, Ordering::SeqCst));
+            assert!(catch_unwind(AssertUnwindSafe(|| scope.dispose_scope())).is_err());
+            assert!(ran.load(Ordering::SeqCst));
+            assert_eq!(scope.live_node_count(), 0);
+
+            let scope = Scope::new();
+            let live: Atom<i64> = scope.atom(1i64);
+            let _bomb = scope.atom_with(Bomb, AtomOptions::new());
+            let id: NodeId = live.id();
+            assert!(catch_unwind(AssertUnwindSafe(|| scope.dispose_scope())).is_err());
+            assert!(!scope.dispose_id(id));
+        },
+    );
 }

@@ -15,6 +15,7 @@ use crate::flags::{
 use crate::internal::{
     AnyVal, AtomExt, DraftInterceptor, LayerIntentRecord, ScopeInstrumentation, WriteCaptureFn,
 };
+use crate::panics::{CallbackPanics, run_contained};
 use crate::types::{
     Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, GraphNodeInfo,
     GraphNodeKind, GraphNodeState, HookGuard, NodeId, OwnerId, ScopeMode, Signal, Subscription,
@@ -291,19 +292,6 @@ struct HookEntry {
     watched: Vec<(u64, WatchedCallback)>,
     unwatched: Vec<(u64, UnwatchedCallback)>,
     cleanups: Vec<CleanupFn>,
-}
-
-// During failed startup the subscription guard is already unwinding. Finish all
-// registered cleanups without replacing the startup panic with a second panic.
-fn run_unwatch_callback(callback: impl FnOnce()) {
-    #[cfg(feature = "std")]
-    if std::thread::panicking() {
-        drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(
-            callback,
-        )));
-        return;
-    }
-    callback();
 }
 
 /// Removes a layer's intents. Drop them outside the borrow: updaters own user captures.
@@ -1040,23 +1028,25 @@ impl ScopeInner {
 
 impl Drop for ScopeInner {
     fn drop(&mut self) {
+        let mut panics = CallbackPanics::default();
         let mut owners = core::mem::take(&mut self.owners);
         while let Some(slot) = owners.pop() {
             if let Some(mut owner) = slot.owner {
                 while let Some(mut sub) = owner.subs.pop() {
-                    run_unwatch_callback(|| sub.unsubscribe());
+                    panics.run(|| sub.unsubscribe());
                 }
                 while let Some(cleanup) = owner.cleanups.pop() {
-                    run_unwatch_callback(cleanup);
+                    panics.run(cleanup);
                 }
             }
         }
         let hooks = core::mem::take(&mut self.hooks);
         for (_, entry) in hooks {
             for cleanup in entry.cleanups {
-                run_unwatch_callback(cleanup);
+                panics.run(cleanup);
             }
         }
+        panics.finish();
     }
 }
 
@@ -1177,7 +1167,8 @@ impl Drop for BatchGuard<'_> {
             inner.batch_depth == 0 && (inner.qh.is_some() || !inner.flush_hooks.is_empty())
         };
         if should_flush {
-            self.scope.flush_scope();
+            // A second panic during an unwind would abort the process.
+            run_contained(|| self.scope.flush_scope());
         }
     }
 }
@@ -2301,7 +2292,7 @@ impl Scope {
                         let _ = sc.dispose(runner);
                     }
                     if let Some(c) = cl.take() {
-                        run_unwatch_callback(c);
+                        run_contained(c);
                     }
                 },
             );
@@ -2321,7 +2312,7 @@ impl Scope {
                 let _ = sc.dispose(runner);
             }
             if let Some(c) = cleanup_slot.take() {
-                run_unwatch_callback(c);
+                run_contained(c);
             }
         }))
     }
@@ -2458,7 +2449,7 @@ impl Scope {
                     let _ = sc.dispose(tracked);
                 }
                 if let Some(c) = cleanup_slot.take() {
-                    run_unwatch_callback(c);
+                    run_contained(c);
                 }
             }))
         };
@@ -2546,7 +2537,7 @@ impl Scope {
                     s.unsubscribe();
                 }
                 if let Some(c) = cleanup_slot.take() {
-                    run_unwatch_callback(c);
+                    run_contained(c);
                 }
             }))
         };
@@ -2757,7 +2748,7 @@ impl Scope {
             inner.batch_depth == 0 && inner.qh.is_some()
         };
         if should_flush {
-            self.flush_scope();
+            run_contained(|| self.flush_scope());
         }
         true
     }
@@ -2923,30 +2914,38 @@ impl Scope {
                 .collect()
         };
 
-        self.batch(|| {
-            for oid in root_owners.into_iter().rev() {
-                self.dispose_owner(oid);
-            }
+        // Finish the teardown even if user code panics: a second call returns immediately.
+        let mut panics = CallbackPanics::default();
+        let mut nodes = CallbackPanics::default();
+        panics.run(|| {
+            self.batch(|| {
+                for oid in root_owners.into_iter().rev() {
+                    nodes.run(|| self.dispose_owner(oid));
+                }
 
-            let live_ids: Vec<NodeId> = {
-                let inner = self.inner.borrow();
-                let sid = inner.scope_id;
-                inner
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, slot)| {
-                        slot.node.as_ref().map(|_| NodeId {
-                            scope_id: sid,
-                            index: idx as u32,
-                            generation: slot.generation,
+                let live_ids: Vec<NodeId> = {
+                    let inner = self.inner.borrow();
+                    let sid = inner.scope_id;
+                    inner
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, slot)| {
+                            slot.node.as_ref().map(|_| NodeId {
+                                scope_id: sid,
+                                index: idx as u32,
+                                generation: slot.generation,
+                            })
                         })
-                    })
-                    .collect()
-            };
-            for id in live_ids.into_iter().rev() {
-                let _ = self.dispose_id(id);
-            }
+                        .collect()
+                };
+                for id in live_ids.into_iter().rev() {
+                    nodes.run(|| {
+                        let _ = self.dispose_id(id);
+                    });
+                }
+                nodes.finish();
+            });
         });
 
         let (
@@ -2982,21 +2981,24 @@ impl Scope {
                 scheduler,
             )
         };
-        drop((
-            flush_hooks,
-            write_captures,
-            inst_entries,
-            hydrated,
-            scheduler,
-        ));
+        panics.run(|| {
+            drop((
+                flush_hooks,
+                write_captures,
+                inst_entries,
+                hydrated,
+                scheduler,
+            ));
+        });
         for cleanup in dispose_cleanups.into_iter().rev() {
-            self.untracked(|| run_unwatch_callback(cleanup));
+            panics.run(|| self.untracked(cleanup));
         }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
-                self.untracked(|| run_unwatch_callback(cleanup));
+                panics.run(|| self.untracked(cleanup));
             }
         }
+        panics.finish();
     }
 
     pub(crate) fn alloc_owner(&self, parent: Option<OwnerId>) -> OwnerId {
@@ -3074,7 +3076,7 @@ impl Scope {
             }
         };
         if run_now {
-            self.untracked(|| run_unwatch_callback(cleanup));
+            self.untracked(|| run_contained(cleanup));
         }
     }
 
@@ -3103,46 +3105,47 @@ impl Scope {
         };
 
         self.batch(|| {
+            let mut panics = CallbackPanics::default();
             let mut children = children;
             while let Some(child) = children.pop() {
-                self.dispose_owner(child);
+                panics.run(|| self.dispose_owner(child));
             }
-
-            let (subs, cleanups, nodes) = {
-                let mut inner = self.inner.borrow_mut();
-                let sid = inner.scope_id;
-                let Some(slot) = inner.owners.get_mut(owner.index as usize) else {
-                    return;
+            if let Some(retired) = self.retire_owner(owner) {
+                let drain_all = |o: &mut OwnerNode, panics: &mut CallbackPanics| {
+                    while let Some(mut sub) = o.subs.pop() {
+                        panics.run(|| sub.unsubscribe());
+                    }
+                    while let Some(cleanup) = o.cleanups.pop() {
+                        panics.run(|| self.untracked(cleanup));
+                    }
+                    while let Some(id) = o.nodes.pop() {
+                        panics.run(|| {
+                            let _ = self.dispose_id(id);
+                        });
+                    }
                 };
-                if owner.scope_id != sid || slot.generation != owner.generation {
-                    return;
-                }
-                let retired = slot.owner.take();
-                slot.generation = slot.generation.wrapping_add(1).max(1);
-                inner.free_owners.push(owner.index);
-                match retired {
-                    Some(o) => (o.subs, o.cleanups, o.nodes),
-                    None => return,
-                }
-            };
-
-            let drain_all = |(s, c, n): &mut (Vec<Subscription>, Vec<CleanupFn>, Vec<NodeId>)| {
-                while let Some(mut sub) = s.pop() {
-                    run_unwatch_callback(|| sub.unsubscribe());
-                }
-                while let Some(cleanup) = c.pop() {
-                    self.untracked(|| run_unwatch_callback(cleanup));
-                }
-                while let Some(nid) = n.pop() {
-                    let _ = self.dispose_id(nid);
-                }
-            };
-            let mut guard = DropGuard::new((subs, cleanups, nodes), |mut items| {
-                drain_all(&mut items);
-            });
-            drain_all(&mut guard);
-            drop(DropGuard::dismiss(guard));
+                // Without `std` a panic unwinds through `run`; release the rest regardless.
+                let mut guard = DropGuard::new(retired, |mut retired| {
+                    drain_all(&mut retired, &mut CallbackPanics::default());
+                });
+                drain_all(&mut guard, &mut panics);
+                drop(DropGuard::dismiss(guard));
+            }
+            panics.finish();
         });
+    }
+
+    fn retire_owner(&self, owner: OwnerId) -> Option<OwnerNode> {
+        let mut inner = self.inner.borrow_mut();
+        let sid = inner.scope_id;
+        let slot = inner.owners.get_mut(owner.index as usize)?;
+        if owner.scope_id != sid || slot.generation != owner.generation {
+            return None;
+        }
+        let retired = slot.owner.take();
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        inner.free_owners.push(owner.index);
+        retired
     }
 
     /// Returns the number of currently live nodes (atoms + computeds + active effects) in the
@@ -3162,6 +3165,7 @@ impl Scope {
 
     fn fire_pending_hooks(&self, pending: Vec<(NodeId, bool)>) {
         self.untracked(|| {
+            let mut panics = CallbackPanics::default();
             for (dep, is_watched) in pending {
                 if is_watched {
                     let cbs: Vec<WatchedCallback> = {
@@ -3197,13 +3201,14 @@ impl Scope {
                         }
                     };
                     for c in cleanups {
-                        run_unwatch_callback(c);
+                        panics.run(c);
                     }
                     for u in unwatched {
-                        run_unwatch_callback(|| u());
+                        panics.run(|| u());
                     }
                 }
             }
+            panics.finish();
         });
     }
 
@@ -4164,7 +4169,11 @@ impl Scope {
                     self.notify_flush_instrumentation(total_count);
                 }
 
-                if let Some(panic_payload) = first_panic {
+                // A caller that is already unwinding keeps its own panic; this one was
+                // reported above.
+                if let Some(panic_payload) = first_panic
+                    && !std::thread::panicking()
+                {
                     std::panic::resume_unwind(panic_payload);
                 }
             }

@@ -44,3 +44,13 @@ impl CallbackPanics {
     #[cfg(not(feature = "std"))]
     pub const fn finish(self) {}
 }
+
+/// Runs `f`, discarding its panic when the thread is already unwinding.
+pub(crate) fn run_contained(f: impl FnOnce()) {
+    #[cfg(feature = "std")]
+    if thread::panicking() {
+        drop(catch_unwind(AssertUnwindSafe(f)));
+        return;
+    }
+    f();
+}
