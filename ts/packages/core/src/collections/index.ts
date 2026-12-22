@@ -1280,7 +1280,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
     ch.add(listener);
     return () => {
       ch.delete(listener);
-      if (ch.size === 0) this._ch = undefined;
+      if (ch.size === 0 && this._ch === ch) this._ch = undefined;
     };
   }
 
