@@ -107,6 +107,24 @@ struct WriteRecord {
     prev_base_ver: u64,
 }
 
+/// Finds ids in a list that grows at its end: one by one while it is short, else by index.
+#[derive(Default)]
+struct Positions(BTreeMap<NodeId, usize>);
+
+impl Positions {
+    const LINEAR: usize = 16;
+
+    fn find<T>(&mut self, list: &[T], id: NodeId, id_of: impl Fn(&T) -> NodeId) -> Option<usize> {
+        if list.len() <= Self::LINEAR {
+            return list.iter().position(|entry| id_of(entry) == id);
+        }
+        for (at, entry) in list.iter().enumerate().skip(self.0.len()) {
+            self.0.insert(id_of(entry), at);
+        }
+        self.0.get(&id).copied()
+    }
+}
+
 /// A rebaseable optimistic mutation layer over atoms inside a [`Scope`].
 ///
 /// Overlapping layers fold deterministically in creation order over each atom's committed base
@@ -118,6 +136,7 @@ pub struct OptimisticLayer {
     active: bool,
     first_touched: Option<NodeId>,
     extra_touched: Vec<NodeId>,
+    positions: Positions,
 }
 
 impl fmt::Debug for OptimisticLayer {
@@ -141,6 +160,7 @@ impl OptimisticLayer {
             active: true,
             first_touched: None,
             extra_touched: Vec::new(),
+            positions: Positions::default(),
         }
     }
 
@@ -211,7 +231,11 @@ impl OptimisticLayer {
         } else if self.first_touched.is_none() {
             self.first_touched = Some(id);
             (false, true)
-        } else if self.extra_touched.contains(&id) {
+        } else if self
+            .positions
+            .find(&self.extra_touched, id, |&id| id)
+            .is_some()
+        {
             (true, false)
         } else {
             self.extra_touched.push(id);
@@ -223,6 +247,7 @@ impl OptimisticLayer {
                 self.first_touched = None;
             } else {
                 self.extra_touched.pop();
+                self.positions.0.remove(&id);
             }
         }
         res
@@ -373,6 +398,7 @@ fn atomic_writes<R, E>(
             None
         };
         let undo_cap = Rc::clone(&undo);
+        let positions = RefCell::new(Positions::default());
         let buf_cap = buffered.as_ref().map(Rc::clone);
         let sc_cap = sc.downgrade();
         push_write_capture(
@@ -384,8 +410,9 @@ fn atomic_writes<R, E>(
                 };
                 {
                     let mut list = undo_cap.borrow_mut();
-                    if let Some(slot) = list.iter_mut().find(|(nid, _, _)| *nid == id) {
-                        slot.2 = true;
+                    let known = positions.borrow_mut().find(&list, id, |&(nid, ..)| nid);
+                    if let Some(at) = known {
+                        list[at].2 = true;
                     } else {
                         let (pe, pev) = if has_atom_ext(&sc_cap, id) {
                             get_effective_val_and_ver(&sc_cap, id)
@@ -551,8 +578,8 @@ struct DraftState {
     base: DraftBase,
     closed: bool,
     writes: BTreeMap<NodeId, AnyVal>,
-    read_versions: BTreeMap<NodeId, u64>,
-    read_snapshots: BTreeMap<NodeId, AnyVal>,
+    /// Version and value of every atom that was read.
+    reads: BTreeMap<NodeId, (u64, AnyVal)>,
     computed_memo: BTreeMap<NodeId, AnyVal>,
     memo_depth: usize,
     /// Owners of the atoms that were read. A signal or collection may end before the draft.
@@ -580,7 +607,7 @@ impl DraftOverlay {
             if let Some(staged) = st.writes.get(&id) {
                 return Ok(Rc::clone(staged));
             }
-            if let Some(cached) = st.read_snapshots.get(&id) {
+            if let Some((_, cached)) = st.reads.get(&id) {
                 return Ok(Rc::clone(cached));
             }
         }
@@ -599,10 +626,7 @@ impl DraftOverlay {
         if st.closed {
             return Err(DraftError::Closed);
         }
-        st.read_versions.entry(id).or_insert(ver);
-        st.read_snapshots
-            .entry(id)
-            .or_insert_with(|| Rc::clone(&val));
+        st.reads.entry(id).or_insert_with(|| (ver, Rc::clone(&val)));
         Ok(val)
     }
 
@@ -723,7 +747,7 @@ impl fmt::Debug for Draft {
             s.field("base", &st.base)
                 .field("closed", &st.closed)
                 .field("staged_writes", &st.writes.len())
-                .field("tracked_reads", &st.read_versions.len())
+                .field("tracked_reads", &st.reads.len())
                 .finish_non_exhaustive()
         } else {
             s.field("state", &"<borrowed>").finish()
@@ -746,8 +770,7 @@ impl Draft {
                     base,
                     closed: false,
                     writes: BTreeMap::new(),
-                    read_versions: BTreeMap::new(),
-                    read_snapshots: BTreeMap::new(),
+                    reads: BTreeMap::new(),
                     computed_memo: BTreeMap::new(),
                     memo_depth: 0,
                     guards: BTreeMap::new(),
@@ -888,7 +911,7 @@ impl Draft {
                 let st = self.overlay.state.borrow();
                 (
                     st.base,
-                    st.read_versions.iter().map(|(&k, &v)| (k, v)).collect(),
+                    st.reads.iter().map(|(&id, &(ver, _))| (id, ver)).collect(),
                 )
             };
 
@@ -916,8 +939,7 @@ impl Draft {
         let (_guards, writes) = {
             let mut st = self.overlay.state.borrow_mut();
             st.closed = true;
-            st.read_versions.clear();
-            st.read_snapshots.clear();
+            st.reads.clear();
             st.computed_memo.clear();
             (
                 core::mem::take(&mut st.guards),
@@ -956,8 +978,7 @@ impl Draft {
         }
         st.closed = true;
         st.writes.clear();
-        st.read_versions.clear();
-        st.read_snapshots.clear();
+        st.reads.clear();
         st.computed_memo.clear();
         st.memo_depth = 0;
         let guards = core::mem::take(&mut st.guards);

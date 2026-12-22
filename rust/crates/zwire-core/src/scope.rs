@@ -297,6 +297,9 @@ struct HookEntry {
 
 /// Removes a layer's intents. Drop them outside the borrow: updaters own user captures.
 fn take_layer(intents: &mut Vec<LayerIntentRecord>, layer_seq: u64) -> Vec<LayerIntentRecord> {
+    if intents.iter().all(|rec| rec.layer_seq == layer_seq) {
+        return core::mem::take(intents);
+    }
     intents
         .extract_if(.., |rec| rec.layer_seq == layer_seq)
         .collect()
