@@ -1163,6 +1163,17 @@ async function testLostAnswers(): Promise<void> {
   assert.deepEqual([open.layer.active, t.b.get()], [true, rounds + 1000]);
   t.answer('nack', open.txId);
   assert.deepEqual([open.layer.active, t.b.get()], [false, rounds]);
+
+  // Nor does it bring back old values, even without an LSN.
+  const last = rounds - limit;
+  t.b.set(999);
+  t.answer('ack', sent[last - 1]!, { seq: last, patches: own('v1', last) });
+  t.answer('ack', sent[last - 2]!, { patches: own('v2', last - 1) });
+  t.answer('nack', sent[last - 3]!, { patches: own('v3', last - 2) });
+  assert.equal(t.b.get(), 999);
+  // The transactions that still wait know the newer write.
+  t.answer('ack', sent[last]!, { patches: own('v4', last + 1) });
+  assert.deepEqual([t.b.get(), acks.length], [999, last + 1]);
 }
 
 function random(seed: number): () => number {
