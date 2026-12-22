@@ -26,6 +26,8 @@ export class OwnerNode implements Owner {
   declare _h: (CleanupFn | EffectNode | OwnerNode)[] | undefined;
   /** Entries of `_h` that ended early and are not swept yet; may overcount. */
   declare _n: number;
+  /** Has had child owners. */
+  declare _ko: boolean;
   /** Ends with its last entry (catchError). False once getOwner() has exposed the owner. */
   declare _ap: boolean | undefined;
   declare _eh: ((err: unknown) => void)[] | undefined;
@@ -35,8 +37,12 @@ export class OwnerNode implements Owner {
     this.scope = scope;
     this._p = parent;
     this.flags = this._n = 0;
+    this._ko = false;
     this._h = this._ap = this._eh = this._od = undefined;
-    if (!parent?.disposed) parent?._add(this);
+    if (parent !== undefined && !parent.disposed) {
+      parent._ko = true;
+      parent._add(this);
+    }
   }
 
   get disposed(): boolean {
@@ -54,13 +60,18 @@ export class OwnerNode implements Owner {
    * they outnumber the live ones and are swept together.
    */
   _drop(entry?: EffectNode | OwnerNode): void {
-    let h = this._h;
+    const h = this._h;
     if (h !== undefined) {
       if (h[h.length - 1] === entry) h.pop();
       else this._n++;
       if (this._n * 2 > h.length) {
         this._n = 0;
-        this._h = h = h.filter((c) => typeof c === 'function' || (c.flags & F_DISPOSED) === 0);
+        let w = 0;
+        for (let i = 0; i < h.length; i++) {
+          const c = h[i]!;
+          if (typeof c === 'function' || (c.flags & F_DISPOSED) === 0) h[w++] = c;
+        }
+        h.length = w;
       }
     }
     if (this._ap && !h?.length) {
@@ -117,8 +128,9 @@ export function cleanOwner(o: OwnerNode, od?: CleanupFn): void {
   };
   runUntracked(o.scope, () => {
     if (h !== undefined) {
-      for (let i = h.length; i--;) if (h[i] instanceof OwnerNode) end(h[i]!);
-      for (let i = h.length; i--;) if (!(h[i] instanceof OwnerNode)) end(h[i]!);
+      // Skipped when there is none; those that have ended are no-ops in the second pass.
+      if (o._ko) for (let i = h.length; i--;) if (h[i] instanceof OwnerNode) end(h[i]!);
+      for (let i = h.length; i--;) end(h[i]!);
     }
     if (od !== undefined) end(od);
   });
