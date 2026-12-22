@@ -16,6 +16,7 @@ use crate::internal::{
     AnyVal, AtomExt, DraftInterceptor, LayerIntentRecord, ScopeInstrumentation, WriteCaptureFn,
 };
 use crate::panics::{CallbackPanics, run_contained};
+use crate::teardown::Teardowns;
 use crate::types::{
     Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, GraphNodeInfo,
     GraphNodeKind, GraphNodeState, HookGuard, NodeId, OwnerId, ScopeMode, Signal, Subscription,
@@ -363,6 +364,24 @@ struct InstEntry {
     hooks: ScopeInstrumentation,
 }
 
+enum Teardown {
+    Call(CleanupFn),
+    Child(WeakScope),
+}
+
+impl Teardown {
+    fn run(self) {
+        match self {
+            Self::Call(cleanup) => cleanup(),
+            Self::Child(child) => {
+                if let Some(child) = child.upgrade() {
+                    child.dispose_scope();
+                }
+            }
+        }
+    }
+}
+
 struct OwnerNode {
     parent: Option<OwnerId>,
     children: Vec<OwnerId>,
@@ -408,7 +427,9 @@ pub(crate) struct ScopeInner {
     write_captures: Vec<(u64, WriteCaptureFn)>,
     inst_entries: Vec<InstEntry>,
     extensions: Option<BTreeMap<core::any::TypeId, AnyVal>>,
-    dispose_cleanups: Vec<CleanupFn>,
+    teardowns: Teardowns<Teardown>,
+    /// Parent scope and the key of this scope in its `teardowns`.
+    parent: Option<(WeakScope, u32)>,
     scheduler: Option<Rc<dyn Fn(Box<dyn FnOnce()>)>>,
     sched_pending: bool,
 }
@@ -450,7 +471,8 @@ impl ScopeInner {
             write_captures: Vec::new(),
             inst_entries: Vec::new(),
             extensions: None,
-            dispose_cleanups: Vec::new(),
+            teardowns: Teardowns::default(),
+            parent: None,
             scheduler: None,
             sched_pending: false,
         }
@@ -1026,8 +1048,19 @@ impl ScopeInner {
     }
 }
 
+/// Withdraws a disposed or dropped scope from its parent.
+fn detach_from_parent(parent: Option<(WeakScope, u32)>) {
+    if let Some((parent, key)) = parent
+        && let Some(parent) = parent.upgrade()
+    {
+        let removed = parent.inner.borrow_mut().teardowns.remove(key);
+        drop(removed);
+    }
+}
+
 impl Drop for ScopeInner {
     fn drop(&mut self) {
+        detach_from_parent(self.parent.take());
         let mut panics = CallbackPanics::default();
         let mut owners = core::mem::take(&mut self.owners);
         while let Some(slot) = owners.pop() {
@@ -1305,7 +1338,7 @@ impl Scope {
     /// Creates an isolated child scope that inherits this scope's mode and scheduler.
     ///
     /// Disposing the parent cascades to the child via a [`WeakScope`] (preventing `Rc` cycles).
-    /// Disposing the child early is safe and leaves the parent unaffected.
+    /// Disposing or dropping the child early is safe and leaves nothing behind in the parent.
     pub fn child_scope(&self) -> Self {
         let (mode, scheduler, parent_disposed) = {
             let inner = self.inner.borrow();
@@ -1317,12 +1350,12 @@ impl Scope {
             child.dispose_scope();
             return child;
         }
-        let weak_child = child.downgrade();
-        self.on_dispose(move || {
-            if let Some(c) = weak_child.upgrade() {
-                c.dispose_scope();
-            }
-        });
+        let key = self
+            .inner
+            .borrow_mut()
+            .teardowns
+            .push(Teardown::Child(child.downgrade()));
+        child.inner.borrow_mut().parent = Some((self.downgrade(), key));
         child
     }
 
@@ -1335,7 +1368,7 @@ impl Scope {
             if inner.disposed {
                 true
             } else {
-                inner.dispose_cleanups.push(Box::new(f));
+                inner.teardowns.push(Teardown::Call(Box::new(f)));
                 return;
             }
         };
@@ -2891,14 +2924,14 @@ impl Scope {
     /// Disposes the entire scope, cascading bottom-up LIFO through all live owners, running all
     /// cleanups and unwatch hooks, and releasing all live arena nodes. Safe to call repeatedly.
     pub fn dispose_scope(&self) {
-        let root_owners: Vec<OwnerId> = {
+        let (parent, root_owners): (_, Vec<OwnerId>) = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed {
                 return;
             }
             inner.disposed = true;
             let sid = inner.scope_id;
-            inner
+            let owners = inner
                 .owners
                 .iter()
                 .enumerate()
@@ -2911,8 +2944,10 @@ impl Scope {
                         })
                     })
                 })
-                .collect()
+                .collect();
+            (inner.parent.take(), owners)
         };
+        detach_from_parent(parent);
 
         // Finish the teardown even if user code panics: a second call returns immediately.
         let mut panics = CallbackPanics::default();
@@ -2954,7 +2989,8 @@ impl Scope {
             write_captures,
             inst_entries,
             hydrated,
-            dispose_cleanups,
+            extensions,
+            mut teardowns,
             scheduler,
         ) = {
             let mut inner = self.inner.borrow_mut();
@@ -2969,7 +3005,8 @@ impl Scope {
             inner.labels.clear();
             let hydrated = core::mem::take(&mut inner.hydrated);
             let remaining_hooks = core::mem::take(&mut inner.hooks);
-            let dispose_cleanups = core::mem::take(&mut inner.dispose_cleanups);
+            let extensions = inner.extensions.take();
+            let teardowns = core::mem::take(&mut inner.teardowns);
             let scheduler = inner.scheduler.take();
             (
                 remaining_hooks,
@@ -2977,7 +3014,8 @@ impl Scope {
                 write_captures,
                 inst_entries,
                 hydrated,
-                dispose_cleanups,
+                extensions,
+                teardowns,
                 scheduler,
             )
         };
@@ -2987,11 +3025,12 @@ impl Scope {
                 write_captures,
                 inst_entries,
                 hydrated,
+                extensions,
                 scheduler,
             ));
         });
-        for cleanup in dispose_cleanups.into_iter().rev() {
-            panics.run(|| self.untracked(cleanup));
+        while let Some(teardown) = teardowns.pop() {
+            panics.run(|| self.untracked(|| teardown.run()));
         }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
@@ -3157,6 +3196,12 @@ impl Scope {
             .iter()
             .filter(|s| s.node.is_some())
             .count()
+    }
+
+    /// Slots allocated for children and `on_dispose` callbacks.
+    #[cfg(test)]
+    pub(crate) fn teardown_slot_count(&self) -> usize {
+        self.inner.borrow().teardowns.slot_count()
     }
 
     // -----------------------------------------------------------------------

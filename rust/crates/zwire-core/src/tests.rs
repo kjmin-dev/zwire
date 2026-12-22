@@ -2287,3 +2287,191 @@ fn graph_export_mermaid_and_dot_for_scope_and_sync_scope() {
         assert!(sd.contains(&format!("n{} -> n{};", sa.id().index(), sb.id().index())));
     }
 }
+
+/// Runs the same body against [`Scope`] and `SyncScope`.
+macro_rules! on_both_scopes {
+    ($local:ident, $sync:ident, |$scope:ident| $body:block) => {
+        #[test]
+        fn $local() {
+            let $scope = Scope::new();
+            $body
+        }
+
+        #[cfg(feature = "sync")]
+        #[test]
+        fn $sync() {
+            let $scope = crate::SyncScope::new();
+            $body
+        }
+    };
+}
+
+on_both_scopes!(
+    ended_children_leave_no_trace_in_the_parent,
+    ended_sync_children_leave_no_trace_in_the_parent,
+    |parent| {
+        let kept = parent.child_scope();
+        for _ in 0..200 {
+            let disposed = parent.child_scope();
+            disposed.dispose_scope();
+            drop(parent.child_scope());
+            let nested = parent.child_scope();
+            let grandchild = nested.child_scope();
+            drop(nested);
+            drop(grandchild);
+            drop(disposed);
+        }
+        assert!(
+            parent.teardown_slot_count() <= 4,
+            "{} registrations left for one live child",
+            parent.teardown_slot_count()
+        );
+        parent.dispose_scope();
+        assert!(kept.is_disposed());
+        assert!(parent.child_scope().is_disposed());
+    }
+);
+
+on_both_scopes!(
+    withdrawing_children_keeps_teardown_order,
+    withdrawing_sync_children_keeps_teardown_order,
+    |parent| {
+        use std::sync::{Arc, Mutex};
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let log = |name: &'static str| {
+            let order = Arc::clone(&order);
+            move || order.lock().unwrap().push(name)
+        };
+        let first = parent.child_scope();
+        first.on_dispose(log("first child"));
+        parent.on_dispose(log("a"));
+        let gone = parent.child_scope();
+        gone.on_dispose(log("gone"));
+        parent.on_dispose(log("b"));
+        let tail = parent.child_scope();
+        gone.dispose_scope();
+        drop(tail);
+        parent.on_dispose(log("c"));
+        // Reuses a freed slot, which must not change its place in the order.
+        let last = parent.child_scope();
+        last.on_dispose(log("last child"));
+        parent.on_dispose(log("d"));
+
+        parent.dispose_scope();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["gone", "d", "last child", "c", "b", "a", "first child"]
+        );
+    }
+);
+
+#[test]
+fn disposed_scope_releases_companion_state() {
+    let scope = Scope::new();
+    let state = crate::internal::get_or_init_scope_ext(&scope, || ());
+    let weak = Rc::downgrade(&state);
+    drop(state);
+    assert!(weak.upgrade().is_some());
+    scope.dispose_scope();
+    assert!(weak.upgrade().is_none());
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn children_end_on_other_threads_while_the_parent_is_disposed() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use crate::SyncScope;
+
+    for round in 0..200 {
+        let parent = SyncScope::new();
+        let torn_down = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(4));
+        let workers: Vec<_> = (0..3)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                let children: Vec<_> = (0..16)
+                    .map(|_| {
+                        let child = parent.child_scope();
+                        let count = Arc::clone(&torn_down);
+                        child.on_dispose(move || {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        });
+                        child
+                    })
+                    .collect();
+                let parent = parent.downgrade();
+                thread::spawn(move || {
+                    start.wait();
+                    for (i, child) in children.into_iter().enumerate() {
+                        if i % 2 == 0 {
+                            child.dispose_scope();
+                        }
+                        drop(child);
+                        // Briefly keeps the parent alive, so it can also end on this thread.
+                        if let Some(parent) = parent.upgrade() {
+                            drop(parent.child_scope());
+                        }
+                    }
+                })
+            })
+            .collect();
+        start.wait();
+        if round % 2 == 0 {
+            parent.dispose_scope();
+            assert_eq!(parent.teardown_slot_count(), 0);
+        }
+        drop(parent);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        // Every other child was disposed explicitly. The parent may have reached the rest first.
+        assert!((24..=48).contains(&torn_down.load(Ordering::SeqCst)));
+    }
+}
+
+#[cfg(feature = "sync")]
+#[test]
+fn concurrent_children_do_not_accumulate_in_a_live_parent() {
+    use crate::SyncScope;
+
+    let parent = SyncScope::new();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for i in 0..500 {
+                    let child = parent.child_scope();
+                    if i % 2 == 0 {
+                        child.dispose_scope();
+                    }
+                }
+            });
+        }
+    });
+    // At most one child per thread was alive at any time.
+    assert!(parent.teardown_slot_count() <= 4);
+}
+
+#[test]
+fn child_scope_held_by_a_parent_value_can_end_with_it() {
+    let parent = Scope::new();
+    let holder = parent.atom_with(Some(parent.child_scope()), AtomOptions::new());
+    parent.set(holder, None);
+    parent.set(holder, Some(parent.child_scope()));
+    assert!(parent.dispose(holder));
+    assert!(parent.teardown_slot_count() <= 2);
+
+    #[cfg(feature = "sync")]
+    {
+        let parent = crate::SyncScope::new();
+        let options = crate::SyncAtomOptions::new();
+        let holder = parent.atom_with(Some(parent.child_scope()), options);
+        parent.set(holder, None);
+        parent.set(holder, Some(parent.child_scope()));
+        assert!(parent.dispose(holder));
+        assert!(parent.teardown_slot_count() <= 2);
+    }
+}

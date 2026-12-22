@@ -22,6 +22,7 @@ use crate::flags::{
     F_WATCHING,
 };
 use crate::panics::CallbackPanics;
+use crate::teardown::Teardowns;
 use crate::types::{
     CoreError, ErrorSource, GraphNodeInfo, GraphNodeKind, GraphNodeState, NodeId, OwnerId,
     ScopeMode, WatchOptions,
@@ -679,6 +680,24 @@ struct ThreadBatch {
     after_batch: BTreeMap<u64, Arc<dyn Fn() + Send + Sync>>,
 }
 
+enum Teardown {
+    Call(SyncCleanupFn),
+    Child(WeakSyncScope),
+}
+
+impl Teardown {
+    fn run(self) {
+        match self {
+            Self::Call(cleanup) => cleanup(),
+            Self::Child(child) => {
+                if let Some(child) = child.upgrade() {
+                    child.dispose_scope();
+                }
+            }
+        }
+    }
+}
+
 struct SyncOwnerNode {
     parent: Option<OwnerId>,
     children: Vec<OwnerId>,
@@ -720,7 +739,9 @@ struct SyncScopeInner {
     keys: BTreeMap<String, NodeId>,
     labels: BTreeMap<NodeId, String>,
     pollers: BTreeMap<NodeId, Arc<dyn Fn() + Send + Sync>>,
-    dispose_cleanups: Vec<SyncCleanupFn>,
+    teardowns: Teardowns<Teardown>,
+    /// Parent scope and the key of this scope in its `teardowns`.
+    parent: Option<(WeakSyncScope, u32)>,
     scheduler: Option<Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>>,
     sched_pending: bool,
 }
@@ -754,7 +775,8 @@ impl SyncScopeInner {
             keys: BTreeMap::new(),
             labels: BTreeMap::new(),
             pollers: BTreeMap::new(),
-            dispose_cleanups: Vec::new(),
+            teardowns: Teardowns::default(),
+            parent: None,
             scheduler: None,
             sched_pending: false,
         }
@@ -1303,8 +1325,19 @@ impl SyncScopeInner {
     }
 }
 
+/// Withdraws a disposed or dropped scope from its parent. Call without holding any lock.
+fn detach_from_parent(parent: Option<(WeakSyncScope, u32)>) {
+    if let Some((parent, key)) = parent
+        && let Some(parent) = parent.upgrade()
+    {
+        let removed = parent.lock().teardowns.remove(key);
+        drop(removed);
+    }
+}
+
 impl Drop for SyncScopeInner {
     fn drop(&mut self) {
+        detach_from_parent(self.parent.take());
         let mut owners = core::mem::take(&mut self.owners);
         while let Some(slot) = owners.pop() {
             if let Some(mut owner) = slot.owner {
@@ -1758,7 +1791,7 @@ impl SyncScope {
     /// Creates an isolated child [`SyncScope`] that inherits this scope's mode and scheduler.
     ///
     /// Disposing the parent cascades to the child via a [`WeakSyncScope`] (never a strong `Arc`
-    /// clone). Disposing the child early leaves the parent unaffected.
+    /// clone). Disposing or dropping the child early leaves nothing behind in the parent.
     pub fn child_scope(&self) -> Self {
         let (mode, scheduler, parent_disposed) = {
             let inner = self.read_lock();
@@ -1770,12 +1803,16 @@ impl SyncScope {
             child.dispose_scope();
             return child;
         }
-        let weak_child = child.downgrade();
-        self.on_dispose(move || {
-            if let Some(c) = weak_child.upgrade() {
-                c.dispose_scope();
-            }
-        });
+        let key = {
+            let mut inner = self.lock();
+            // Another thread may have disposed this scope meanwhile.
+            (!inner.disposed).then(|| inner.teardowns.push(Teardown::Child(child.downgrade())))
+        };
+        if let Some(key) = key {
+            child.lock().parent = Some((self.downgrade(), key));
+        } else {
+            child.dispose_scope();
+        }
         child
     }
 
@@ -1788,7 +1825,7 @@ impl SyncScope {
             if inner.disposed {
                 true
             } else {
-                inner.dispose_cleanups.push(Box::new(f));
+                inner.teardowns.push(Teardown::Call(Box::new(f)));
                 return;
             }
         };
@@ -3207,14 +3244,14 @@ impl SyncScope {
     /// cleanups and unwatch hooks outside internal locks, and releasing all live arena nodes.
     /// Safe to call repeatedly.
     pub fn dispose_scope(&self) {
-        let root_owners: Vec<OwnerId> = {
+        let (parent, root_owners): (_, Vec<OwnerId>) = {
             let mut inner = self.lock();
             if inner.disposed {
                 return;
             }
             inner.disposed = true;
             let sid = inner.scope_id;
-            inner
+            let owners = inner
                 .owners
                 .iter()
                 .enumerate()
@@ -3227,8 +3264,10 @@ impl SyncScope {
                         })
                     })
                 })
-                .collect()
+                .collect();
+            (inner.parent.take(), owners)
         };
+        detach_from_parent(parent);
 
         // Finish the teardown even if user code panics: a second call returns immediately.
         let mut panics = CallbackPanics::default();
@@ -3272,7 +3311,7 @@ impl SyncScope {
             flush_observers,
             pollers,
             extensions,
-            dispose_cleanups,
+            mut teardowns,
             scheduler,
         ) = {
             let mut inner = self.lock();
@@ -3291,7 +3330,7 @@ impl SyncScope {
             let pollers = core::mem::take(&mut inner.pollers);
             let extensions = core::mem::take(&mut inner.extensions);
             let remaining_hooks = core::mem::take(&mut inner.hooks);
-            let dispose_cleanups = core::mem::take(&mut inner.dispose_cleanups);
+            let teardowns = core::mem::take(&mut inner.teardowns);
             let scheduler = inner.scheduler.take();
             (
                 remaining_hooks,
@@ -3301,7 +3340,7 @@ impl SyncScope {
                 flush_observers,
                 pollers,
                 extensions,
-                dispose_cleanups,
+                teardowns,
                 scheduler,
             )
         };
@@ -3316,8 +3355,8 @@ impl SyncScope {
                 scheduler,
             ));
         });
-        for cleanup in dispose_cleanups.into_iter().rev() {
-            run_sync_unwatch_callback(cleanup);
+        while let Some(teardown) = teardowns.pop() {
+            run_sync_unwatch_callback(|| teardown.run());
         }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
@@ -3482,6 +3521,12 @@ impl SyncScope {
             .iter()
             .filter(|slot| slot.node.is_some())
             .count()
+    }
+
+    /// Slots allocated for children and `on_dispose` callbacks.
+    #[cfg(test)]
+    pub(crate) fn teardown_slot_count(&self) -> usize {
+        self.read_lock().teardowns.slot_count()
     }
 
     #[cfg(test)]
