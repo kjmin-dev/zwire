@@ -85,7 +85,7 @@ export interface DraftInterceptor {
   writeKey(store: DraftStoreTarget, key: string | symbol, val: unknown, isDel?: boolean): void;
 }
 
-/** A committed write to one key of a store. */
+/** A committed write to one key of a store that holds a plain record. */
 export interface StoreKeyWrite {
   readonly k: string | symbol;
   readonly had: boolean;
@@ -93,10 +93,8 @@ export interface StoreKeyWrite {
   /** False if the key was deleted. */
   readonly has: boolean;
   readonly next: unknown;
-  /** The store held a plain record, so the rest of it did not change. */
-  readonly plain: boolean;
-  /** Whether the store took a snapshot before the write. */
-  readonly snaps: boolean;
+  /** The hook that needed no snapshots before the write. A new observer replaces it. */
+  readonly on: ScopeInstrumentation['onStoreWrite'];
 }
 
 export interface ScopeInstrumentation {
@@ -112,7 +110,7 @@ export interface ScopeInstrumentation {
     layerId: number,
     target?: AtomNode<any>,
   ) => void;
-  /** A write with a `key` has no snapshots of the store unless an observer needs them. */
+  /** Gets snapshots of the store, or the `key` that was written if no observer needs them. */
   onStoreWrite?: (
     store: DraftStoreTarget<any>,
     prevBase: unknown,

@@ -353,35 +353,28 @@ export function resolveScope(scope?: ReactiveScope): ScopeImpl {
   return (scope as ScopeImpl | undefined) ?? (defaultScope as ScopeImpl);
 }
 
-export interface WriteCaptureFn {
-  (
-    target: AtomNode<any> | DraftStoreTarget<any>,
-    prevBase: unknown,
-    nextBase: unknown,
-    prevBaseVer: number,
-    key?: StoreKeyWrite,
-  ): void;
-  needsSnapshot?(store: DraftStoreTarget<any>): boolean;
-}
+/** `prevBaseVer` is negative for a store. Below -1 it only asks whether a snapshot is needed. */
+export type WriteCaptureFn = (
+  target: AtomNode<any> | DraftStoreTarget<any>,
+  prevBase: unknown,
+  nextBase: unknown,
+  prevBaseVer: number,
+  key?: StoreKeyWrite,
+) => boolean | void;
 
 export function needsSnapshot(inst: ScopeInstrumentation, store: DraftStoreTarget<any>): boolean {
   return inst.onStoreWrite !== undefined && (inst.needsSnapshot?.(store) ?? true);
 }
 
-/** Describes the coming write to key `k` of `store`, which holds `data`. */
-export function describeKeyWrite(
+/** Whether a coming write to one key of `store`, which holds `data`, needs no snapshots. */
+export function skipsSnapshot(
   inst: ScopeInstrumentation,
   store: DraftStoreTarget<any>,
   data: object,
-  k: string | symbol,
-  had: boolean,
-  prev: unknown,
-  has: boolean,
-  next: unknown,
-): StoreKeyWrite {
+): boolean {
+  if (needsSnapshot(inst, store)) return false;
   const proto: unknown = Object.getPrototypeOf(data);
-  const plain = proto === null || proto === Object.prototype;
-  return { k, had, prev, has, next, plain, snaps: !plain || needsSnapshot(inst, store) };
+  return proto === Object.prototype || proto === null;
 }
 
 /** A copy of the store data with `writes` applied, or undone if `undo`. */
@@ -466,7 +459,7 @@ export function pushWriteCapture(sc: CaptureScope, capture: WriteCaptureFn): Wri
         },
         needsSnapshot(s) {
           return (
-            (captures[captures.length - 1]?.needsSnapshot?.(s) ?? false) ||
+            captures[captures.length - 1]?.(s, undefined, undefined, -2) === true ||
             (m.base !== undefined && needsSnapshot(m.base, s))
           );
         },

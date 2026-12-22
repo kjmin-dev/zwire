@@ -3,6 +3,7 @@ import {
   AtomNode,
   ScopeImpl,
   defineProp,
+  getBaseInstrumentation,
   getCommittedValue,
   isDraftStoreTarget,
   isLiftedSignal,
@@ -105,7 +106,7 @@ export function enqueueStoreDiff(
   const compare = (k: string, had: boolean, prev: unknown, next: unknown): void => {
     if (!Object.is(had ? prev : undefined, next)) changed.push([k, next]);
   };
-  if (kw?.plain) {
+  if (kw !== undefined) {
     if (typeof kw.k === 'string') compare(kw.k, kw.had, kw.prev, kw.next);
   } else {
     const next = readNext();
@@ -242,6 +243,13 @@ export interface LocalWrites {
   stop: Unsubscribe;
 }
 
+/** The whole committed value after a write that may have come without snapshots. */
+function valueOf(target: object, next: unknown, kw: StoreKeyWrite | undefined): unknown {
+  return next === undefined && kw !== undefined
+    ? (target as DraftStoreTarget)._draftRead('committed')
+    : next;
+}
+
 /** Queues committed local writes of explicit and keyed signals into `pending`. */
 export function trackLocalWrites(
   sc: ScopeImpl,
@@ -287,14 +295,13 @@ export function trackLocalWrites(
     kw?: StoreKeyWrite,
   ): void => {
     if (!isLocal()) return;
-    const readNext = (): unknown =>
-      next === undefined && kw ? (target as DraftStoreTarget)._draftRead('committed') : next;
     const key = byTarget.get(target) ?? findSignalKey(sc, target);
     if (key !== undefined) {
       if (!fields) {
-        enqueue(key, readNext());
+        enqueue(key, valueOf(target, next, kw));
       } else if (isSynced(key)) {
         clearTombstone(sc, key);
+        const readNext = (): unknown => valueOf(target, next, kw);
         if (enqueueStoreDiff(pending, key, prev, readNext, kw)) schedule();
       }
     }
@@ -308,7 +315,11 @@ export function trackLocalWrites(
     stop: registerInstrumentation(sc, {
       onWrite: (t, p, n) => onWrite(t, p, n, false),
       onStoreWrite: (t, p, n, kw) => onWrite(t, p, n, useFieldDeltas(), kw),
-      needsSnapshot: (t) => byRoot.has(t) || keyIndex(sc)?.roots.has(t) === true,
+      // A whole value is a copy per write anyway, except within a settle.
+      needsSnapshot: (t) =>
+        (!useFieldDeltas() && sc._inst === getBaseInstrumentation(sc)) ||
+        byRoot.has(t) ||
+        keyIndex(sc)?.roots.has(t) === true,
     }),
   };
 }

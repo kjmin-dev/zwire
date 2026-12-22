@@ -5,7 +5,6 @@ import {
   ScopeImpl,
   createAtom,
   defineProp,
-  describeKeyWrite,
   emitAtom,
   ensureAtomExt,
   needsSnapshot,
@@ -14,6 +13,7 @@ import {
   resolveScope,
   runBatch,
   runUntracked,
+  skipsSnapshot,
   subscribe,
   type DraftStoreTarget,
   type StoreKeyWrite,
@@ -222,8 +222,11 @@ function reportWrite<T extends Record<string, any>>(
 ): void {
   const inst = s._sc._inst;
   if (inst?.onStoreWrite === undefined) return;
-  const snaps = kw === undefined || kw.snaps || needsSnapshot(inst, s);
-  const next = snaps ? readCommittedSnapshot(s) : undefined;
+  // An observer may have attached during the write.
+  const next =
+    kw === undefined || (kw.on !== inst.onStoreWrite && needsSnapshot(inst, s))
+      ? readCommittedSnapshot(s)
+      : undefined;
   if (kw !== undefined && next !== undefined && prevSnap === undefined) {
     prevSnap = patchKeys(next, [kw], true);
   }
@@ -303,9 +306,12 @@ function writeStoreKey<T extends Record<string, any>>(
   if (isDel ? !hadKey : hadKey && Object.is(curBase, value)) return;
 
   const inst = s._sc._inst;
-  const kw =
-    inst?.onStoreWrite && describeKeyWrite(inst, s, s._d, k, hadKey, curBase, !isDel, value);
-  const prevSnap = kw?.snaps ? readCommittedSnapshot(s) : undefined;
+  const observed = inst?.onStoreWrite !== undefined;
+  const kw: StoreKeyWrite | undefined =
+    observed && skipsSnapshot(inst, s, s._d)
+      ? { k, had: hadKey, prev: curBase, has: !isDel, next: value, on: inst.onStoreWrite }
+      : undefined;
+  const prevSnap = observed && kw === undefined ? readCommittedSnapshot(s) : undefined;
   if (atom === undefined) {
     mutateData(s, k, value, isDel);
     s._del?.delete(k);
@@ -313,7 +319,7 @@ function writeStoreKey<T extends Record<string, any>>(
     finishStoreWrite(s, prevSnap, kw);
     return;
   }
-  if (isDel || s._rv._subs !== undefined || kw !== undefined || atom._ext !== undefined) {
+  if (isDel || s._rv._subs !== undefined || observed || atom._ext !== undefined) {
     runBatch(s._sc, () => commitKeyAtom(s, k, atom, value, isDel, prevSnap, kw));
   } else {
     commitKeyAtom(s, k, atom, value, isDel, prevSnap, kw);
@@ -596,10 +602,16 @@ class ObjectStoreImpl<T extends Record<string, any>>
         unparkKey(this, k, atom);
         const wasDel = this._del !== undefined && this._del.delete(k);
         this._cv++;
-        const inst = this._sc._inst;
-        if (inst?.onStoreWrite === undefined) return;
-        const kw = describeKeyWrite(inst, this, this._d, k, !wasDel, prevBase, true, ext.baseVal);
-        reportWrite(this, undefined, kw);
+        if (this._sc._inst?.onStoreWrite === undefined) return;
+        const next = ext.baseVal;
+        reportWrite(this, undefined, {
+          k,
+          had: !wasDel,
+          prev: prevBase,
+          has: true,
+          next,
+          on: undefined,
+        });
       };
     }
     return atom;

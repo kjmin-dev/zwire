@@ -395,8 +395,9 @@ function storeObservers(): void {
         { a: 10, c: 7 },
       ],
     ]);
+    stop();
     store.setKey('a', 8);
-    assert.deepEqual(written, ['a', 'a']);
+    assert.deepEqual(written, [undefined, 'a'], 'the key comes with a write without snapshots');
     stopFields();
 
     // Undo of nested atomic blocks after writes that skipped their snapshots.

@@ -51,7 +51,10 @@ export function registerInstrumentation(sc: ScopeImpl, hooks: ScopeInstrumentati
     hub = {
       handlers: h,
       observers,
-      needsSnapshot: (s) => observers.some((o) => needsSnapshot(o, s)),
+      needsSnapshot(s) {
+        for (const o of observers) if (needsSnapshot(o, s)) return true;
+        return false;
+      },
     };
   }
   hub.observers.push(hooks);

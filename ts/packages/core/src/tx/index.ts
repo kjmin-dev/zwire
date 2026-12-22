@@ -217,7 +217,14 @@ function runAtomic(
   let mux!: WriteCaptureHandle;
   let rollingBack = false;
   const capture: WriteCaptureFn = (target, prevBase, nextBase, prevBaseVer, key) => {
-    if (rollingBack) return;
+    if (rollingBack) return undefined;
+    if (prevBaseVer < -1) {
+      // Undoing a store takes the snapshot from before its first write only.
+      return (
+        !storeUndo?.has(target as DraftStoreTarget<any>) ||
+        (!sent?.has(target) && shouldForwardCapturedWrite(mux, -1))
+      );
+    }
     if (prevBaseVer < 0) {
       const su = (storeUndo ??= new Map());
       const s = target as DraftStoreTarget<any>;
@@ -236,13 +243,16 @@ function runAtomic(
       }
     }
     if (shouldForwardCapturedWrite(mux, prevBaseVer)) {
+      if (key !== undefined && nextBase === undefined && !sent?.has(target)) {
+        // The first observer attached during this write.
+        nextBase = (target as DraftStoreTarget<any>)._draftRead('committed');
+        prevBase = patchKeys(nextBase as object, [key], true);
+      }
       (bw ??= []).push([target, prevBase, nextBase, prevBaseVer, key]);
       if (prevBaseVer < 0) (sent ??= new Set()).add(target);
     }
+    return undefined;
   };
-  // Undoing a store takes the snapshot from before its first write only.
-  capture.needsSnapshot = (s) =>
-    !storeUndo?.has(s) || (!sent?.has(s) && shouldForwardCapturedWrite(mux, -1));
   mux = pushWriteCapture(sc, capture);
   try {
     fn();
