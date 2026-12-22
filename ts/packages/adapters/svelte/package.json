@@ -58,6 +58,18 @@
       "types": "./dist/protocol.d.ts",
       "default": "./dist/protocol.js"
     },
+    "./HydrationBoundary.svelte": {
+      "types": "./dist/protocol-boundary.d.ts",
+      "default": "./dist/HydrationBoundary.svelte"
+    },
+    "./devtools": {
+      "types": "./dist/devtools.d.ts",
+      "default": "./dist/devtools.js"
+    },
+    "./DevtoolsPanel.svelte": {
+      "types": "./dist/devtools-panel.d.ts",
+      "default": "./dist/DevtoolsPanel.svelte"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {

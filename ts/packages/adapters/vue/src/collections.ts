@@ -1,5 +1,12 @@
 import { computed, toRaw, toValue, type MaybeRefOrGetter, type Ref } from 'vue';
 import type { ReadableSignal } from '@zwire/core';
+import {
+  createAggregate,
+  createGroupBy,
+  type AggregateOptions,
+  type GroupByOptions,
+  type QueryCollection,
+} from '@zwire/core/collections';
 import { useSignal } from './index.ts';
 import { assertEffectScope, type HookOptions } from './context.ts';
 
@@ -108,4 +115,29 @@ export function useCollectionIndexedSize(
 ): Readonly<Ref<number>> {
   assertEffectScope('useCollectionIndexedSize');
   return useSignal(() => toRaw(toValue(collection)).indexedSizeSignal, options);
+}
+
+/** Any collection supporting `createAggregate` / `createGroupBy` (`QueryCollection`, `TransactionalCollection`). */
+export type AggregateSource<T> = Pick<QueryCollection<T, any>, 'range'>;
+
+/** Reactive aggregate derived over all indexed rows of a collection. */
+export function useCollectionAggregate<T, A>(
+  collection: MaybeRefOrGetter<AggregateSource<T>>,
+  reducer: (items: readonly T[]) => A,
+  options?: AggregateOptions<A>,
+): Readonly<Ref<A>> {
+  assertEffectScope('useCollectionAggregate');
+  const signal = computed(() => createAggregate(toRaw(toValue(collection)), reducer, options));
+  return useSignal(signal, options);
+}
+
+/** Reactive grouping of all indexed rows of a collection, preserving sort order per group. */
+export function useCollectionGroupBy<T, G>(
+  collection: MaybeRefOrGetter<AggregateSource<T>>,
+  keyOf: (item: T) => G,
+  options?: GroupByOptions<T, G>,
+): Readonly<Ref<ReadonlyMap<G, readonly T[]>>> {
+  assertEffectScope('useCollectionGroupBy');
+  const signal = computed(() => createGroupBy(toRaw(toValue(collection)), keyOf, options));
+  return useSignal(signal, options);
 }

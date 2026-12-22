@@ -1,12 +1,29 @@
 import assert from 'node:assert/strict';
 import {
+  useCollectionAggregate,
+  useCollectionGroupBy,
   useCollectionItem,
   useCollectionRange,
   useCollectionSize,
   useCollectionTopK,
 } from '@zwire/react/collections';
-import { HydrationBoundary, useHydrate, useSyncBridge } from '@zwire/react/protocol';
-import type { StatePatch, SyncAdapter } from '@zwire/core/protocol';
+import {
+  HydrationBoundary,
+  useCollectionSyncBridge,
+  useHydrate,
+  useSyncBridge,
+  useWireSession,
+} from '@zwire/react/protocol';
+import { DevtoolsPanel, useDevtools } from '@zwire/react/devtools';
+import type {
+  CollectionPatch,
+  CollectionSyncAdapter,
+  StatePatch,
+  SyncAdapter,
+  WireFrame,
+  WireFrameAdapter,
+} from '@zwire/core/protocol';
+import { createQueryCollection } from '@zwire/core/collections';
 import { useResource, useSuspenseResource } from '@zwire/react/resource';
 import { describeFlow, flowFixture, flowModel } from './adapters/flows.ts';
 import { resource } from '@zwire/core/resource';
@@ -975,6 +992,91 @@ async function testClientHooksWithDom(): Promise<void> {
         await act(async () => syncRoot.unmount());
         assert.strictEqual(disconnects, 3, 'unmount disposes the bridge');
         disposeScope(syncScope);
+      }
+
+      // useCollectionAggregate, useCollectionGroupBy, useCollectionSyncBridge, useWireSession, useDevtools & DevtoolsPanel
+      {
+        const extScope = createScope();
+        type Row = { id: number; side: 'buy' | 'sell'; qty: number };
+        const book = createQueryCollection<Row, number>({
+          scope: extScope,
+          getId: (r) => r.id,
+          compare: (a, b) => a.id - b.id,
+        });
+        book.upsert({ id: 1, side: 'buy', qty: 10 });
+        book.upsert({ id: 2, side: 'sell', qty: 5 });
+        book.upsert({ id: 3, side: 'buy', qty: 20 });
+
+        const pushedCols: CollectionPatch[][] = [];
+        const sentFrames: WireFrame[] = [];
+        let deliverFrame: ((f: WireFrame) => void) | undefined;
+        const colAdapter: CollectionSyncAdapter = {
+          push(p) {
+            pushedCols.push([...p]);
+          },
+          subscribe() {
+            return () => {};
+          },
+        };
+        const frameAdapter: WireFrameAdapter = {
+          send(f) {
+            sentFrames.push(f);
+          },
+          subscribe(cb) {
+            deliverFrame = cb;
+            return () => {
+              deliverFrame = undefined;
+            };
+          },
+        };
+        const sumQty = (rows: readonly Row[]): number => rows.reduce((s, r) => s + r.qty, 0);
+        const bySide = (r: Row): 'buy' | 'sell' => r.side;
+        let dtRef: ReturnType<typeof useDevtools> | undefined;
+        function ExtendedView(): ReactElement {
+          const total = useCollectionAggregate(book, sumQty);
+          const groups = useCollectionGroupBy(book, bySide);
+          useCollectionSyncBridge(colAdapter, { collections: { book } });
+          const session = useWireSession(frameAdapter, { role: 'client', peerId: 'react_cli' });
+          const dt = useDevtools();
+          useInsertionEffect(() => {
+            dtRef = dt;
+          });
+          return createElement(
+            'div',
+            null,
+            createElement(
+              'span',
+              { id: 'ext-summary' },
+              `${total}:${groups.get('buy')?.length ?? 0}:${session.state}`,
+            ),
+            createElement(DevtoolsPanel, { scope: extScope }),
+          );
+        }
+        const extContainer = win.document.createElement('div');
+        win.document.body.appendChild(extContainer);
+        const extRoot = createRoot(extContainer as unknown as Element);
+        await act(async () => {
+          extRoot.render(
+            createElement(ScopeProvider, { scope: extScope }, createElement(ExtendedView)),
+          );
+        });
+        assert.strictEqual(extContainer.querySelector('#ext-summary')?.textContent, '35:2:idle');
+        assert.ok(sentFrames.some((f) => f.type === 'hello'));
+        await act(async () => {
+          deliverFrame?.({
+            v: 5,
+            type: 'welcome',
+            peerId: 'srv',
+            capabilities: ['resume', 'ack'],
+            seq: 1,
+          });
+          book.upsert({ id: 4, side: 'buy', qty: 15 });
+        });
+        assert.strictEqual(extContainer.querySelector('#ext-summary')?.textContent, '50:3:ready');
+        assert.strictEqual(pushedCols.length, 1);
+        assert.ok(dtRef !== undefined && dtRef.toMermaid().startsWith('graph LR'));
+        await act(async () => extRoot.unmount());
+        disposeScope(extScope);
       }
     }
   } finally {

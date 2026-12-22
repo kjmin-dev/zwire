@@ -1,24 +1,48 @@
 import {
   defineComponent,
+  ref,
   toRaw,
   toValue,
   watch,
   watchEffect,
   type DefineSetupFnComponent,
   type MaybeRefOrGetter,
+  type Ref,
 } from 'vue';
 import type { ReactiveScope } from '@zwire/core';
 import {
+  createCollectionSyncBridge,
   createSyncBridge,
+  createWireSession,
   hydrate,
+  type AckFrame,
+  type AckOptions,
+  type BindOptimisticOptions,
+  type CollectionSyncAdapter,
+  type CollectionSyncBridgeHandle,
+  type CollectionSyncBridgeOptions,
   type HydratedState,
+  type NackOptions,
+  type OptimisticLayerLike,
+  type SendErrorOptions,
+  type SendOptimisticResult,
+  type StatePatch,
   type SyncAdapter,
   type SyncBridgeHandle,
   type SyncBridgeOptions,
+  type WireCapability,
+  type WireErrorCode,
+  type WireFrameAdapter,
+  type WireSeq,
+  type WireSessionHandle,
+  type WireSessionOptions,
+  type WireSessionState,
 } from '@zwire/core/protocol';
 import { assertEffectScope, scopeSource, type HookOptions } from './context.ts';
 
 export type SyncBridgeAdapterInput = MaybeRefOrGetter<SyncAdapter | undefined>;
+export type CollectionSyncAdapterInput = MaybeRefOrGetter<CollectionSyncAdapter | undefined>;
+export type WireFrameAdapterInput = MaybeRefOrGetter<WireFrameAdapter | undefined>;
 
 export interface UseSyncBridgeOptions extends Omit<SyncBridgeOptions, 'scope'> {
   scope?: ReactiveScope;
@@ -29,6 +53,51 @@ export interface UseSyncBridgeOptions extends Omit<SyncBridgeOptions, 'scope'> {
 export interface SyncBridgeControl {
   readonly pendingCount: number;
   deleteKey(key: string): void;
+  flush(): void;
+}
+
+export interface UseCollectionSyncBridgeOptions extends Omit<CollectionSyncBridgeOptions, 'scope'> {
+  scope?: ReactiveScope;
+  /** When `false`, the bridge stays detached until enabled. Defaults to `true`. */
+  enabled?: MaybeRefOrGetter<boolean>;
+}
+
+export interface CollectionSyncBridgeControl {
+  readonly pendingCount: number;
+  flush(): void;
+}
+
+export interface UseWireSessionOptions extends Omit<WireSessionOptions, 'scope'> {
+  scope?: ReactiveScope;
+  /** When `false`, the session stays detached until enabled. Defaults to `true`. */
+  enabled?: MaybeRefOrGetter<boolean>;
+}
+
+export interface WireSessionControl {
+  readonly state: Readonly<Ref<WireSessionState>>;
+  readonly peerId: string | undefined;
+  readonly negotiatedCapabilities: Readonly<Ref<readonly WireCapability[]>>;
+  readonly lastAppliedSeq: Readonly<Ref<WireSeq>>;
+  readonly lastRttMs: number | undefined;
+  readonly pendingCount: number;
+  handshake(afterSeq?: WireSeq): void;
+  resume(afterSeq?: WireSeq): void;
+  ping(): void;
+  sendSnapshot(): void;
+  deleteKey(key: string): void;
+  bindOptimistic(
+    txId: string,
+    layer: OptimisticLayerLike,
+    options?: BindOptimisticOptions,
+  ): Promise<AckFrame>;
+  sendOptimistic(
+    layer: OptimisticLayerLike,
+    patches: readonly Omit<StatePatch, 'txId' | 'origin'>[],
+    options?: BindOptimisticOptions,
+  ): SendOptimisticResult | undefined;
+  ack(txId: string, options?: AckOptions): void;
+  nack(txId: string, code: WireErrorCode, options?: NackOptions): void;
+  sendError(code: WireErrorCode, message: string, options?: SendErrorOptions): void;
   flush(): void;
 }
 
@@ -104,6 +173,143 @@ export function useSyncBridge(
     },
     deleteKey(key: string): void {
       active?.deleteKey(key);
+    },
+    flush(): void {
+      active?.flush();
+    },
+  };
+}
+
+/** Attaches a lifecycle-bound `CollectionSyncBridge` inside `setup()` or an effect scope. */
+export function useCollectionSyncBridge(
+  adapter: CollectionSyncAdapterInput,
+  options: UseCollectionSyncBridgeOptions,
+): CollectionSyncBridgeControl {
+  assertEffectScope('useCollectionSyncBridge');
+  const source = scopeSource(options.scope);
+  let active: CollectionSyncBridgeHandle | undefined;
+  watchEffect((onCleanup) => {
+    const enabled = options.enabled !== undefined ? toValue(options.enabled) : true;
+    const rawAdapter = toValue(adapter);
+    if (!enabled || rawAdapter === undefined) return;
+    const bridge = createCollectionSyncBridge(toRaw(rawAdapter), {
+      ...options,
+      scope: toRaw(toValue(source)),
+    });
+    active = bridge;
+    onCleanup(() => {
+      active = undefined;
+      bridge.dispose();
+    });
+  });
+  return {
+    get pendingCount(): number {
+      return active?.pendingCount ?? 0;
+    },
+    flush(): void {
+      active?.flush();
+    },
+  };
+}
+
+/** Attaches a lifecycle-bound Wire Protocol v5 `WireSession` inside `setup()` or an effect scope. */
+export function useWireSession(
+  adapter: WireFrameAdapterInput,
+  options?: UseWireSessionOptions,
+): WireSessionControl {
+  assertEffectScope('useWireSession');
+  const source = scopeSource(options?.scope);
+  const stateRef = ref<WireSessionState>('idle');
+  const capsRef = ref<readonly WireCapability[]>([]);
+  const seqRef = ref<WireSeq>(0);
+  let active: WireSessionHandle | undefined;
+
+  const syncRefs = (): void => {
+    stateRef.value = active?.state ?? 'idle';
+    capsRef.value = active?.negotiatedCapabilities ?? [];
+    seqRef.value = active?.lastAppliedSeq ?? 0;
+  };
+
+  watchEffect((onCleanup) => {
+    const enabled = options?.enabled !== undefined ? toValue(options.enabled) : true;
+    const rawAdapter = toValue(adapter);
+    if (!enabled || rawAdapter === undefined) {
+      syncRefs();
+      return;
+    }
+    const session = createWireSession(toRaw(toValue(source)), toRaw(rawAdapter), {
+      ...options,
+      onReady(caps, headSeq) {
+        syncRefs();
+        options?.onReady?.(caps, headSeq);
+      },
+      onGap(expected, received) {
+        syncRefs();
+        options?.onGap?.(expected, received);
+      },
+      onProtocolError(frame) {
+        syncRefs();
+        options?.onProtocolError?.(frame);
+      },
+      onHeartbeatTimeout() {
+        syncRefs();
+        options?.onHeartbeatTimeout?.();
+      },
+    });
+    active = session;
+    syncRefs();
+    onCleanup(() => {
+      active = undefined;
+      session.dispose();
+      syncRefs();
+    });
+  });
+
+  return {
+    state: stateRef,
+    get peerId(): string | undefined {
+      return active?.peerId;
+    },
+    negotiatedCapabilities: capsRef,
+    lastAppliedSeq: seqRef,
+    get lastRttMs(): number | undefined {
+      return active?.lastRttMs;
+    },
+    get pendingCount(): number {
+      return active?.pendingCount ?? 0;
+    },
+    handshake(afterSeq?: WireSeq): void {
+      active?.handshake(afterSeq);
+      syncRefs();
+    },
+    resume(afterSeq?: WireSeq): void {
+      active?.resume(afterSeq);
+      syncRefs();
+    },
+    ping(): void {
+      active?.ping();
+    },
+    sendSnapshot(): void {
+      active?.sendSnapshot();
+    },
+    deleteKey(key: string): void {
+      active?.deleteKey(key);
+    },
+    bindOptimistic(txId, layer, bindOpts): Promise<AckFrame> {
+      if (!active) return Promise.reject(new Error('WireSession is not attached'));
+      return active.bindOptimistic(txId, layer, bindOpts);
+    },
+    sendOptimistic(layer, patches, bindOpts): SendOptimisticResult | undefined {
+      return active?.sendOptimistic(layer, patches, bindOpts);
+    },
+    ack(txId, ackOpts): void {
+      active?.ack(txId, ackOpts);
+    },
+    nack(txId, code, nackOpts): void {
+      active?.nack(txId, code, nackOpts);
+    },
+    sendError(code, message, errOpts): void {
+      active?.sendError(code, message, errOpts);
     },
     flush(): void {
       active?.flush();

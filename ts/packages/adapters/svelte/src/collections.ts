@@ -1,4 +1,11 @@
 import type { ReadableSignal } from '@zwire/core';
+import {
+  createAggregate,
+  createGroupBy,
+  type AggregateOptions,
+  type GroupByOptions,
+  type QueryCollection,
+} from '@zwire/core/collections';
 import { useSignal, type HookOptions, type MaybeGetter, type SignalRef } from './index.ts';
 
 export interface CollectionViewOptions<T> extends HookOptions {
@@ -125,4 +132,27 @@ export function useCollectionIndexedSize(
   options?: HookOptions,
 ): SignalRef<number> {
   return useSignal(() => read(collection).indexedSizeSignal, options);
+}
+
+/** Any collection supporting `createAggregate` / `createGroupBy` (`QueryCollection`, `TransactionalCollection`). */
+export type AggregateSource<T> = Pick<QueryCollection<T, any>, 'range'>;
+
+/** Reactive aggregate derived over all indexed rows of a collection. */
+export function useCollectionAggregate<T, A>(
+  collection: MaybeGetter<AggregateSource<T>>,
+  reducer: (items: readonly T[]) => A,
+  options?: AggregateOptions<A>,
+): SignalRef<A> {
+  const build = latest((source: AggregateSource<T>) => createAggregate(source, reducer, options));
+  return useSignal(() => build(read(collection)), options);
+}
+
+/** Reactive grouping of all indexed rows of a collection, preserving sort order per group. */
+export function useCollectionGroupBy<T, G>(
+  collection: MaybeGetter<AggregateSource<T>>,
+  keyOf: (item: T) => G,
+  options?: GroupByOptions<T, G>,
+): SignalRef<ReadonlyMap<G, readonly T[]>> {
+  const build = latest((source: AggregateSource<T>) => createGroupBy(source, keyOf, options));
+  return useSignal(() => build(read(collection)), options);
 }

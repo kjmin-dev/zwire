@@ -2,6 +2,13 @@
 
 import { useMemo } from 'react';
 import type { ReadableSignal } from '@zwire/core';
+import {
+  createAggregate,
+  createGroupBy,
+  type AggregateOptions,
+  type GroupByOptions,
+  type QueryCollection,
+} from '@zwire/core/collections';
 import { useSignal, type HookOptions } from './index.ts';
 
 export interface CollectionViewOptions<T> extends HookOptions {
@@ -103,4 +110,47 @@ export function useCollectionIndexedSize(
   options?: HookOptions,
 ): number {
   return useSignal(collection.indexedSizeSignal, options);
+}
+
+/** Any collection supporting `createAggregate` / `createGroupBy` (`QueryCollection`, `TransactionalCollection`). */
+export type AggregateSource<T> = Pick<QueryCollection<T, any>, 'range'>;
+
+/** Reactive aggregate derived over all indexed rows of a collection. */
+export function useCollectionAggregate<T, A>(
+  collection: AggregateSource<T>,
+  reducer: (items: readonly T[]) => A,
+  options?: AggregateOptions<A>,
+): A {
+  const equals = options?.equals;
+  const scope = options?.scope;
+  const signal = useMemo(
+    () =>
+      createAggregate(
+        collection,
+        reducer,
+        equals !== undefined || scope !== undefined ? { equals, scope } : undefined,
+      ),
+    [collection, reducer, equals, scope],
+  );
+  return useSignal(signal, options);
+}
+
+/** Reactive grouping of all indexed rows of a collection, preserving sort order per group. */
+export function useCollectionGroupBy<T, G>(
+  collection: AggregateSource<T>,
+  keyOf: (item: T) => G,
+  options?: GroupByOptions<T, G>,
+): ReadonlyMap<G, readonly T[]> {
+  const equals = options?.equals;
+  const scope = options?.scope;
+  const signal = useMemo(
+    () =>
+      createGroupBy(
+        collection,
+        keyOf,
+        equals !== undefined || scope !== undefined ? { equals, scope } : undefined,
+      ),
+    [collection, keyOf, equals, scope],
+  );
+  return useSignal(signal, options);
 }
