@@ -691,15 +691,17 @@ where
             let keys = touched.finish(rev);
             (out, rev, collect_dirty_watched(&mut state), keys)
         };
+        let is_unseen = dirty.is_empty() && keys.is_empty();
+        let clock = &self.inner.clock;
+        let wants_revision =
+            || self.scope.has_commit_observers() || clock.watchers.load(AtomicOrdering::SeqCst) > 0;
         let views_and_revision = || {
             for (view, version, rows) in dirty {
                 view.publish(&self.scope, version, rows, false);
             }
-            let clock = &self.inner.clock;
-            let observed = self.scope.has_commit_observers();
-            if observed || clock.watchers.load(AtomicOrdering::SeqCst) > 0 {
+            if wants_revision() {
                 let advanced = clock.publish(&self.scope, rev, false);
-                if observed && !advanced {
+                if self.scope.has_commit_observers() && !advanced {
                     // A racing writer already published a newer revision, which also invalidates
                     // every window for this write. Re-commit that revision unchanged so commit
                     // observers still receive exactly one revision event per write.
@@ -708,6 +710,9 @@ where
             }
         };
         let publish = || {
+            if is_unseen && !wants_revision() {
+                return;
+            }
             self.scope.batch(|| {
                 if keys.is_empty() {
                     views_and_revision();

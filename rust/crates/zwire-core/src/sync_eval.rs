@@ -12,9 +12,9 @@ const INLINE: usize = 4;
 /// Entries searched one by one before hashing pays off.
 const LINEAR: usize = 16;
 
-/// Multiplicative hash for ids the arena handed out, which need no protection from collisions.
+/// Multiplicative hash for ids of nodes and threads, which need no protection from collisions.
 #[derive(Default)]
-struct IdHasher(u64);
+pub(super) struct IdHasher(u64);
 
 impl Hasher for IdHasher {
     fn write(&mut self, bytes: &[u8]) {
@@ -44,7 +44,7 @@ impl Hasher for IdHasher {
     }
 }
 
-type ById = BuildHasherDefault<IdHasher>;
+pub(super) type ById = BuildHasherDefault<IdHasher>;
 
 /// Dependencies of a running evaluation in the order of their first read.
 #[derive(Default)]

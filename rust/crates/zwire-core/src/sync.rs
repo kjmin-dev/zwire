@@ -12,7 +12,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::mem::DropGuard;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
 use std::thread::{self, ThreadId};
 
@@ -37,7 +37,7 @@ pub type SyncVal = Arc<dyn Any + Send + Sync>;
 const MAX_COMPUTE_RETRIES: usize = 128;
 #[path = "sync_eval.rs"]
 mod eval;
-use eval::{EvalSnapshot, Recorded};
+use eval::{ById, EvalSnapshot, Recorded};
 #[path = "sync_extensions.rs"]
 mod extensions;
 use extensions::{BaseObserver, SyncOverlay};
@@ -704,7 +704,7 @@ struct SyncHookEntry {
 struct ThreadBatch {
     depth: u32,
     effects: Vec<NodeId>,
-    seen: BTreeSet<NodeId>,
+    seen: HashSet<NodeId, ById>,
     after_batch: BTreeMap<u64, Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -762,7 +762,7 @@ struct SyncScopeInner {
     stk: Vec<u32>,
     qh: Option<NodeId>,
     qt: Option<NodeId>,
-    thread_batches: HashMap<ThreadId, ThreadBatch>,
+    thread_batches: HashMap<ThreadId, ThreadBatch, ById>,
     hooks: BTreeMap<NodeId, SyncHookEntry>,
     error_hooks: Vec<(u64, SyncErrorCallback)>,
     extensions: BTreeMap<TypeId, SyncVal>,
@@ -800,7 +800,7 @@ impl SyncScopeInner {
             stk: Vec::new(),
             qh: None,
             qt: None,
-            thread_batches: HashMap::new(),
+            thread_batches: HashMap::default(),
             hooks: BTreeMap::new(),
             error_hooks: Vec::new(),
             extensions: BTreeMap::new(),
@@ -2406,7 +2406,7 @@ impl SyncScope {
                 ThreadBatch {
                     depth: 0,
                     effects: Vec::new(),
-                    seen: BTreeSet::new(),
+                    seen: HashSet::default(),
                     after_batch: BTreeMap::new(),
                 }
             });
