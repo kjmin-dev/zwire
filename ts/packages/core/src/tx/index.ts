@@ -199,8 +199,13 @@ function runAtomic(
     if (rollingBack) return;
     if (prevBaseVer < 0) {
       const su = (storeUndo ??= new Map());
-      if (!su.has(target as DraftStoreTarget<any>))
-        su.set(target as DraftStoreTarget<any>, prevBase);
+      const s = target as DraftStoreTarget<any>;
+      const seen = su.get(s);
+      // Stores report whole snapshots, collections one Map of prior rows per write.
+      if (seen === undefined) su.set(s, prevBase instanceof Map ? new Map(prevBase) : prevBase);
+      else if (seen instanceof Map) {
+        for (const [k, v] of prevBase as Map<unknown, unknown>) if (!seen.has(k)) seen.set(k, v);
+      }
     } else if (target !== t0) {
       const m = (undo ??= new Map());
       const a = target as AtomNode<any>;

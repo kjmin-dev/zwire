@@ -1538,30 +1538,21 @@ export function createTransactionalCollection<T, K = number>(
   });
   const EMPTY_DELTA: ReadonlyMap<K, OverlayEntry<T>> = new Map();
   const overlay = createAtom<OverlayState<T, K>>(scope, { rev: base._ver, delta: EMPTY_DELTA });
-  let activeUndo: Map<K, OverlayEntry<T>> | undefined;
-  let activeOnSW: unknown;
 
-  function captureUndo(keys: readonly K[]): void {
+  function captureUndo(keys: Iterable<K>): void {
     const onStoreWrite = scope._inst?.onStoreWrite;
     if (onStoreWrite === undefined) return;
-    const first = activeUndo === undefined || activeOnSW !== onStoreWrite;
-    if (first) {
-      activeUndo = new Map<K, OverlayEntry<T>>();
-      activeOnSW = onStoreWrite;
-      scheduleFlushHook(scope, () => {
-        activeUndo = undefined;
-        activeOnSW = undefined;
-      });
-    }
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      if (!activeUndo!.has(k)) {
-        activeUndo!.set(k, base.has(k) ? (base.get(k) as T) : TOMBSTONE);
-      }
-    }
-    if (first) {
-      onStoreWrite(draftTarget, activeUndo, new Map(activeUndo));
-    }
+    const undo = new Map<K, OverlayEntry<T>>();
+    for (const k of keys) undo.set(k, lookupInDelta(EMPTY_DELTA, k));
+    onStoreWrite(draftTarget, undo, undo);
+  }
+
+  function commitBase(write: () => void): void {
+    runBatch(scope, () => {
+      const ver = base._ver;
+      write();
+      if (base._ver !== ver) overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+    });
   }
 
   type DraftOverlayState = readonly [
@@ -1593,24 +1584,12 @@ export function createTransactionalCollection<T, K = number>(
       const delta = Array.isArray(payload)
         ? (payload[1] as ReadonlyMap<K, OverlayEntry<T>>)
         : (payload as ReadonlyMap<K, OverlayEntry<T>>);
-      if (delta === activeUndo) {
-        activeUndo = undefined;
-        activeOnSW = undefined;
-      } else if (delta.size > 0 && scope._inst?.onStoreWrite !== undefined) {
-        captureUndo(Array.from(delta.keys()));
-      }
       if (delta.size === 0) return;
-      runBatch(scope, () => {
-        const prevVer = base._ver;
+      captureUndo(delta.keys());
+      commitBase(() => {
         for (const [k, entry] of delta) {
-          if (entry === TOMBSTONE) {
-            base.delete(k);
-          } else {
-            base.upsert(entry);
-          }
-        }
-        if (base._ver !== prevVer) {
-          overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
+          if (entry === TOMBSTONE) base.delete(k);
+          else base.upsert(entry);
         }
       });
     },
@@ -1875,10 +1854,7 @@ export function createTransactionalCollection<T, K = number>(
       }
       if (base.has(id) && Object.is(base.get(id), item)) return;
       captureUndo([id]);
-      runBatch(scope, () => {
-        base.upsert(item);
-        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
-      });
+      commitBase(() => base.upsert(item));
     },
     upsertMany(items, layer) {
       const list = Array.isArray(items) ? (items as T[]) : Array.from(items);
@@ -1919,16 +1895,8 @@ export function createTransactionalCollection<T, K = number>(
         }
         return;
       }
-      const keys: K[] = [];
-      for (let i = 0; i < list.length; i++) keys.push(getId(list[i]!));
-      captureUndo(keys);
-      runBatch(scope, () => {
-        const prevVer = base._ver;
-        base.upsertMany(list);
-        if (base._ver !== prevVer) {
-          overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
-        }
-      });
+      captureUndo(list.map((item) => getId(item)));
+      commitBase(() => base.upsertMany(list));
     },
     update(id, change, layer) {
       if (layer !== undefined) {
@@ -1967,10 +1935,7 @@ export function createTransactionalCollection<T, K = number>(
       const nextId = getId(row);
       if (Object.is(id, nextId) && Object.is(prev, row)) return;
       captureUndo(Object.is(id, nextId) ? [id] : [id, nextId]);
-      runBatch(scope, () => {
-        base.update(id, () => row);
-        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
-      });
+      commitBase(() => base.update(id, () => row));
     },
     delete(id, layer) {
       if (layer !== undefined) {
@@ -1995,10 +1960,7 @@ export function createTransactionalCollection<T, K = number>(
       }
       if (!base.has(id)) return;
       captureUndo([id]);
-      runBatch(scope, () => {
-        base.delete(id);
-        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
-      });
+      commitBase(() => base.delete(id));
     },
     clear(layer) {
       if (layer !== undefined) {
@@ -2027,23 +1989,14 @@ export function createTransactionalCollection<T, K = number>(
       }
       if (base.size === 0) return;
       captureUndo(allBaseKeys());
-      runBatch(scope, () => {
-        base.clear();
-        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
-      });
+      commitBase(() => base.clear());
     },
     setFilter(nextFilter) {
       activeFilter = nextFilter;
-      runBatch(scope, () => {
-        base.setFilter(nextFilter);
-        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
-      });
+      commitBase(() => base.setFilter(nextFilter));
     },
     setCompare(nextCompare) {
-      runBatch(scope, () => {
-        base.setCompare(nextCompare);
-        overlay.setValue({ rev: base._ver, delta: EMPTY_DELTA });
-      });
+      commitBase(() => base.setCompare(nextCompare));
     },
     subscribeChanges(listener) {
       return base.subscribeChanges(listener);

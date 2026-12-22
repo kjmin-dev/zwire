@@ -6,6 +6,7 @@ import {
   disposeScope,
   type ReactiveScope,
 } from '../packages/core/src/index.ts';
+import { attachInspector, type WriteTraceEvent } from '../packages/core/src/protocol/index.ts';
 import {
   StmConflictError,
   createDraft,
@@ -389,6 +390,143 @@ function rowsOf(sc: ReactiveScope, init: Row[] = []) {
     compare: (x, y) => x.v - y.v,
     initial: init,
   });
+}
+
+const settle = (sc: ReactiveScope, fn: () => void, fail: boolean) => {
+  const run = () =>
+    createOptimisticLayer(sc).settle(() => {
+      fn();
+      if (fail) throw new Error('settle-fail');
+    });
+  if (fail) assert.throws(run, /settle-fail/);
+  else run();
+};
+const ids = (c: ReturnType<typeof rowsOf>) => c.getRange(0, 100).map((r) => `${r.id}:${r.v}`);
+const want = (m: Map<number, number>) =>
+  [...m].toSorted((x, y) => x[1] - y[1] || x[0] - y[0]).map(([id, v]) => `${id}:${v}`);
+
+export function testSettleRollback(): void {
+  // Every order of outcomes, flat and nested in an inner batch, with sibling collections and atoms
+  for (let mask = 0; mask < 8; mask++) {
+    for (const nested of [false, true]) {
+      const sc = createScope();
+      const c1 = rowsOf(sc, [
+        { id: 1, v: 1 },
+        { id: 2, v: 2 },
+      ]);
+      const c2 = rowsOf(sc);
+      const n = atom(0, { scope: sc });
+      const top = c1.topK(10);
+      let last = top.get();
+      top.subscribe((rows) => (last = rows));
+      const m1 = new Map([
+        [1, 1],
+        [2, 2],
+      ]);
+      const m2 = new Map<number, number>();
+      let mn = 0;
+      batch(() => {
+        for (let i = 0; i < 3; i++) {
+          const fail = (mask & (1 << i)) !== 0;
+          const step = () =>
+            settle(
+              sc,
+              () => {
+                c1.upsert({ id: 1, v: 10 + i });
+                c1.upsert({ id: 10 + i, v: 20 + i });
+                c1.delete(2);
+                if (i === 2) c1.clear();
+                c2.upsertMany([{ id: i, v: i }]);
+                c2.update(0, (r) => ({ ...r, v: r.v + 5 }));
+                n.set(i + 1);
+              },
+              fail,
+            );
+          if (nested) batch(step, sc);
+          else step();
+          if (fail) continue;
+          m1.set(1, 10 + i).set(10 + i, 20 + i);
+          m1.delete(2);
+          if (i === 2) m1.clear();
+          m2.set(i, i);
+          if (m2.has(0)) m2.set(0, m2.get(0)! + 5);
+          mn = i + 1;
+        }
+      }, sc);
+      const msg = `mask ${mask} nested ${nested}`;
+      assert.deepStrictEqual(ids(c1), want(m1), msg);
+      assert.deepStrictEqual(ids(c2), want(m2), msg);
+      assert.deepStrictEqual(last, top.get(), msg);
+      assert.strictEqual(n.get(), mn, msg);
+    }
+  }
+
+  // Settle inside settle: the inner failure is undone alone, the outer failure undoes both
+  for (const outerFails of [false, true]) {
+    const sc = createScope();
+    const c = rowsOf(sc, [{ id: 1, v: 1 }]);
+    settle(
+      sc,
+      () => {
+        c.upsert({ id: 1, v: 5 });
+        settle(sc, () => c.upsert({ id: 2, v: 2 }), true);
+        settle(sc, () => c.upsert({ id: 3, v: 3 }), false);
+        c.delete(1);
+      },
+      outerFails,
+    );
+    assert.deepStrictEqual(ids(c), outerFails ? ['1:1'] : ['3:3']);
+  }
+
+  // Outside a batch, on an SSR scope, and after a draft commit
+  {
+    const sc = createScope({ mode: 'ssr' });
+    const c = rowsOf(sc);
+    settle(sc, () => c.upsert({ id: 1, v: 1 }), false);
+    settle(sc, () => c.upsert({ id: 2, v: 2 }), true);
+    assert.deepStrictEqual(ids(c), ['1:1']);
+    batch(() => {
+      const d = createDraft(sc);
+      d.run(() => c.upsert({ id: 3, v: 3 }));
+      d.commit();
+      settle(sc, () => c.clear(), true);
+    }, sc);
+    assert.deepStrictEqual(ids(c), ['1:1', '3:3']);
+  }
+
+  // A failing change listener reports its error but cannot interrupt a rollback
+  {
+    const sc = createScope();
+    const c = rowsOf(sc, [{ id: 1, v: 1 }]);
+    const replica = new Map([[1, 1]]);
+    c.subscribeChanges(() => {
+      throw new Error('listener');
+    });
+    c.subscribeChanges((changes) => applyChanges(replica, changes));
+    assert.throws(() =>
+      createOptimisticLayer(sc).settle(() => {
+        c.upsertMany([
+          { id: 2, v: 2 },
+          { id: 3, v: 3 },
+        ]);
+        c.delete(1);
+        throw new Error('settle-fail');
+      }),
+    );
+    assert.deepStrictEqual(ids(c), ['1:1']);
+    assert.deepStrictEqual([...replica], [[1, 1]]);
+  }
+
+  // An inspector still sees each committed collection write once
+  {
+    const sc = createScope();
+    const events: WriteTraceEvent[] = [];
+    attachInspector(sc, { onStoreWrite: (e) => events.push(e) });
+    const c = rowsOf(sc);
+    settle(sc, () => c.upsert({ id: 1, v: 1 }), false);
+    settle(sc, () => c.upsert({ id: 2, v: 2 }), true);
+    assert.strictEqual(events.length, 1);
+  }
 }
 
 export function testSelectorHandles(): void {

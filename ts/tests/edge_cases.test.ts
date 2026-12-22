@@ -6,6 +6,7 @@ import {
   testDraftStoreFuzz,
   testDraftStoreKeys,
   testSelectorHandles,
+  testSettleRollback,
 } from './store_tx_collections.test.ts';
 import {
   createChildScope,
@@ -2269,6 +2270,7 @@ export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testCollectionQueries();
   testDraftStoreKeys();
   testDraftStoreFuzz();
+  testSettleRollback();
   testSelectorHandles();
   testChangeFeedOrder();
   testChangeFeedFuzz();
