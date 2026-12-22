@@ -5,6 +5,7 @@ import {
   createAtom,
   emitAtom,
   endBatch,
+  ensureAtomExt,
   getCommittedVersion,
   linkDep,
   linkFailed,
@@ -1222,7 +1223,7 @@ type ChangeListener<T, K> = (changes: readonly CollectionChange<T, K>[]) => void
 class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCollection<T, K> {
   declare _revision?: AtomNode<number>;
   declare _ksMap?: Map<K, WeakRef<AtomNode<number>>>;
-  /** Size at which collected entries of `_ksMap` are swept. */
+  /** Size at which collected entries of `_ksMap` are swept, a quarter above what was in use. */
   declare _ksLim: number;
   /** Replaced, never changed, so that a queued change keeps the listeners it was made under. */
   declare _ch?: readonly ChangeListener<T, K>[];
@@ -1362,7 +1363,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
       for (const [k, ref] of map) {
         if (ref.deref() === undefined) map.delete(k);
       }
-      this._ksLim = Math.max(128, map.size * 2);
+      this._ksLim = map.size + Math.max(128, map.size >> 2);
     }
     const atom = createAtom(this._sc, 0);
     map.set(id, new WeakRef(atom));
@@ -1672,6 +1673,10 @@ export function createTransactionalCollection<T, K = number>(
   }
 
   function rowSignal<R>(id: K, pick: (entry: OverlayEntry<T>) => R): Computed<R> {
+    if (overlay._ext?.onValueChange === undefined) {
+      shown = overlay._val.delta;
+      ensureAtomExt(overlay).onValueChange = syncRows;
+    }
     return new ComputedNode(scope, () => {
       if (scope._draft !== undefined) return pick(read(id));
       base._keyAtom(id).get();
@@ -1703,19 +1708,12 @@ export function createTransactionalCollection<T, K = number>(
       return edits;
     };
     if (layer !== undefined) {
-      runBatch(scope, () => {
-        layer.update(overlay, (prev) => {
-          const edits = collect(prev.delta);
-          if (edits.size === 0) return prev;
-          const delta = new Map(prev.delta);
-          for (const [k, v] of edits) delta.set(k, v);
-          return { rev: prev.rev, delta };
-        });
-        const ext = overlay._ext;
-        if (ext && !ext.onValueChange) {
-          ext.onValueChange = syncRows;
-          syncRows(overlay, overlay._val);
-        }
+      layer.update(overlay, (prev) => {
+        const edits = collect(prev.delta);
+        if (edits.size === 0) return prev;
+        const delta = new Map(prev.delta);
+        for (const [k, v] of edits) delta.set(k, v);
+        return { rev: prev.rev, delta };
       });
       return true;
     }

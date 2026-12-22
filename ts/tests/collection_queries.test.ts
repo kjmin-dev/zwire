@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { testCollectionAtomicity } from './collection_atomicity.test.ts';
-import { createScope, batch, computed } from '../packages/core/src/index.ts';
+import { createScope, batch, computed, type WritableSignal } from '../packages/core/src/index.ts';
 import {
   createQueryCollection,
   createTransactionalCollection,
@@ -134,6 +134,30 @@ export function testCollectionQueries(): void {
   });
   clearing.commit();
   assert.deepEqual(ids(rows.getRange(0, 5)), [9]);
+
+  // Row signals follow edits that reach the overlay through any writer, whenever it applies them.
+  {
+    const edited = createTransactionalCollection({ ...options, initial: [{ id: 1, rank: 0 }] });
+    const sig = edited.getSignal(1);
+    const seen: (number | undefined)[] = [];
+    const stopRow = sig.subscribe((r) => seen.push(r?.rank));
+    const hasTwo = edited.hasSignal(2);
+    assert.equal(hasTwo.get(), false);
+    const direct: { update<V>(t: WritableSignal<V>, f: (p: V) => V): void } = {
+      update: (t, f) => t.set(f),
+    };
+    edited.upsert({ id: 1, rank: 5 }, direct);
+    edited.upsert({ id: 2, rank: 1 }, direct);
+    assert.deepEqual([sig.get()?.rank, hasTwo.get(), seen], [5, true, [5]]);
+    const held = createOptimisticLayer(scope);
+    const queue: (() => void)[] = [];
+    edited.upsert({ id: 1, rank: 6 }, { update: (t, f) => queue.push(() => held.update(t, f)) });
+    for (const apply of queue) apply();
+    assert.deepEqual([sig.get()?.rank, seen], [6, [5, 6]]);
+    held.revert();
+    assert.deepEqual([sig.get()?.rank, seen], [5, [5, 6, 5]]);
+    stopRow();
+  }
 
   // Frontier build (W=256) -> topK -> frontier depletion refill -> promotion on range()/values() -> dense-to-Map migration.
   {
