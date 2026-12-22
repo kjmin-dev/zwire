@@ -316,8 +316,13 @@ class OptimisticLayerImpl implements OptimisticLayer {
     try {
       const known = tip !== undefined && tip.ver === ver && intents[intents.length - 1] === rec;
       if (known) nextEff = lifted(tip.val);
-      // An updater may itself write to this atom.
-      if (!known || intents[intents.length - 1] !== rec || ext.baseVer !== ver) {
+      // An updater may write to this atom itself, or have changed the value it got in place.
+      if (
+        !known ||
+        Object(nextEff) === tip.val ||
+        intents[intents.length - 1] !== rec ||
+        ext.baseVer !== ver
+      ) {
         nextEff = foldAtomIntents(ext);
       }
     } catch (err) {
