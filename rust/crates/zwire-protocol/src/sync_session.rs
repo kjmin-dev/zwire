@@ -8,7 +8,7 @@
 
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -31,7 +31,8 @@ use crate::collection::{
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
 use crate::session::{HeartbeatStatus, ReplayLog, WireSessionRole, WireSessionState};
 use crate::session_state::{
-    Delivery, HeldPanic, Position, SessionState, is_foreign_log, replay_after,
+    Delivery, HeldPanic, Position, SessionState, Unsent, is_foreign_log, log_name, replay_after,
+    unsent,
 };
 use crate::sync_bridge::{
     PatchOp, PatchOrigin, PendingLocalPatch, StatePatch, diff_object_into_pending,
@@ -187,9 +188,10 @@ impl SyncWireSessionOptions {
         self
     }
 
-    /// Names the log that sequence numbers count in. A server must use a new value whenever its
-    /// [`ReplayLog`] does not continue the previous one, so that returning clients get a snapshot
-    /// instead of a replay.
+    /// On a server, names the log that sequence numbers count in, sent as `log:<id>`. It must
+    /// change whenever the [`ReplayLog`] does not continue the previous one, so that returning
+    /// clients get a snapshot instead of a replay. On a client, it is a label sent to servers that
+    /// do not name their log.
     pub fn session_id(mut self, id: impl Into<String>) -> Self {
         self.session_id = Some(id.into());
         self
@@ -288,13 +290,9 @@ struct SyncSessionPending {
 }
 
 impl SyncSessionPending {
-    /// Keys written locally, on any thread, whose patches are not sent yet.
-    fn keys(&self) -> BTreeSet<String> {
-        self.states
-            .values()
-            .flat_map(BTreeMap::keys)
-            .cloned()
-            .collect()
+    /// Values written locally, on any thread, whose patches are not sent yet.
+    fn unsent(&self) -> BTreeMap<String, Unsent> {
+        unsent(self.states.values().flatten())
     }
 }
 
@@ -670,7 +668,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
         let prefix = RandomState::new().hash_one(());
         format!("rs_sync_{prefix:016x}")
     });
-    let session_id = options.session_id;
+    let own_log = options.session_id.as_deref().map(log_name);
     let local_capabilities = options.capabilities;
     let role = options.role;
     let auto_handshake = options.auto_handshake;
@@ -693,7 +691,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
 
     let shared = Arc::new(Mutex::new(SyncSessionShared::new(
         options.initial_seq,
-        session_id.clone(),
+        options.session_id,
     )));
     let pending = Arc::new(Mutex::new(SyncSessionPending::default()));
     let disposed = Arc::new(AtomicBool::new(false));
@@ -941,13 +939,13 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
     };
 
     // Writes one delivery as a batch, settling or reverting its layer. `commit` records it once it
-    // is written and before observers run; if writing panics, nothing is recorded.
+    // is written and before observers run, and gets nothing if writing panicked.
     let transact =
         move |sc: &SyncScope,
               held: &mut HeldPanic,
               mut delivery: Delivery<'_, dyn SyncOptimisticSettlement>,
               confirms: bool,
-              commit: &dyn Fn(&Delivery<'_, dyn SyncOptimisticSettlement>)| {
+              commit: &dyn Fn(Option<&Delivery<'_, dyn SyncOptimisticSettlement>>)| {
             let settlement = delivery.settlement.take();
             let mut callbacks = HeldPanic::default();
             let mut committed = false;
@@ -962,7 +960,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                         None => {}
                     }
                     let deleted = deleted.unwrap_or_else(|| write(sc, &delivery));
-                    commit(&delivery);
+                    commit(Some(&delivery));
                     committed = true;
                     if let Some(cb) = &on_delete {
                         for key in &deleted {
@@ -973,6 +971,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             });
             held.absorb(callbacks);
             if !committed {
+                commit(None);
                 core::mem::take(held).release();
             }
         };
@@ -992,15 +991,16 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             else {
                 return;
             };
-            let keys = lock(&pending).keys();
-            let plan = lock(&shared)
-                .plan_patch(tx_id, *seq, patches, collections, &|key| keys.contains(key));
+            let unsent = lock(&pending).unsent();
+            let plan = lock(&shared).plan_patch(tx_id, *seq, patches, collections, &unsent);
             if plan.is_empty() && plan.settlement.is_none() {
-                lock(&shared).commit_patch(tx_id, *seq, patches, &plan);
+                lock(&shared).commit_patch(tx_id, *seq, &plan);
                 return;
             }
             transact(sc, held, plan, true, &|plan| {
-                lock(&shared).commit_patch(tx_id, *seq, patches, plan);
+                if let Some(plan) = plan {
+                    lock(&shared).commit_patch(tx_id, *seq, plan);
+                }
             });
         }
     };
@@ -1044,7 +1044,6 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
         let replay_log = replay_log.clone();
         let local_caps = local_capabilities.clone();
         let local_peer = peer_id.clone();
-        let local_session_id = session_id;
         let filter = filter.clone();
         let collections = Arc::clone(&collections);
         let applying_remote = Arc::clone(&applying_remote);
@@ -1068,7 +1067,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     peer_id: local_peer.clone(),
                     capabilities,
                     seq,
-                    session_id: local_session_id.clone(),
+                    session_id: own_log.clone(),
                     heartbeat_ms,
                     resumed,
                 });
@@ -1081,7 +1080,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     ..
                 } => {
                     let negotiated = negotiate_capabilities(&local_caps, capabilities);
-                    let foreign = is_foreign_log(theirs.as_ref(), local_session_id.as_ref());
+                    let foreign = is_foreign_log(theirs.as_ref(), own_log.as_ref());
                     let replay = after_seq.and_then(|after| {
                         if foreign {
                             return Some(None);
@@ -1184,7 +1183,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     after_seq,
                     session_id: theirs,
                 } => {
-                    let foreign = is_foreign_log(theirs.as_ref(), local_session_id.as_ref());
+                    let foreign = is_foreign_log(theirs.as_ref(), own_log.as_ref());
                     let replay = if foreign {
                         None
                     } else {
@@ -1223,7 +1222,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     ..
                 } => {
                     let confirms = matches!(frame, WireFrame::Ack { .. });
-                    let keys = lock(&pending).keys();
+                    let unsent = lock(&pending).unsent();
                     let (ahead, plan) = {
                         let mut st = lock(&shared);
                         let plan = st.plan_answer(
@@ -1232,12 +1231,16 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                             *seq,
                             patches.as_deref().unwrap_or(&[]),
                             collections.as_deref().unwrap_or(&[]),
-                            &|key| keys.contains(key),
+                            &unsent,
                         );
                         (st.is_ahead(*seq), plan)
                     };
                     transact(&sc, &mut held, plan, confirms, &|plan| {
-                        lock(&shared).commit_answer(tx_id, *seq, plan);
+                        let mut st = lock(&shared);
+                        match plan {
+                            Some(plan) => st.commit_answer(tx_id, *seq, plan),
+                            None => st.abandon(tx_id),
+                        }
                     });
                     match seq {
                         Some(seq) if ahead => recover_gap(&mut held, *seq),

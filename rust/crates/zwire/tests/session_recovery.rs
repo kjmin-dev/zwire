@@ -263,6 +263,56 @@ fn a_sync_session_survives_panics_and_keeps_every_part_of_a_transaction() {
     assert_eq!((scope.get(x), session.last_applied_seq()), (2, 2));
 }
 
+fn answer(tx_id: &str, seq: Option<u64>, patches: Vec<StatePatch>) -> WireFrame {
+    WireFrame::Ack {
+        tx_id: tx_id.to_owned(),
+        seq,
+        patches: Some(patches),
+        collections: None,
+    }
+}
+
+#[test]
+fn an_answer_that_fails_to_apply_ends_its_transaction() {
+    /// Decodes everything but `13`, on which it panics.
+    #[derive(Clone, PartialEq, Debug)]
+    struct Picky(i64);
+    impl WireCodec for Picky {
+        fn to_wire(&self) -> WireValue {
+            WireValue::Int(self.0)
+        }
+        fn from_wire(value: &WireValue) -> Result<Self, zwire::protocol::WireError> {
+            let value = i64::from_wire(value)?;
+            assert!(value != 13, "bad value");
+            Ok(Self(value))
+        }
+    }
+    let scope = Scope::new();
+    let x = hydratable(&scope, "x", Picky(0));
+    let end = End::default();
+    let session = create_wire_session(&scope, end.clone(), client());
+    let tx_id = session.send_optimistic(
+        vec![("x".to_owned(), WireValue::Int(1))],
+        SettlementCallbacks::new(|apply| apply(), || {}),
+    );
+    let bad = StatePatch::set("x", WireValue::Int(13), PatchOrigin::Remote, "s");
+    let failed = end.try_deliver(&answer(&tx_id, Some(1), vec![bad]));
+    assert_eq!(failed.unwrap(), "bad value");
+    assert_eq!(session.last_applied_seq(), 0);
+
+    // Its broadcast is then an ordinary change rather than an echo.
+    let mut broadcast = set(1, "x", 1);
+    if let WireFrame::Patch {
+        tx_id: id, patches, ..
+    } = &mut broadcast
+    {
+        id.clone_from(&tx_id);
+        patches[0].tx_id = tx_id;
+    }
+    end.deliver(&broadcast);
+    assert_eq!((scope.get(x), session.last_applied_seq()), (Picky(1), 1));
+}
+
 struct Random(u32);
 
 impl Random {
@@ -282,9 +332,22 @@ const KEYS: [&str; 3] = ["n0", "n1", "n2"];
 struct Server {
     scope: Scope,
     atoms: Vec<Atom<i64>>,
+    prefs: Atom<WireValue>,
     end: End,
     log_id: u32,
     _session: WireSession,
+}
+
+/// The authority writes `a` and `b`, the client only `own`.
+fn prefs(base: i64) -> WireValue {
+    let fields = ["a", "b", "own"].map(|f| (f.to_owned(), WireValue::Int(base)));
+    WireValue::Object(BTreeMap::from(fields))
+}
+
+fn set_field(scope: &Scope, prefs: Atom<WireValue>, field: &str, value: u32) {
+    let mut next = scope.get(prefs).as_object().unwrap().clone();
+    next.insert(field.to_owned(), WireValue::Int(value.into()));
+    scope.set(prefs, WireValue::Object(next));
 }
 
 /// The authority owns the log, so it commits each transaction itself and passes the rest on.
@@ -292,6 +355,7 @@ fn boot(log_id: u32) -> Server {
     let scope = Scope::new();
     let base = i64::from(log_id) * 1000;
     let atoms = KEYS.map(|k| hydratable(&scope, k, base)).to_vec();
+    let prefs = hydratable(&scope, "prefs", prefs(base));
     let end = End::default();
     let tx_seq = Cell::new(0);
     let session = create_wire_session(
@@ -306,11 +370,14 @@ fn boot(log_id: u32) -> Server {
                 tx_seq.set(tx_seq.get() + 1);
                 format!("srv:{}", tx_seq.get())
             })
+            // A whole value would carry the client's own field from before its last write.
+            .field_deltas(true)
             .replay_log(ReplayLog::new(8)),
     );
     Server {
         scope,
         atoms,
+        prefs,
         end,
         log_id,
         _session: session,
@@ -324,8 +391,9 @@ fn simulate(seed: u32) {
 
     let scope = Scope::new();
     let atoms = KEYS.map(|k| hydratable(&scope, k, 0_i64));
+    let client_prefs = hydratable(&scope, "prefs", prefs(0));
     let end = End::default();
-    let session = create_wire_session(&scope, end.clone(), client());
+    let session = create_wire_session(&scope, end.clone(), client().field_deltas(true));
     let _sub = scope.subscribe(atoms[0], |v| assert!(v % 3 != 0, "observer"));
     let quiet = |f: &dyn Fn()| drop(catch_unwind(AssertUnwindSafe(f)));
 
@@ -406,7 +474,11 @@ fn simulate(seed: u32) {
         }
         let roll = if last { 99 } else { rand.below(100) };
         match roll {
-            0..25 => {
+            0..5 => {
+                let field = ["a", "b"][rand.below(2) as usize];
+                set_field(&server.scope, server.prefs, field, rand.below(500));
+            }
+            5..25 => {
                 let i = rand.below(3) as usize;
                 let value = i64::from(rand.below(500));
                 server.scope.set(server.atoms[i], value);
@@ -470,7 +542,8 @@ fn simulate(seed: u32) {
             to_client.extend(server.end.sent.borrow_mut().drain(..));
             let outbound = end.sent.borrow_mut().pop_front();
             if let Some(frame) = outbound {
-                if matches!(frame, WireFrame::Patch { .. }) {
+                if matches!(&frame, WireFrame::Patch { requires_ack, .. } if *requires_ack == Some(true))
+                {
                     decide(&server, &mut rand, &frame);
                 } else {
                     server.end.deliver(&frame);
@@ -486,7 +559,38 @@ fn simulate(seed: u32) {
                 if patch && lossy && !last && rand.percent(15) {
                     continue;
                 }
-                let panicked = catch_unwind(AssertUnwindSafe(|| end.deliver(&frame)));
+                // A local write waits until the frame is applied. Plain writes have no order against
+                // a snapshot, so none may be under way or be asked for.
+                let in_order = match &frame {
+                    WireFrame::Patch { seq, .. }
+                    | WireFrame::Ack { seq, .. }
+                    | WireFrame::Nack { seq, .. } => {
+                        seq.is_none_or(|s| s <= session.last_applied_seq() + 1)
+                    }
+                    _ => false,
+                };
+                let writes = in_order
+                    && session.state() == WireSessionState::Ready
+                    && !to_client.iter().any(|f| {
+                        matches!(f, WireFrame::Snapshot { .. } | WireFrame::Welcome { .. })
+                    })
+                    && rand.percent(30);
+                // The authority gets a shared key last if it has nothing else on its way.
+                let caught_up =
+                    to_client.is_empty() && in_flight.iter().all(|(_, done, _)| done.get());
+                let shared = (caught_up && rand.percent(50)).then(|| atoms[rand.below(3) as usize]);
+                let own = rand.below(500);
+                let panicked = catch_unwind(AssertUnwindSafe(|| {
+                    scope.batch(|| {
+                        if writes {
+                            set_field(&scope, client_prefs, "own", own);
+                            if let Some(atom) = shared {
+                                scope.set(atom, own.into());
+                            }
+                        }
+                        end.deliver(&frame);
+                    });
+                }));
                 assert!(
                     panicked.is_ok() || scope.get(atoms[0]) % 3 == 0 || !to_client.is_empty(),
                     "seed {seed}: only the observer panics"
