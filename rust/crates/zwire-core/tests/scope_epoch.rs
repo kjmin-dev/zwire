@@ -443,3 +443,51 @@ mod sync {
         }
     }
 }
+
+/// A computed that is known to be current without a look at its atoms must not hide them from the
+/// evaluation that reads it: another thread may write one of them before the next read.
+#[cfg(feature = "sync")]
+#[test]
+fn an_evaluation_never_mixes_values_from_before_and_after_a_write() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use zwire_core::SyncScope;
+
+    for depth in 0..3 {
+        for reads_before in 0..3 {
+            let scope = SyncScope::new();
+            let root = scope.atom(1i64);
+            let mut left = scope.computed(move |cx| cx.get(root) * 2);
+            let mut right = scope.computed(move |cx| cx.get(root) * 3);
+            for _ in 0..depth {
+                let (l, r) = (left, right);
+                left = scope.computed(move |cx| cx.get(l));
+                right = scope.computed(move |cx| cx.get(r));
+            }
+            let armed = Arc::new(AtomicBool::new(false));
+            let (writer, write_now) = (scope.clone(), Arc::clone(&armed));
+            let join = scope.computed(move |cx| {
+                let l = cx.get(left);
+                if write_now.swap(false, Ordering::SeqCst) {
+                    std::thread::scope(|s| {
+                        s.spawn(|| writer.update(root, |v| v + 1));
+                    });
+                }
+                let r = cx.get(right);
+                assert_eq!(l * 3, r * 2, "read two states at once");
+                l + r
+            });
+            for round in 1..4 {
+                for _ in 0..reads_before {
+                    let _ = (scope.get(left), scope.get(right));
+                }
+                armed.store(true, Ordering::SeqCst);
+                scope.update(root, |v| v + 1);
+                for _ in 0..reads_before {
+                    let _ = (scope.get(left), scope.get(right));
+                }
+                assert_eq!(scope.get(join), (1 + 2 * round) * 5);
+            }
+        }
+    }
+}

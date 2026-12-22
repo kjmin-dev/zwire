@@ -886,6 +886,10 @@ impl SyncScopeInner {
     }
 
     /// Whether the cached value is current, without looking at any dependency.
+    ///
+    /// Only for a read that stands alone. A read within an evaluation has to walk down to the
+    /// atoms, so that the snapshot holds them: if another thread writes one before the next read,
+    /// that read would otherwise see the new value next to this one.
     #[inline]
     const fn is_current(&self, node: &SyncNode, c: &SyncComputedData) -> bool {
         (node.flags & F_CHECK_MASK) == 0
@@ -4022,7 +4026,7 @@ impl SyncScope {
                         return Ok(res);
                     }
                     SyncNodeKind::Computed(c) => {
-                        if inner.is_current(node, c)
+                        if (node.flags & F_CHECK_MASK) == 0
                             && inner.write_epoch == snapshot.epoch()
                             && let Some(val) = &c.val
                         {
@@ -4092,7 +4096,7 @@ impl SyncScope {
                                     dep_idx += 1;
                                 }
                                 SyncNodeKind::Computed(c) => {
-                                    if inner.is_current(dn, c)
+                                    if (dn.flags & F_CHECK_MASK) == 0
                                         && inner.write_epoch == snap_epoch
                                         && let Some(val) = &c.val
                                     {
