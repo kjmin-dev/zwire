@@ -1162,6 +1162,7 @@ class CollectionImpl<T, K> implements Collection<T, K> {
       if (sig === undefined) {
         this._vc.delete(k);
       } else if (!sig._w) {
+        if (sig._val !== EMPTY) sig._version++;
         sig._val = EMPTY;
         sig._rv = -1;
       }
