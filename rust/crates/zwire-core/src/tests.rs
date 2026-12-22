@@ -1138,6 +1138,33 @@ fn sync_keys_name_one_live_atom_each() {
     assert_eq!(scope.atom_keys().len(), 1);
 }
 
+/// Dependencies are searched, then hashed, as they grow. Every size has to keep the first read of
+/// each one, in order.
+#[cfg(feature = "sync")]
+#[test]
+fn sync_computeds_track_any_number_of_repeated_reads() {
+    use crate::SyncScope;
+
+    for n in [1usize, 4, 5, 20, 21, 22, 100] {
+        let scope = SyncScope::new();
+        let atoms: Vec<_> = (0..n).map(|i| scope.atom(i as u64)).collect();
+        let reads = atoms.clone();
+        let sum = scope.computed(move |cx| {
+            let twice = reads.iter().chain(reads.iter().rev());
+            twice.map(|&a| cx.get(a)).sum::<u64>()
+        });
+        let _sub = scope.subscribe(sum, |_| {});
+        let mut expected = (0..n as u64).sum::<u64>() * 2;
+        assert_eq!(scope.get(sum), expected);
+        for &atom in &atoms {
+            assert_eq!(scope.sub_link_count(atom.id()), 1, "{n} dependencies");
+            scope.update(atom, |v| v + 1);
+            expected += 2;
+            assert_eq!(scope.get(sum), expected, "{n} dependencies");
+        }
+    }
+}
+
 #[test]
 fn register_keyed_atom_rebind_clears_previous_owner_key() {
     let scope = Scope::new();

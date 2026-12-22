@@ -35,6 +35,9 @@ pub type SyncVal = Arc<dyn Any + Send + Sync>;
 /// Upper bound on concurrent recomputation retries before bailing out of a write storm or
 /// self-mutating computed.
 const MAX_COMPUTE_RETRIES: usize = 128;
+#[path = "sync_eval.rs"]
+mod eval;
+use eval::{EvalSnapshot, Recorded};
 #[path = "sync_extensions.rs"]
 mod extensions;
 use extensions::{BaseObserver, SyncOverlay};
@@ -911,11 +914,11 @@ impl SyncScopeInner {
 
     fn all_deps_transitively_valid(
         &mut self,
-        deps: &[(NodeId, u64)],
+        deps: impl Iterator<Item = (NodeId, u64)>,
         check_unwatched: bool,
     ) -> bool {
         let mut check_stack: Vec<NodeId> = Vec::new();
-        for &(dep, ver) in deps {
+        for (dep, ver) in deps {
             let Some(dn) = self.node(dep) else {
                 return false;
             };
@@ -1191,7 +1194,7 @@ impl SyncScopeInner {
     fn replace_computed_deps(
         &mut self,
         comp_id: NodeId,
-        recorded: &[(NodeId, u64)],
+        recorded: &Recorded,
         pending: &mut Vec<(NodeId, bool)>,
     ) {
         let Some(flags) = self.node(comp_id).map(|n| n.flags) else {
@@ -1206,7 +1209,7 @@ impl SyncScopeInner {
                 _ => return,
             };
             let mut same_shape = true;
-            for &(dep, _) in recorded {
+            for (dep, _) in recorded.iter() {
                 if let Some(l_idx) = cur {
                     let l = self.link(l_idx);
                     if l.dep != dep {
@@ -1224,7 +1227,7 @@ impl SyncScopeInner {
                     Some(SyncNodeKind::Computed(c)) => c.deps,
                     _ => return,
                 };
-                for &(_, ver) in recorded {
+                for (_, ver) in recorded.iter() {
                     let l_idx = cur.expect("verified same length");
                     let l = self.link_mut(l_idx);
                     l.ver = ver;
@@ -1246,7 +1249,7 @@ impl SyncScopeInner {
         // zero subscribers and flicker `on_unwatched` / `on_watched`.
         let mut head: Option<u32> = None;
         let mut tail: Option<u32> = None;
-        for &(dep, ver) in recorded {
+        for (dep, ver) in recorded.iter() {
             let idx = self.alloc_link(SyncLink {
                 dep,
                 sub: comp_id,
@@ -1426,75 +1429,6 @@ impl Drop for SyncScopeInner {
     }
 }
 
-enum EvalSnapshotStore {
-    Small(Vec<(NodeId, SyncValSlot, u64)>),
-    Map(HashMap<NodeId, (SyncValSlot, u64)>),
-}
-
-struct EvalSnapshot {
-    epoch: Cell<u64>,
-    values: RefCell<EvalSnapshotStore>,
-}
-
-impl EvalSnapshot {
-    const INLINE_LIMIT: usize = 8;
-
-    const fn new(epoch: u64) -> Self {
-        Self {
-            epoch: Cell::new(epoch),
-            values: RefCell::new(EvalSnapshotStore::Small(Vec::new())),
-        }
-    }
-
-    const fn epoch(&self) -> u64 {
-        self.epoch.get()
-    }
-
-    fn reset(&self, next_epoch: u64) {
-        self.epoch.set(next_epoch);
-        match &mut *self.values.borrow_mut() {
-            EvalSnapshotStore::Small(v) => v.clear(),
-            EvalSnapshotStore::Map(m) => m.clear(),
-        }
-    }
-
-    fn get(&self, id: NodeId) -> Option<(SyncValSlot, u64)> {
-        match &*self.values.borrow() {
-            EvalSnapshotStore::Small(v) => v
-                .iter()
-                .find(|(k, _, _)| *k == id)
-                .map(|(_, val, ver)| (val.clone(), *ver)),
-            EvalSnapshotStore::Map(m) => m.get(&id).map(|(v, ver)| (v.clone(), *ver)),
-        }
-    }
-
-    fn insert(&self, id: NodeId, val: SyncValSlot, ver: u64) {
-        let mut store = self.values.borrow_mut();
-        match &mut *store {
-            EvalSnapshotStore::Small(v) => {
-                if let Some(entry) = v.iter_mut().find(|(k, _, _)| *k == id) {
-                    entry.1 = val;
-                    entry.2 = ver;
-                    return;
-                }
-                if v.len() < Self::INLINE_LIMIT {
-                    v.push((id, val, ver));
-                    return;
-                }
-                let mut map = HashMap::with_capacity(v.len() + 1);
-                for (k, existing_val, existing_ver) in v.drain(..) {
-                    map.insert(k, (existing_val, existing_ver));
-                }
-                map.insert(id, (val, ver));
-                *store = EvalSnapshotStore::Map(map);
-            }
-            EvalSnapshotStore::Map(m) => {
-                m.insert(id, (val, ver));
-            }
-        }
-    }
-}
-
 struct EvalFrame<'a> {
     node: NodeId,
     parent: Option<&'a Self>,
@@ -1522,7 +1456,7 @@ pub struct SyncEvalContext<'a> {
     scope: &'a SyncScope,
     frame: Option<&'a EvalFrame<'a>>,
     overlay: Option<&'a dyn Fn(NodeId) -> Result<SyncVal, CoreError>>,
-    recorded: Option<&'a RefCell<Vec<(NodeId, u64)>>>,
+    recorded: Option<&'a RefCell<Recorded>>,
     /// Verdict of a projection, which overrides the equality check.
     publish: Cell<Option<bool>>,
 }
@@ -1549,10 +1483,7 @@ impl SyncEvalContext<'_> {
         }
         let (val, ver) = self.scope.read_raw_with_frame(id, self.frame)?;
         if let Some(rec) = self.recorded {
-            let mut deps = rec.borrow_mut();
-            if !deps.iter().any(|(d, _)| *d == id) {
-                deps.push((id, ver));
-            }
+            rec.borrow_mut().record(id, ver);
         }
         Ok(val)
     }
@@ -3735,7 +3666,7 @@ impl SyncScope {
                 parent: parent_frame,
                 snapshot: snap,
             };
-            let recorded = RefCell::new(Vec::new());
+            let recorded = RefCell::new(Recorded::default());
             let cx = SyncEvalContext {
                 scope: self,
                 frame: Some(&this_frame),
@@ -3793,7 +3724,7 @@ impl SyncScope {
                 let epoch_changed = inner.write_epoch != snap.epoch();
                 let stale = current_ver != start_ver
                     || draft_replaced
-                    || !inner.all_deps_transitively_valid(&deps, epoch_changed);
+                    || !inner.all_deps_transitively_valid(deps.iter(), epoch_changed);
                 if stale {
                     if parent_frame.is_some() {
                         // Stay consistent with the parent's snapshot without committing stale data
@@ -3818,7 +3749,8 @@ impl SyncScope {
 
                     // Promoting a previously-unwatched dynamic dependency via `link_sub_collect`
                     // can discover that its upstream already changed and mark it dirty/pending.
-                    let invalidated_on_link = !inner.all_deps_transitively_valid(&deps, false);
+                    let invalidated_on_link =
+                        !inner.all_deps_transitively_valid(deps.iter(), false);
                     if invalidated_on_link {
                         if let Some(n) = inner.node_mut(id) {
                             n.flags |= F_PENDING;
@@ -4139,7 +4071,7 @@ impl SyncScope {
 
                 let epoch_changed = inner.write_epoch != start_epoch;
                 let all_valid = cur_val.is_some()
-                    && inner.all_deps_transitively_valid(&cur_deps, epoch_changed);
+                    && inner.all_deps_transitively_valid(cur_deps.into_iter(), epoch_changed);
 
                 if all_valid {
                     if let Some(n) = inner.node_mut(root) {
