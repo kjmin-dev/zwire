@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -1858,6 +1858,39 @@ function benchB3cUnwatchedUnrelated50k(cand: PrecisionCandidateModule): Precisio
   }
 }
 
+/** Repeated reads of a computed nobody watches, as in server rendering, over many atoms. */
+function benchB3dUnwatchedWide(
+  cand: PrecisionCandidateModule,
+  unrelatedWrites: boolean,
+): PrecisionTimingResult {
+  const OPS = 50_000;
+  const ATOMS = 16;
+  const scope = cand.createScope();
+  const atoms: WritableSignal<number>[] = new Array(ATOMS);
+  for (let i = 0; i < ATOMS; i++) atoms[i] = scope.atom(i);
+  const unrelated = scope.atom(0);
+  let evals = 0;
+  const sum = scope.computed(() => {
+    evals++;
+    let acc = 0;
+    for (let i = 0; i < ATOMS; i++) acc += atoms[i]!.get();
+    return acc;
+  });
+  GLOBAL_SINK = (GLOBAL_SINK + sum.get()) | 0;
+
+  let seq = 0;
+  const timing = measurePrecision(OPS, () => {
+    let acc = 0;
+    for (let i = 0; i < OPS; i++) {
+      if (unrelatedWrites) unrelated.set(++seq);
+      acc = (acc + sum.get()) | 0;
+    }
+    return acc;
+  });
+  if (evals !== 1) throw new Error(`B3d recomputed for ${cand.id}: evals=${evals}`);
+  return timing;
+}
+
 function benchB4(cand: PrecisionCandidateModule): PrecisionTimingResult {
   const OPS = 50_000;
   const scope = cand.createScope();
@@ -2514,6 +2547,12 @@ function runBenchSuiteForTarget(cand: PrecisionCandidateModule) {
   const B8 = benchB8(cand);
   forceGC();
 
+  const B3d_unwatched_16_atoms = benchB3dUnwatchedWide(cand, false);
+  forceGC();
+
+  const B3d_unwatched_16_atoms_unrelated = benchB3dUnwatchedWide(cand, true);
+  forceGC();
+
   const B2c_atom_map_rot = benchB2cAtomMapRot(cand);
   forceGC();
 
@@ -2541,6 +2580,8 @@ function runBenchSuiteForTarget(cand: PrecisionCandidateModule) {
       B3a,
       B3b,
       B3c_unwatched_unrelated_50k,
+      B3d_unwatched_16_atoms,
+      B3d_unwatched_16_atoms_unrelated,
       B4,
       B5,
       B6,
@@ -2897,6 +2938,25 @@ function resolveOutPath(): string {
   return path.join(BENCH_DIR, IS_BUN ? 'results_jsc.json' : 'results_v8.json');
 }
 
+/** Replaces the bundle table in docs/BENCHMARKS.md with the one just measured. */
+function writeBundleDocs(entries: SubpathBundleEntry[]): void {
+  const docPath = path.resolve(ROOT_DIR, '..', 'docs', 'BENCHMARKS.md');
+  const n = (bytes: number): string => bytes.toLocaleString('en-US');
+  const rows = entries.map((e) => {
+    const combined = e.combinedWithCore ? n(e.combinedWithCore.gzippedBytes) : '—';
+    const delta =
+      e.incrementalDeltaGzipBytes !== undefined ? `+${n(e.incrementalDeltaGzipBytes)}` : '—';
+    const budget =
+      e.budgetGzipBytes !== undefined ? `${n(e.budgetGzipBytes)} ${e.budgetKind}` : '—';
+    return `| \`${e.label}\` | ${n(e.standalone.minifiedBytes)} | ${n(e.standalone.gzippedBytes)} | ${combined} | ${delta} | ${budget} |`;
+  });
+  const doc = readFileSync(docPath, 'utf8');
+  const table = /(\| Entrypoint \| Minified \(B\) .*\n\|[ :|-]+\|\n)(?:\|.*\n)+/;
+  if (!table.test(doc)) throw new Error(`No bundle table in ${docPath}`);
+  writeFileSync(docPath, doc.replace(table, (_, head: string) => `${head}${rows.join('\n')}\n`));
+  console.log(`\nUpdated the bundle table in ${docPath}`);
+}
+
 // ============================================================================
 // Main Entrypoint
 // ============================================================================
@@ -2966,6 +3026,7 @@ async function main(): Promise<void> {
       ]),
       new Set([1, 2, 3, 4]),
     );
+    if (process.argv.includes('--write-docs')) writeBundleDocs(bundleMatrix.entries);
     const failed = bundleMatrix.entries.filter((e) => e.budgetPass === false);
     if (failed.length > 0) {
       console.error(
@@ -3102,6 +3163,8 @@ async function main(): Promise<void> {
       B3a: b.B3a,
       B3b: b.B3b,
       B3c_unwatched_unrelated_50k: b.B3c_unwatched_unrelated_50k,
+      B3d_unwatched_16_atoms: b.B3d_unwatched_16_atoms,
+      B3d_unwatched_16_atoms_unrelated: b.B3d_unwatched_16_atoms_unrelated,
       B4: {
         ...b.B4,
         heapDeltaBytes: mem.B4_dep_flip_heap_delta.retainedHeapBytes,
@@ -3152,7 +3215,17 @@ async function main(): Promise<void> {
 
   printTable(
     `CORE & GRAPH BENCHMARKS (${engine}, 15 RUNS, LOWER = BETTER)`,
-    ['Target', 'B1 (ns)', 'B3a (us)', 'B3b (ns)', 'B3c unw (ns)', 'B4 flip (ns)', 'B5 10k (ns)'],
+    [
+      'Target',
+      'B1 (ns)',
+      'B3a (us)',
+      'B3b (ns)',
+      'B3c unw (ns)',
+      'B3d unw16 (ns)',
+      'B3d +write (ns)',
+      'B4 flip (ns)',
+      'B5 10k (ns)',
+    ],
     targetMetaList.map((tm) => {
       const b = benchByTarget[tm.id]!;
       return [
@@ -3161,11 +3234,13 @@ async function main(): Promise<void> {
         fmtUs(b.B3a),
         fmtNs(b.B3b),
         fmtNs(b.B3c_unwatched_unrelated_50k),
+        fmtNs(b.B3d_unwatched_16_atoms),
+        fmtNs(b.B3d_unwatched_16_atoms_unrelated),
         fmtNs(b.B4),
         fmtNs(b.B5),
       ];
     }),
-    new Set([1, 2, 3, 4, 5, 6]),
+    new Set([1, 2, 3, 4, 5, 6, 7, 8]),
   );
 
   printTable(
