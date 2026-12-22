@@ -1,13 +1,13 @@
 //! Fine-grained reactive key-value stores and mutable-draft projections (`#![no_std]`).
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
-use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
 
 use zwire_core::internal::alloc_token;
 use zwire_core::{Atom, CleanupFn, Computed, EvalContext, HookGuard, Scope, Signal};
+
+use crate::change_feed::{ChangeFeed, LOCAL};
 
 /// Per-key change emitted by [`MapStore::subscribe_changes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,12 +18,9 @@ pub enum MapStoreChange<K, V> {
     Delete(K),
 }
 
-type MapChangeListener<K, V> = (u64, Rc<dyn Fn(&MapStoreChange<K, V>)>);
-
 struct MapStoreInner<K: Ord + 'static, V: 'static> {
     values: BTreeMap<K, V>,
     fields: BTreeMap<K, (Atom<Option<V>>, HookGuard)>,
-    listeners: Vec<MapChangeListener<K, V>>,
 }
 
 /// Fine-grained reactive key-value map backed by lazy per-key [`Atom<Option<V>>`] handles.
@@ -35,6 +32,7 @@ pub struct MapStore<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> {
     scope: Scope,
     len_atom: Atom<usize>,
     inner: Rc<RefCell<MapStoreInner<K, V>>>,
+    feed: Rc<ChangeFeed<MapStoreChange<K, V>>>,
 }
 
 impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> Clone for MapStore<K, V> {
@@ -43,6 +41,7 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> Clone for MapStor
             scope: self.scope.clone(),
             len_atom: self.len_atom,
             inner: Rc::clone(&self.inner),
+            feed: Rc::clone(&self.feed),
         }
     }
 }
@@ -71,8 +70,8 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
             inner: Rc::new(RefCell::new(MapStoreInner {
                 values: BTreeMap::new(),
                 fields: BTreeMap::new(),
-                listeners: Vec::new(),
             })),
+            feed: ChangeFeed::new(),
         }
     }
 
@@ -86,8 +85,8 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
             inner: Rc::new(RefCell::new(MapStoreInner {
                 values,
                 fields: BTreeMap::new(),
-                listeners: Vec::new(),
             })),
+            feed: ChangeFeed::new(),
         }
     }
 
@@ -144,61 +143,55 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
     }
 
     /// Subscribes to per-key `Set`/`Delete` mutations (invoked outside internal `RefCell` borrows).
+    ///
+    /// Every listener sees changes in commit order: a write made while a change is being
+    /// delivered is queued behind it. A panicking listener does not stop the others.
     pub fn subscribe_changes(
         &self,
         listener: impl Fn(&MapStoreChange<K, V>) + 'static,
     ) -> CleanupFn {
         let token = alloc_token(&self.scope);
-        self.inner
-            .borrow_mut()
-            .listeners
-            .push((token, Rc::new(listener)));
-        let weak = Rc::downgrade(&self.inner);
-        Box::new(move || {
-            if let Some(rc) = weak.upgrade() {
-                rc.borrow_mut().listeners.retain(|(id, _)| *id != token);
-            }
-        })
+        self.feed.subscribe(
+            token,
+            LOCAL,
+            Rc::new(move |changes: &[MapStoreChange<K, V>]| changes.iter().for_each(&listener)),
+        )
     }
 
-    fn emit_change(&self, change: &MapStoreChange<K, V>) {
-        let listeners: Vec<Rc<dyn Fn(&MapStoreChange<K, V>)>> = {
-            let inner = self.inner.borrow();
-            if inner.listeners.is_empty() {
-                return;
-            }
-            inner
-                .listeners
-                .iter()
-                .map(|(_, cb)| Rc::clone(cb))
-                .collect()
-        };
-        for cb in listeners {
-            cb(change);
+    fn publish(
+        &self,
+        field: Option<Atom<Option<V>>>,
+        value: Option<V>,
+        len: usize,
+        change: MapStoreChange<K, V>,
+    ) {
+        if self.feed.is_active() {
+            self.feed.push(alloc::vec![change]);
         }
+        self.feed.deliver_after(|| {
+            self.scope.batch(|| {
+                if let Some(atom) = field {
+                    self.scope.set(atom, value);
+                }
+                self.scope.set(self.len_atom, len);
+            });
+        });
     }
 
     /// Inserts or updates `key` with `value`, notifying only subscribers of `key` and length.
     pub fn set_key(&self, key: K, value: V) {
-        let (field_atom, new_len, changed) = {
+        let (displaced, field_atom, new_len) = {
             let mut inner = self.inner.borrow_mut();
-            let same = inner.values.get(&key).is_some_and(|v| v == &value);
-            if same {
+            if inner.values.get(&key).is_some_and(|v| v == &value) {
                 return;
             }
+            let displaced = inner.values.insert(key.clone(), value.clone());
             let atom = inner.fields.get(&key).map(|(a, _)| *a);
-            inner.values.insert(key.clone(), value.clone());
-            (atom, inner.values.len(), true)
+            (displaced, atom, inner.values.len())
         };
-        if changed {
-            self.scope.batch(|| {
-                if let Some(atom) = field_atom {
-                    self.scope.set(atom, Some(value.clone()));
-                }
-                self.scope.set(self.len_atom, new_len);
-            });
-            self.emit_change(&MapStoreChange::Set(key, value));
-        }
+        let change = MapStoreChange::Set(key, value.clone());
+        self.publish(field_atom, Some(value), new_len, change);
+        drop(displaced);
     }
 
     /// Removes `key` from the map, returning its previous value if present and notifying any
@@ -206,20 +199,17 @@ impl<K: Ord + Clone + 'static, V: Clone + PartialEq + 'static> MapStore<K, V> {
     pub fn delete_key(&self, key: &K) -> Option<V> {
         let (removed, field_atom, new_len) = {
             let mut inner = self.inner.borrow_mut();
-            let removed = inner.values.remove(key);
+            let removed = inner.values.remove(key)?;
             let atom = inner.fields.get(key).map(|(a, _)| *a);
             (removed, atom, inner.values.len())
         };
-        if removed.is_some() {
-            self.scope.batch(|| {
-                if let Some(atom) = field_atom {
-                    self.scope.set(atom, None);
-                }
-                self.scope.set(self.len_atom, new_len);
-            });
-            self.emit_change(&MapStoreChange::Delete(key.clone()));
-        }
-        removed
+        self.publish(
+            field_atom,
+            None,
+            new_len,
+            MapStoreChange::Delete(key.clone()),
+        );
+        Some(removed)
     }
 
     /// Returns a cloned [`BTreeMap`] snapshot of all current key-value pairs.
@@ -262,23 +252,41 @@ pub fn projection<T: Clone + 'static>(
 
 #[cfg(feature = "sync")]
 mod sync_store {
-    use alloc::boxed::Box;
     use alloc::collections::BTreeMap;
     use alloc::sync::Arc;
-    use alloc::vec::Vec;
     use core::fmt;
-    use std::sync::{PoisonError, RwLock};
+    use core::sync::atomic::AtomicU64;
+    use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
 
     use zwire_core::{SyncAtom, SyncCleanupFn, SyncHookGuard, SyncScope, SyncSignal};
 
-    use super::MapStoreChange;
+    use zwire_core::internal::sync_publish_external_versioned;
 
-    type SyncMapChangeListener<K, V> = (u64, Arc<dyn Fn(&MapStoreChange<K, V>) + Send + Sync>);
+    use super::MapStoreChange;
+    use crate::change_feed::{LOCAL, SyncChangeFeed};
+
+    /// Lazy per-key atom. `published` is the store revision whose value the atom holds, so a
+    /// slower writer can never overwrite a newer value.
+    struct Field<V: Send + Sync + 'static> {
+        atom: SyncAtom<Option<V>>,
+        published: Arc<AtomicU64>,
+        _prune: SyncHookGuard,
+    }
+
+    /// Signal updates captured by a write under the store lock.
+    struct Update<V: Send + Sync + 'static> {
+        rev: u64,
+        field: Option<(SyncAtom<Option<V>>, Arc<AtomicU64>)>,
+        value: Option<V>,
+        /// New length, if this write changed it.
+        len: Option<usize>,
+    }
 
     struct SyncMapStoreInner<K: Ord + Send + Sync + 'static, V: Send + Sync + 'static> {
         values: BTreeMap<K, V>,
-        fields: BTreeMap<K, (SyncAtom<Option<V>>, SyncHookGuard)>,
-        listeners: Vec<SyncMapChangeListener<K, V>>,
+        fields: BTreeMap<K, Field<V>>,
+        /// Advances with every committed write. Starts above the initial `published` gates.
+        rev: u64,
     }
 
     /// Thread-safe fine-grained reactive key-value map backed by lazy per-key
@@ -292,7 +300,10 @@ mod sync_store {
     > {
         scope: SyncScope,
         len_atom: SyncAtom<usize>,
+        /// Store revision whose length `len_atom` holds.
+        len_published: Arc<AtomicU64>,
         inner: Arc<RwLock<SyncMapStoreInner<K, V>>>,
+        feed: Arc<SyncChangeFeed<MapStoreChange<K, V>, MapStoreChange<K, V>>>,
     }
 
     impl<K: Ord + Clone + Send + Sync + 'static, V: Clone + PartialEq + Send + Sync + 'static> Clone
@@ -302,7 +313,9 @@ mod sync_store {
             Self {
                 scope: self.scope.clone(),
                 len_atom: self.len_atom,
+                len_published: Arc::clone(&self.len_published),
                 inner: Arc::clone(&self.inner),
+                feed: Arc::clone(&self.feed),
             }
         }
     }
@@ -335,8 +348,10 @@ mod sync_store {
                 inner: Arc::new(RwLock::new(SyncMapStoreInner {
                     values: BTreeMap::new(),
                     fields: BTreeMap::new(),
-                    listeners: Vec::new(),
+                    rev: 1,
                 })),
+                len_published: Arc::new(AtomicU64::new(0)),
+                feed: SyncChangeFeed::new(),
             }
         }
 
@@ -350,8 +365,10 @@ mod sync_store {
                 inner: Arc::new(RwLock::new(SyncMapStoreInner {
                     values,
                     fields: BTreeMap::new(),
-                    listeners: Vec::new(),
+                    rev: 1,
                 })),
+                len_published: Arc::new(AtomicU64::new(0)),
+                feed: SyncChangeFeed::new(),
             }
         }
 
@@ -360,18 +377,11 @@ mod sync_store {
         pub fn field(&self, key: K) -> SyncSignal<Option<V>> {
             {
                 let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-                if let Some((atom, _)) = inner.fields.get(&key) {
-                    return atom.as_signal();
+                if let Some(field) = inner.fields.get(&key) {
+                    return field.atom.as_signal();
                 }
             }
-            let initial = self
-                .inner
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .values
-                .get(&key)
-                .cloned();
-            let atom = self.scope.atom(initial);
+            let atom = self.scope.atom(self.get(&key));
             let weak_inner = Arc::downgrade(&self.inner);
             let weak_scope = self.scope.downgrade();
             let prune_key = key.clone();
@@ -384,34 +394,79 @@ mod sync_store {
                     if inner
                         .fields
                         .get(&prune_key)
-                        .is_some_and(|(stored, _)| *stored == atom)
+                        .is_some_and(|field| field.atom == atom)
                     {
                         inner.fields.remove(&prune_key)
                     } else {
                         None
                     }
                 };
-                if let Some((pruned_atom, pruned_guard)) = removed {
-                    drop(pruned_guard);
+                if removed.is_some() {
+                    drop(removed);
                     if let Some(sc) = weak_scope.upgrade() {
-                        let _ = sc.dispose(pruned_atom);
+                        let _ = sc.dispose(atom);
                     }
                 }
             });
 
-            let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-            if let Some((existing, _)) = inner.fields.get(&key) {
-                let existing = *existing;
-                drop(inner);
-                drop(guard);
-                let _ = self.scope.dispose(atom);
-                return existing.as_signal();
-            }
-            let latest = inner.values.get(&key).cloned();
-            inner.fields.insert(key, (atom, guard));
-            drop(inner);
-            self.scope.set(atom, latest);
+            let published = Arc::new(AtomicU64::new(0));
+            let update = {
+                let mut inner = self.write();
+                if let Some(field) = inner.fields.get(&key) {
+                    let existing = field.atom;
+                    drop(inner);
+                    drop(guard);
+                    let _ = self.scope.dispose(atom);
+                    return existing.as_signal();
+                }
+                let update = Update {
+                    rev: inner.rev,
+                    field: Some((atom, Arc::clone(&published))),
+                    value: inner.values.get(&key).cloned(),
+                    len: None,
+                };
+                inner.fields.insert(
+                    key,
+                    Field {
+                        atom,
+                        published,
+                        _prune: guard,
+                    },
+                );
+                update
+            };
+            self.publish(update);
             atom.as_signal()
+        }
+
+        fn write(&self) -> RwLockWriteGuard<'_, SyncMapStoreInner<K, V>> {
+            self.inner.write().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn publish(&self, update: Update<V>) {
+            let Update {
+                rev,
+                field,
+                value,
+                len,
+            } = update;
+            let scope = &self.scope;
+            scope.batch(|| {
+                if let Some((atom, published)) = field {
+                    sync_publish_external_versioned(scope, atom, &published, rev, value, false);
+                }
+                if let Some(len) = len {
+                    let published = &self.len_published;
+                    sync_publish_external_versioned(
+                        scope,
+                        self.len_atom,
+                        published,
+                        rev,
+                        len,
+                        false,
+                    );
+                }
+            });
         }
 
         /// Reads and clones the current value associated with `key`, if present.
@@ -425,85 +480,82 @@ mod sync_store {
         }
 
         /// Subscribes to per-key `Set`/`Delete` mutations (invoked outside internal locks).
+        ///
+        /// Every listener sees changes in commit order, across threads as well: a change
+        /// committed while another one is being delivered is queued behind it, and the thread
+        /// that is already delivering passes it on. A panicking listener does not stop the
+        /// others.
         pub fn subscribe_changes(
             &self,
             listener: impl Fn(&MapStoreChange<K, V>) + Send + Sync + 'static,
         ) -> SyncCleanupFn {
             let token = self.scope.extension_token();
-            self.inner
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .listeners
-                .push((token, Arc::new(listener)));
-            let weak = Arc::downgrade(&self.inner);
-            Box::new(move || {
-                if let Some(arc) = weak.upgrade() {
-                    arc.write()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .listeners
-                        .retain(|(id, _)| *id != token);
-                }
-            })
+            let listener =
+                move |changes: &[MapStoreChange<K, V>]| changes.iter().for_each(&listener);
+            self.feed.subscribe(token, LOCAL, Arc::new(listener))
         }
 
-        fn emit_change(&self, change: &MapStoreChange<K, V>) {
-            let listeners: Vec<Arc<dyn Fn(&MapStoreChange<K, V>) + Send + Sync>> = {
-                let inner = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-                if inner.listeners.is_empty() {
-                    return;
-                }
-                inner
-                    .listeners
-                    .iter()
-                    .map(|(_, cb)| Arc::clone(cb))
-                    .collect()
-            };
-            for cb in listeners {
-                cb(change);
+        /// Captures the signal updates of a write and queues its change. Runs under the lock.
+        fn commit(
+            &self,
+            inner: &mut SyncMapStoreInner<K, V>,
+            key: K,
+            value: Option<V>,
+            len_changed: bool,
+        ) -> Update<V> {
+            inner.rev += 1;
+            let field = inner
+                .fields
+                .get(&key)
+                .map(|f| (f.atom, Arc::clone(&f.published)));
+            if self.feed.is_active() {
+                let change = match &value {
+                    Some(value) => MapStoreChange::Set(key, value.clone()),
+                    None => MapStoreChange::Delete(key),
+                };
+                self.feed.push(LOCAL, change);
             }
+            Update {
+                rev: inner.rev,
+                field,
+                value,
+                len: len_changed.then_some(inner.values.len()),
+            }
+        }
+
+        fn deliver(&self, update: Update<V>) {
+            self.feed
+                .deliver_after(|| self.publish(update), |change| alloc::vec![change]);
         }
 
         /// Inserts or updates `key` with `value`, notifying only subscribers of `key` and length.
         pub fn set_key(&self, key: K, value: V) {
-            let (field_atom, new_len, changed) = {
-                let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+            let (displaced, update) = {
+                let mut inner = self.write();
                 if inner.values.get(&key).is_some_and(|v| v == &value) {
                     return;
                 }
-                let atom = inner.fields.get(&key).map(|(a, _)| *a);
-                inner.values.insert(key.clone(), value.clone());
-                (atom, inner.values.len(), true)
+                let displaced = inner.values.insert(key.clone(), value.clone());
+                let inserted = displaced.is_none();
+                (
+                    displaced,
+                    self.commit(&mut inner, key, Some(value), inserted),
+                )
             };
-            if changed {
-                self.scope.batch(|| {
-                    if let Some(atom) = field_atom {
-                        self.scope.set(atom, Some(value.clone()));
-                    }
-                    self.scope.set(self.len_atom, new_len);
-                });
-                self.emit_change(&MapStoreChange::Set(key, value));
-            }
+            self.deliver(update);
+            drop(displaced);
         }
 
         /// Removes `key` from the map, returning its previous value if present and notifying any
         /// subscribers watching that key or the map length.
         pub fn delete_key(&self, key: &K) -> Option<V> {
-            let (removed, field_atom, new_len) = {
-                let mut inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-                let removed = inner.values.remove(key);
-                let atom = inner.fields.get(key).map(|(a, _)| *a);
-                (removed, atom, inner.values.len())
+            let (removed, update) = {
+                let mut inner = self.write();
+                let removed = inner.values.remove(key)?;
+                (removed, self.commit(&mut inner, key.clone(), None, true))
             };
-            if removed.is_some() {
-                self.scope.batch(|| {
-                    if let Some(atom) = field_atom {
-                        self.scope.set(atom, None);
-                    }
-                    self.scope.set(self.len_atom, new_len);
-                });
-                self.emit_change(&MapStoreChange::Delete(key.clone()));
-            }
-            removed
+            self.deliver(update);
+            Some(removed)
         }
 
         /// Returns a cloned [`BTreeMap`] snapshot of all current key-value pairs.

@@ -14,6 +14,7 @@ mod export;
 mod flags;
 pub mod internal;
 mod owner;
+mod panics;
 mod scope;
 #[cfg(feature = "sync")]
 mod sync;
