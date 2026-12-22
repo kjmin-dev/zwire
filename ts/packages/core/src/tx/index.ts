@@ -95,18 +95,14 @@ const NO_ERR = {};
 
 /** The last record of an atom remembers what the whole fold gave, and for which base version. */
 interface IntentTip extends LayerIntentRecord<any> {
-  ver: number | undefined;
+  ver: number;
   val: unknown;
 }
 
-function lastIntent(intents: readonly unknown[]): IntentTip | undefined {
-  return intents[intents.length - 1] as IntentTip | undefined;
-}
-
-function setTip(tip: IntentTip | undefined, ver?: number, val?: unknown): void {
-  if (tip === undefined) return;
-  tip.ver = ver;
-  tip.val = val;
+/** Drops what the fold gave: the records before `tip`, or itself, have changed. */
+function resetTip(tip: IntentTip): void {
+  tip.ver = -1;
+  tip.val = undefined;
 }
 
 type UndoEntry = [prevBase: unknown, prevBaseVer: number, prevEff: unknown, prevEffVer: number];
@@ -144,7 +140,7 @@ function stripLayerIntents(
   }
   if (w < intents.length) {
     intents.length = w;
-    setTip(lastIntent(intents));
+    if (w > 0) resetTip(intents[w - 1] as IntentTip);
   }
   if (w === 0 && !keepEmpty) ext.intents = undefined;
 }
@@ -308,31 +304,33 @@ class OptimisticLayerImpl implements OptimisticLayer {
     const { atom, updater: lifted } = resolveTarget(sig, updater);
     assertScope(atom._scope, this._sc);
     const ext = ensureAtomExt(atom);
-    const rec: IntentTip = { layer: this, updater: lifted, ver: undefined, val: undefined };
+    const rec: IntentTip = { layer: this, updater: lifted, ver: -1, val: undefined };
     const intents = (ext.intents ??= []);
-    const tip = lastIntent(intents);
-    const ver = ext.baseVer;
     let idx = intents.length;
+    const tip = idx > 0 ? (intents[idx - 1] as IntentTip) : undefined;
+    const ver = ext.baseVer;
     while (idx > 0 && intents[idx - 1]!.layer._seq > this._seq) idx--;
     if (idx === intents.length) intents.push(rec);
     else intents.splice(idx, 0, rec);
     let nextEff: unknown;
     try {
-      const known = tip !== undefined && tip.ver === ver && lastIntent(intents) === rec;
+      const known = tip !== undefined && tip.ver === ver && intents[intents.length - 1] === rec;
       if (known) nextEff = lifted(tip.val);
       // An updater may itself write to this atom.
-      if (!known || lastIntent(intents) !== rec || ext.baseVer !== ver) {
+      if (!known || intents[intents.length - 1] !== rec || ext.baseVer !== ver) {
         nextEff = foldAtomIntents(ext);
       }
     } catch (err) {
       const rm = intents.indexOf(rec);
       if (rm >= 0) intents.splice(rm, 1);
-      setTip(lastIntent(intents));
       if (intents.length === 0) ext.intents = undefined;
+      else resetTip(intents[intents.length - 1] as IntentTip);
       throw err;
     }
-    setTip(tip);
-    setTip(lastIntent(intents), ver, nextEff);
+    if (tip !== undefined) resetTip(tip);
+    const last = intents[intents.length - 1] as IntentTip;
+    last.ver = ver;
+    last.val = nextEff;
     const t0 = this._t0;
     if (t0 === undefined) {
       this._t0 = atom;
