@@ -57,6 +57,18 @@ impl fmt::Debug for SyncAtomSnapshot {
     }
 }
 
+/// Keeps the closure of a computed alive, and with it the internal atoms the closure owns.
+#[derive(Clone)]
+pub struct SyncComputeGuard(
+    #[expect(dead_code, reason = "held for its drop")] super::SyncComputeFn,
+);
+
+impl fmt::Debug for SyncComputeGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncComputeGuard").finish_non_exhaustive()
+    }
+}
+
 /// Read-set entry captured for an atomic verified commit.
 #[derive(Debug, Clone, Copy)]
 pub struct SyncReadVersion {
@@ -501,6 +513,18 @@ impl SyncScope {
         id: NodeId,
         read: impl FnMut(NodeId) -> Result<SyncVal, CoreError>,
     ) -> Result<SyncVal, CoreError> {
+        self.evaluate_overlay_retaining(id, read, &mut BTreeMap::new())
+    }
+
+    /// Like [`Self::evaluate_overlay`], but adds a guard to `guards` for every computed it
+    /// evaluates. While the guards live, so do the internal atoms the computeds own. Drop them
+    /// outside of locks.
+    pub fn evaluate_overlay_retaining(
+        &self,
+        id: NodeId,
+        read: impl FnMut(NodeId) -> Result<SyncVal, CoreError>,
+        guards: &mut BTreeMap<NodeId, SyncComputeGuard>,
+    ) -> Result<SyncVal, CoreError> {
         let reader = Cell::new(Some(read));
         let atom_value = |id| {
             let callback = reader.take().ok_or(CoreError::Cycle)?;
@@ -512,6 +536,7 @@ impl SyncScope {
             &atom_value,
             &RefCell::new(super::BTreeSet::new()),
             &RefCell::new(BTreeMap::new()),
+            &RefCell::new(guards),
         )
     }
 
@@ -521,6 +546,7 @@ impl SyncScope {
         read: &dyn Fn(NodeId) -> Result<SyncVal, CoreError>,
         active: &RefCell<super::BTreeSet<NodeId>>,
         memo: &RefCell<BTreeMap<NodeId, SyncVal>>,
+        guards: &RefCell<&mut BTreeMap<NodeId, SyncComputeGuard>>,
     ) -> Result<SyncVal, CoreError> {
         if let Some(cached) = memo.borrow().get(&id) {
             return Ok(Arc::clone(cached));
@@ -548,7 +574,11 @@ impl SyncScope {
         let _restore = DropGuard::new(id, |id| {
             active.borrow_mut().remove(&id);
         });
-        let next = |dep| self.evaluate_overlay_node(dep, read, active, memo);
+        guards
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| SyncComputeGuard(Arc::clone(&compute)));
+        let next = |dep| self.evaluate_overlay_node(dep, read, active, memo, guards);
         let cx = super::SyncEvalContext {
             scope: self,
             frame: None,

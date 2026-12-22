@@ -97,6 +97,10 @@ pub(crate) struct SessionState<S: ?Sized> {
     received_tx_ids: VecDeque<String>,
     /// Received transactions that came in an ack or nack.
     answered_tx_ids: VecDeque<String>,
+    /// Transactions completed without their answer.
+    completed_tx_ids: VecDeque<String>,
+    /// Own transactions whose sequenced broadcast was not applied, being an echo.
+    echoed_tx_ids: VecDeque<String>,
     pub(crate) last_ping_sent_ms: Option<u64>,
     pub(crate) last_pong_ms: Option<u64>,
     pub(crate) last_rtt_ms: Option<u64>,
@@ -212,6 +216,8 @@ impl<S: ?Sized> SessionState<S> {
             sent_tx_ids: VecDeque::new(),
             received_tx_ids: VecDeque::new(),
             answered_tx_ids: VecDeque::new(),
+            completed_tx_ids: VecDeque::new(),
+            echoed_tx_ids: VecDeque::new(),
             last_ping_sent_ms: None,
             last_pong_ms: None,
             last_rtt_ms: None,
@@ -506,6 +512,12 @@ impl<S: ?Sized> SessionState<S> {
     ) -> Delivery<'a, S> {
         // The LSN already identifies a sequenced frame, and a restarted peer may repeat its ids.
         // Only what an ack or nack delivered ahead of the broadcast is a replay.
+        if seq.is_some()
+            && !self.in_flight.contains_key(tx_id)
+            && contains(&self.sent_tx_ids, tx_id)
+        {
+            remember(&mut self.echoed_tx_ids, tx_id);
+        }
         let seen = if seq.is_some() {
             &self.answered_tx_ids
         } else {
@@ -552,7 +564,7 @@ impl<S: ?Sized> SessionState<S> {
         {
             tx.patches.clear();
             tx.broadcast = true;
-            self.forget_unanswered();
+            self.complete_unanswered();
         }
         let at = seq.unwrap_or(self.last_applied_seq);
         self.supersede(plan.patches.iter().map(|p| &**p), at, false, plan.order);
@@ -562,14 +574,31 @@ impl<S: ?Sized> SessionState<S> {
     }
 
     /// Bounds the transactions that wait for an answer although their broadcast settled them.
-    fn forget_unanswered(&mut self) {
+    fn complete_unanswered(&mut self) {
         let settled = || self.in_flight.iter().filter(|(_, tx)| tx.broadcast);
         if settled().count() > MAX_SENT_TX_IDS
             && let Some((oldest, _)) = settled().min_by_key(|(_, tx)| tx.order)
         {
             let oldest = oldest.clone();
             self.in_flight.remove(&oldest);
+            remember(&mut self.completed_tx_ids, &oldest);
         }
+    }
+
+    /// Whether the stream has already brought what an answer brings, and maybe newer values since.
+    /// It has not for an echo, for a rejected transaction, or while the frame at `seq` is missing.
+    fn is_late(&self, confirms: bool, tx_id: &str, seq: Option<u64>) -> bool {
+        if self.in_flight.contains_key(tx_id) {
+            return false;
+        }
+        let completed = || contains(&self.completed_tx_ids, tx_id);
+        seq.map_or_else(completed, |s| {
+            s <= self.last_applied_seq
+                && (completed()
+                    || (confirms
+                        && self.acked_seq != Some(s)
+                        && !contains(&self.echoed_tx_ids, tx_id)))
+        })
     }
 
     /// Whether an answer at `seq` overtook frames that still have to be applied.
@@ -588,6 +617,11 @@ impl<S: ?Sized> SessionState<S> {
         collections: &'a [CollectionPatch],
         unsent: &BTreeMap<String, Unsent>,
     ) -> Delivery<'a, S> {
+        let (patches, collections) = if self.is_late(confirms, tx_id, seq) {
+            (&[][..], &[][..])
+        } else {
+            (patches, collections)
+        };
         let accepted: BTreeSet<&str> = patches
             .iter()
             .map(|p| &*p.tx_id)
@@ -794,5 +828,85 @@ mod tests {
             state.in_flight["open"].settlement.is_some(),
             "a transaction that is not confirmed yet must keep its layer"
         );
+    }
+
+    /// Confirms `count` transactions on `x` by their broadcasts at LSN 1, 2, ...
+    fn confirmed_by_broadcast(count: u64) -> SessionState<()> {
+        let none = BTreeMap::new();
+        let mut state = SessionState::<()>::new(0, None);
+        for seq in 1..=count {
+            let tx_id = format!("cli:{seq}");
+            let sent = [x_patch(&tx_id)];
+            drop(state.track(tx_id.clone(), sent.to_vec(), Box::new(())));
+            let plan = state.plan_patch(&tx_id, Some(seq), &sent, &[], &none);
+            state.commit_patch(&tx_id, Some(seq), &plan);
+        }
+        state
+    }
+
+    fn x_patch(tx_id: &str) -> StatePatch {
+        StatePatch::set("x", WireValue::Int(1), PatchOrigin::Remote, tx_id)
+    }
+
+    /// Whether an answer that brings a state patch and a row applies them.
+    fn applies(state: &mut SessionState<()>, ack: bool, tx_id: &str, seq: Option<u64>) -> bool {
+        let patches = [x_patch("srv:answer")];
+        let rows = [CollectionPatch::clear(
+            "rows",
+            PatchOrigin::Remote,
+            "srv:answer",
+        )];
+        let none = BTreeMap::new();
+        let plan = state.plan_answer(ack, tx_id, seq, &patches, &rows, &none);
+        assert_eq!(plan.patches.is_empty(), plan.collections.is_empty());
+        !plan.is_empty()
+    }
+
+    #[test]
+    fn a_late_answer_to_a_completed_transaction_brings_nothing() {
+        let limit = MAX_SENT_TX_IDS as u64;
+        let mut state = confirmed_by_broadcast(3 * limit);
+        // Completed, and their ids are still known.
+        for tx in [limit + 1, 2 * limit] {
+            let tx_id = format!("cli:{tx}");
+            assert!(!state.in_flight.contains_key(&tx_id));
+            for ack in [true, false] {
+                assert!(!applies(&mut state, ack, &tx_id, None));
+                assert!(!applies(&mut state, ack, &tx_id, Some(tx)));
+                assert!(applies(&mut state, ack, &tx_id, Some(3 * limit + 1)));
+            }
+        }
+        // Past the history the LSN of an ack still tells, but nothing else does.
+        assert!(!applies(&mut state, true, "cli:1", Some(1)));
+        assert!(applies(&mut state, true, "cli:1", None));
+        assert!(applies(&mut state, false, "cli:1", Some(1)));
+    }
+
+    #[test]
+    fn an_answer_applies_unless_the_stream_has_delivered_it() {
+        let none = BTreeMap::new();
+        let mut state = confirmed_by_broadcast(3);
+        assert!(!applies(&mut state, true, "other", Some(3)));
+        assert!(applies(&mut state, true, "other", None));
+        assert!(applies(&mut state, true, "other", Some(4)));
+        assert!(applies(&mut state, false, "other", Some(1)));
+
+        // Only an answer has accounted for LSN 4, until its frame arrives.
+        let plan = state.plan_answer(true, "other", Some(4), &[], &[], &none);
+        state.commit_answer("other", Some(4), &plan);
+        assert!(applies(&mut state, true, "another", Some(4)));
+        assert!(matches!(state.place(4), Position::Next));
+        let frame = [x_patch("srv:4")];
+        let plan = state.plan_patch("srv:4", Some(4), &frame, &[], &none);
+        state.commit_patch("srv:4", Some(4), &plan);
+        assert!(!applies(&mut state, true, "another", Some(4)));
+
+        // The broadcast of a plain write is an echo, so what the server changed is in the ack.
+        let sent = [x_patch("cli:plain")];
+        state.sent_local("cli:plain", &sent);
+        let plan = state.plan_patch("cli:plain", Some(5), &sent, &[], &none);
+        assert!(plan.is_empty());
+        state.commit_patch("cli:plain", Some(5), &plan);
+        assert!(applies(&mut state, true, "cli:plain", Some(5)));
     }
 }

@@ -1345,3 +1345,118 @@ on_both!(
         assert!(weak.upgrade().is_none(), "reference cycle");
     }
 );
+
+macro_rules! draft_reads {
+    ($test:ident, $Scope:ident, $Draft:ident, $Reactive:ident, $Pure:ident, $Tx:ident) => {
+        #[test]
+        fn $test() {
+            let scope = $Scope::new();
+            let total = scope.atom(0i64);
+            let nodes = scope.live_node_count();
+
+            // The signal a draft read is gone, but what it showed has not changed.
+            let rows = $Reactive::new(&scope, id, by_score);
+            rows.upsert((1, 10));
+            let mut draft = $Draft::new(&scope);
+            let row = rows.get_signal(1);
+            let score = draft.get(row).unwrap().unwrap().1;
+            scope.dispose(row);
+            draft.set(total, score).unwrap();
+            draft.commit_verified().unwrap();
+            assert_eq!(scope.get(total), 10);
+            drop(draft);
+
+            // A change is still a conflict.
+            let mut draft = $Draft::new(&scope);
+            let row = rows.get_signal(1);
+            draft.get(row).unwrap();
+            scope.dispose(row);
+            rows.upsert((1, 11));
+            draft.set(total, 0).unwrap();
+            assert!(matches!(
+                draft.commit_verified(),
+                Err(DraftError::StmConflict { .. })
+            ));
+            drop((draft, rows));
+
+            // The whole collection is gone.
+            let pure = $Pure::new(&scope, id, |r: &Row| Reverse(r.1));
+            let tx = $Tx::new(&scope, id, by_score);
+            pure.upsert((1, 20));
+            tx.edit(|e| e.upsert((1, 30)));
+            let sum = |rows: &[Row]| rows.iter().map(|r| r.1).sum::<i64>();
+            let (a, b) = (pure.aggregate_signal(sum), tx.aggregate_signal(sum));
+            let mut draft = $Draft::new(&scope);
+            let read = draft.get(a).unwrap() + draft.get(b).unwrap();
+            scope.dispose(a);
+            scope.dispose(b);
+            drop((pure, tx));
+            draft.set(total, read).unwrap();
+            draft.commit_verified().unwrap();
+            assert_eq!(scope.get(total), 50);
+            assert_eq!(
+                scope.live_node_count(),
+                nodes,
+                "a closed draft holds nothing"
+            );
+
+            // A draft that never commits releases what it read, too.
+            let tx = $Tx::new(&scope, id, by_score);
+            let len = tx.len_signal();
+            let mut draft = $Draft::new(&scope);
+            draft.get(len).unwrap();
+            scope.dispose(len);
+            drop(tx);
+            draft.discard();
+            assert_eq!(scope.live_node_count(), nodes);
+        }
+    };
+}
+draft_reads!(
+    a_draft_verifies_reads_whose_signal_or_collection_is_gone,
+    Scope,
+    Draft,
+    ReactiveCollection,
+    PureReactiveCollection,
+    TransactionalCollection
+);
+draft_reads!(
+    a_sync_draft_verifies_reads_whose_signal_or_collection_is_gone,
+    SyncScope,
+    SyncDraft,
+    SyncReactiveCollection,
+    SyncPureReactiveCollection,
+    SyncTransactionalCollection
+);
+
+#[test]
+fn a_draft_verifies_direct_reads_of_a_dropped_transactional_collection() {
+    let scope = Scope::new();
+    let total = scope.atom(0i64);
+    let rows = TransactionalCollection::new(&scope, id, by_score);
+    rows.edit(|e| e.upsert((1, 10)));
+
+    let mut draft = Draft::new(&scope);
+    draft
+        .run(|| scope.set(total, rows.get(&1).unwrap().1))
+        .unwrap();
+    let other = rows.clone();
+    drop(rows);
+    other.edit(|e| e.upsert((1, 11)));
+    drop(other);
+    assert!(matches!(
+        draft.commit_verified(),
+        Err(DraftError::StmConflict { .. })
+    ));
+
+    let rows = TransactionalCollection::new(&scope, id, by_score);
+    let mut draft = Draft::new(&scope);
+    draft
+        .run(|| scope.set(total, i64::try_from(rows.len()).unwrap() + 7))
+        .unwrap();
+    drop(rows);
+    draft.commit_verified().unwrap();
+    assert_eq!(scope.get(total), 7);
+    drop(draft);
+    assert_eq!(scope.live_node_count(), 1);
+}

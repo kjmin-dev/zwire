@@ -4734,6 +4734,10 @@ impl Scope {
         self.inner.borrow().draft.is_some()
     }
 
+    pub(crate) fn active_draft_impl(&self) -> Option<Rc<dyn DraftInterceptor>> {
+        self.inner.borrow().draft.clone()
+    }
+
     pub(crate) fn with_draft_impl<R>(
         &self,
         draft: Option<Rc<dyn DraftInterceptor>>,
@@ -4751,6 +4755,7 @@ impl Scope {
         id: NodeId,
         draft: Rc<dyn DraftInterceptor>,
     ) -> Result<AnyVal, CoreError> {
+        let retainer = Rc::clone(&draft);
         let (prev_sub, prev_draft, compute_fn, prev_val) = {
             let mut inner = self.inner.borrow_mut();
             let pf = match inner.node(id) {
@@ -4787,6 +4792,8 @@ impl Scope {
             scope: self,
             tracking: false,
         };
+        // The closure owns the internal atoms it reads, which would go away with the computed.
+        retainer.retain(id, &|| Rc::new(Rc::clone(&compute_fn)));
         let prev_any = prev_val.as_ref().map(ValSlot::as_any);
         Ok(compute_fn(&cx, prev_any).to_any_val())
     }

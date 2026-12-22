@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, resume_unwind};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
-use zwire_core::internal::{CallbackPanics, SyncReadVersion, SyncVal, callback_depth};
+use zwire_core::internal::{
+    CallbackPanics, SyncComputeGuard, SyncReadVersion, SyncVal, callback_depth,
+};
 use zwire_core::{CoreError, NodeId, SyncAtom, SyncScope, SyncSignal};
 
 /// A write that a settlement merges into the latest committed value of its atom, so that it can
@@ -142,6 +144,8 @@ pub struct SyncDraft {
     closed: bool,
     reads: BTreeMap<NodeId, (SyncReadVersion, SyncVal)>,
     writes: BTreeMap<NodeId, SyncVal>,
+    /// Owners of the atoms that were read. A signal or collection may end before the draft.
+    guards: BTreeMap<NodeId, SyncComputeGuard>,
 }
 
 impl SyncDraft {
@@ -158,6 +162,7 @@ impl SyncDraft {
             closed: false,
             reads: BTreeMap::new(),
             writes: BTreeMap::new(),
+            guards: BTreeMap::new(),
         }
     }
 
@@ -185,23 +190,35 @@ impl SyncDraft {
         signal: impl Into<SyncSignal<T>>,
     ) -> Result<Arc<T>, DraftError> {
         self.check_open()?;
-        let value = self
-            .scope
-            .clone()
-            .evaluate_overlay(signal.into().id(), |id| self.read_atom(id))?;
+        let Self {
+            scope,
+            base,
+            reads,
+            writes,
+            guards,
+            ..
+        } = self;
+        let read = |id| Self::read_atom(scope, *base, reads, writes, id);
+        let value = scope.evaluate_overlay_retaining(signal.into().id(), read, guards)?;
         value
             .downcast::<T>()
             .map_err(|_| CoreError::TypeMismatch.into())
     }
 
-    fn read_atom(&mut self, id: NodeId) -> Result<SyncVal, CoreError> {
-        let val = if let Some(next) = self.writes.get(&id) {
+    fn read_atom(
+        scope: &SyncScope,
+        base: DraftBase,
+        reads: &mut BTreeMap<NodeId, (SyncReadVersion, SyncVal)>,
+        writes: &BTreeMap<NodeId, SyncVal>,
+        id: NodeId,
+    ) -> Result<SyncVal, CoreError> {
+        let val = if let Some(next) = writes.get(&id) {
             Arc::clone(next)
         } else {
-            if let alloc::collections::btree_map::Entry::Vacant(entry) = self.reads.entry(id) {
-                self.scope.refresh_external(id);
-                let snapshot = self.scope.atom_snapshot(id)?;
-                let effective = self.base == DraftBase::Effective;
+            if let alloc::collections::btree_map::Entry::Vacant(entry) = reads.entry(id) {
+                scope.refresh_external(id);
+                let snapshot = scope.atom_snapshot(id)?;
+                let effective = base == DraftBase::Effective;
                 entry.insert((
                     snapshot.read_version(effective),
                     Arc::clone(if effective {
@@ -211,7 +228,7 @@ impl SyncDraft {
                     }),
                 ));
             }
-            Arc::clone(&self.reads[&id].1)
+            Arc::clone(&reads[&id].1)
         };
         Ok(val)
     }
@@ -265,6 +282,7 @@ impl SyncDraft {
     ) -> Result<(), DraftError> {
         self.check_open()?;
         self.closed = true;
+        let _guards = core::mem::take(&mut self.guards);
         let reads: Vec<_> = if verify {
             for &id in self.reads.keys() {
                 self.scope.refresh_external(id);
@@ -354,6 +372,7 @@ impl SyncDraft {
         self.closed = true;
         self.reads.clear();
         self.writes.clear();
+        self.guards.clear();
     }
 }
 

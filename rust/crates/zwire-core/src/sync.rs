@@ -38,7 +38,9 @@ const MAX_COMPUTE_RETRIES: usize = 128;
 #[path = "sync_extensions.rs"]
 mod extensions;
 use extensions::{BaseObserver, SyncOverlay};
-pub use extensions::{SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncReadVersion};
+pub use extensions::{
+    SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncComputeGuard, SyncReadVersion,
+};
 
 #[derive(Clone)]
 pub(super) enum SyncValSlot {
