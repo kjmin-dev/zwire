@@ -1075,9 +1075,37 @@ function testConnectWasmPushBatchesAndCollections(): void {
   disposeScope(sc);
 }
 
+/** JSON has no undefined, so a field that holds it is an absent one: nothing to delete again. */
+function testFieldDeltasOfUndefinedFields(): void {
+  for (const whole of [false, true]) {
+    const scope = createScope();
+    const store = createObjectStore<Record<string, number | undefined>>(scope, { a: 1, b: 0 });
+    hydratable(store, 's');
+    const pushed: StatePatch[] = [];
+    let receive!: (patches: readonly StatePatch[]) => void;
+    createSyncBridge(
+      scope,
+      { push: (p) => void pushed.push(...p), subscribe: (cb) => ((receive = cb), () => {}) },
+      { fieldDeltas: true },
+    );
+    store.setKey('a', undefined);
+    assert.deepEqual(pushed.splice(0)[0]!.deletes, ['a']);
+    batch(() => {
+      if (whole) store.set((s) => ({ ...s, b: 1 }));
+      else store.setKey('b', 1);
+      receive([{ key: 's', op: 'fields', fields: { a: 5 }, origin: 'remote', txId: 'r' }]);
+    }, scope);
+    assert.deepEqual(store.get(), { a: 5, b: 1 });
+    assert.equal(pushed.length, 1);
+    assert.deepEqual(pushed[0]!.fields, { b: 1 });
+    assert.equal(pushed[0]!.deletes, undefined, 'the remote value of a must not be deleted');
+  }
+}
+
 export async function test17ProtocolAndInstrumentation(): Promise<void> {
   testFromExternalSource();
   testCreateSyncBridge();
+  testFieldDeltasOfUndefinedFields();
   testConnectWasmPushBatchesAndCollections();
   testDirectWasmDelivery();
   const inspected = createScope();

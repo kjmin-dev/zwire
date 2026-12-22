@@ -100,10 +100,10 @@ export function enqueueStoreDiff(
   readNext: () => unknown,
   kw?: StoreKeyWrite,
 ): boolean {
-  /** Undefined for a deleted field. */
+  /** Undefined for a deleted field, as JSON has no such value. */
   const changed: [string, unknown][] = [];
   const compare = (k: string, had: boolean, prev: unknown, next: unknown): void => {
-    if (next === undefined ? had : !had || !Object.is(prev, next)) changed.push([k, next]);
+    if (!Object.is(had ? prev : undefined, next)) changed.push([k, next]);
   };
   if (kw?.plain) {
     if (typeof kw.k === 'string') compare(kw.k, kw.had, kw.prev, kw.next);
@@ -114,8 +114,9 @@ export function enqueueStoreDiff(
       return true;
     }
     for (const k of Object.keys(next)) compare(k, Object.hasOwn(prevBase, k), prevBase[k], next[k]);
-    for (const k of Object.keys(prevBase))
-      if (!Object.hasOwn(next, k)) changed.push([k, undefined]);
+    for (const k of Object.keys(prevBase)) {
+      if (!Object.hasOwn(next, k)) compare(k, true, prevBase[k], undefined);
+    }
   }
   if (changed.length === 0) return false;
 
