@@ -79,6 +79,19 @@
 | **B9b** 50k Rand Row Update (`µs/upd`) | **0.042** | 1,866.0 | 1,998.4 | **44,428x** / **47,580x** |
 | **B10** Popped-Frame Heap (`B/pair`) | **368** | 1,120 | 1,648 | **3.04x** / **4.48x** less RAM |
 
+### 2.3 Unwatched Reads Over Several Atoms (`B3d`)
+
+Every computed in an SSR scope is unwatched. Reading one again used to compare the version of each of its atoms; now one comparison with the scope's change count is enough ([ADR-001, section 7](ADR-001-empirical-selection.md)).
+
+| Read of an unwatched computed (`ns`) | V8 before | V8 after | JSC before | JSC after |
+| :--- | ---: | ---: | ---: | ---: |
+| 16 atoms, repeated | 67.4 | **3.5** | 35.3 | **2.5** |
+| 256 atoms, repeated | 1,018 | **3.5** | 748 | **2.5** |
+| 16 atoms, an unrelated write before every read | 61.5 | **28.2** | 44.8 | **41.0** |
+| 256 atoms, an unrelated write before every read | 852 | **348** | 612 | **422** |
+
+Measured apart from the matrix above: best of 7 processes per version, run alternately on an Apple M1 that was busy with other work, so these are minimums and not medians. The matrix in 2.1 and 2.2 predates this change and was not measured again for the same reason. In the same comparison `B1`, `B3a`, `B3b`, `B4` and `B8` stayed within noise, `B6` became about 3% slower, and `B5` about 11% on V8, most of it from earlier fixes. In the full suite `B3d` takes about 5.7 ns on V8, against 2.5 ns for `@tanstack/store`, which subscribes such computeds to their atoms and leaks them (gate G11).
+
 ---
 
 ## 3. Tree-Shaken Bundle Matrix (`Rolldown --minify` + `gzip` Level 9)
@@ -92,42 +105,42 @@ Adapter subpaths (`@zwire/<fw>/tx`, `/collections`, `/resource`, `/protocol`) im
 | `@tanstack/store { createAtom, batch }` | 3,718 | 1,484 | — | — | — |
 | `@tanstack/store { createStore, createAtom, batch }` | 4,270 | 1,631 | — | — | — |
 | `@tanstack/store (export *)` | 6,885 | 2,344 | — | — | — |
-| `@zwire/core { atom, batch }` | 7,695 | 2,889 | — | — | 3,150 standalone |
-| `@zwire/core { atom, computed, subscribe, batch }` | 12,519 | 4,597 | — | — | 4,600 standalone |
-| `@zwire/core (export *)` | 19,367 | 6,778 | — | — | 6,650 standalone |
-| `@zwire/core/tx` | 22,681 | 7,879 | 10,393 | +3,615 | 4,500 delta |
-| `@zwire/core/collections { createCollection }` | 21,113 | 7,103 | 10,748 | +3,970 | 4,500 delta |
-| `@zwire/core/collections (export *)` | 34,736 | 11,143 | 13,570 | +6,792 | 7,000 delta |
-| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 9,795 | 3,628 | 7,490 | +712 | 1,500 delta |
-| `@zwire/core/protocol { createSyncBridge }` | 14,117 | 5,300 | 9,172 | +2,394 | 3,500 delta |
-| `@zwire/core/protocol (export *)` | 42,200 | 13,637 | 17,032 | +10,254 | 10,500 delta |
-| `@zwire/core/store { createObjectStore }` | 20,160 | 7,072 | 9,233 | +2,455 | 3,500 delta |
-| `@zwire/core/store { createDeepStore }` | 20,198 | 7,002 | 9,136 | +2,358 | 3,500 delta |
-| `@zwire/core/optics` | 18,884 | 6,663 | 9,101 | +2,323 | 2,500 delta |
-| `@zwire/react` | 8,139 | 3,198 | 7,868 | +1,090 | 1,500 delta |
-| `@zwire/vue` | 7,097 | 2,931 | 7,613 | +835 | 1,500 delta |
-| `@zwire/solid` | 6,414 | 2,625 | 7,328 | +550 | 1,500 delta |
-| `@zwire/svelte` | 6,744 | 2,701 | 7,391 | +613 | 1,500 delta |
-| `@zwire/react/tx` | 27,788 | 9,677 | 11,754 | +1,361 | 1,500 delta |
-| `@zwire/vue/tx` | 27,684 | 9,624 | 11,694 | +1,301 | 1,500 delta |
-| `@zwire/solid/tx` | 27,471 | 9,548 | 11,620 | +1,227 | 1,500 delta |
-| `@zwire/svelte/tx` | 27,656 | 9,588 | 11,661 | +1,268 | 1,500 delta |
-| `@zwire/react/collections` | 10,927 | 4,191 | 13,845 | +275 | 800 delta |
-| `@zwire/vue/collections` | 11,425 | 4,408 | 14,042 | +472 | 800 delta |
-| `@zwire/solid/collections` | 11,107 | 4,290 | 13,931 | +361 | 800 delta |
-| `@zwire/svelte/collections` | 11,246 | 4,333 | 13,982 | +412 | 800 delta |
-| `@zwire/react/resource` | 5,062 | 2,135 | 8,332 | +278 | 600 delta |
-| `@zwire/vue/resource` | 6,014 | 2,401 | 8,588 | +534 | 600 delta |
-| `@zwire/solid/resource` | 5,491 | 2,276 | 8,464 | +410 | 600 delta |
-| `@zwire/svelte/resource` | 5,964 | 2,448 | 8,654 | +600 | 600 delta |
-| `@zwire/react/protocol` | 32,137 | 11,063 | 17,745 | +713 | 1,200 delta |
-| `@zwire/vue/protocol` | 31,568 | 11,100 | 17,781 | +749 | 1,200 delta |
-| `@zwire/solid/protocol` | 31,726 | 11,006 | 17,672 | +640 | 1,200 delta |
-| `@zwire/svelte/protocol` | 37,959 | 13,015 | 17,656 | +624 | 1,200 delta |
-| `@zwire/react/devtools` | 35,344 | 13,113 | 15,781 | +286 | 700 delta |
-| `@zwire/vue/devtools` | 35,487 | 13,234 | 15,894 | +399 | 700 delta |
-| `@zwire/solid/devtools` | 35,242 | 13,101 | 15,762 | +267 | 700 delta |
-| `@zwire/svelte/devtools` | 37,618 | 13,949 | 15,827 | +332 | 700 delta |
+| `@zwire/core { atom, batch }` | 7,666 | 2,889 | — | — | 3,150 standalone |
+| `@zwire/core { atom, computed, subscribe, batch }` | 12,490 | 4,594 | — | — | 4,600 standalone |
+| `@zwire/core (export *)` | 19,337 | 6,776 | — | — | 6,800 standalone |
+| `@zwire/core/tx` | 23,694 | 8,270 | 10,784 | +4,008 | 4,500 delta |
+| `@zwire/core/collections { createCollection }` | 21,081 | 7,094 | 10,744 | +3,968 | 4,500 delta |
+| `@zwire/core/collections (export *)` | 34,595 | 11,340 | 13,757 | +6,981 | 7,000 delta |
+| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 9,766 | 3,630 | 7,489 | +713 | 1,500 delta |
+| `@zwire/core/protocol { createSyncBridge }` | 14,662 | 5,540 | 9,431 | +2,655 | 3,500 delta |
+| `@zwire/core/protocol (export *)` | 41,984 | 14,019 | 17,409 | +10,633 | 10,750 delta |
+| `@zwire/core/store { createObjectStore }` | 20,701 | 7,272 | 9,430 | +2,654 | 3,500 delta |
+| `@zwire/core/store { createDeepStore }` | 20,886 | 7,261 | 9,401 | +2,625 | 3,500 delta |
+| `@zwire/core/optics` | 19,264 | 6,791 | 9,232 | +2,456 | 2,500 delta |
+| `@zwire/react` | 8,139 | 3,198 | 7,870 | +1,094 | 1,500 delta |
+| `@zwire/vue` | 7,097 | 2,931 | 7,610 | +834 | 1,500 delta |
+| `@zwire/solid` | 6,414 | 2,625 | 7,328 | +552 | 1,500 delta |
+| `@zwire/svelte` | 6,744 | 2,701 | 7,390 | +614 | 1,500 delta |
+| `@zwire/react/tx` | 28,801 | 10,065 | 12,140 | +1,356 | 1,500 delta |
+| `@zwire/vue/tx` | 28,697 | 10,014 | 12,084 | +1,300 | 1,500 delta |
+| `@zwire/solid/tx` | 28,484 | 9,942 | 11,999 | +1,215 | 1,500 delta |
+| `@zwire/svelte/tx` | 28,669 | 9,984 | 12,050 | +1,266 | 1,500 delta |
+| `@zwire/react/collections` | 10,927 | 4,191 | 14,031 | +274 | 800 delta |
+| `@zwire/vue/collections` | 11,425 | 4,408 | 14,231 | +474 | 800 delta |
+| `@zwire/solid/collections` | 11,107 | 4,290 | 14,110 | +353 | 800 delta |
+| `@zwire/svelte/collections` | 11,246 | 4,333 | 14,167 | +410 | 800 delta |
+| `@zwire/react/resource` | 5,062 | 2,135 | 8,331 | +279 | 650 delta |
+| `@zwire/vue/resource` | 6,014 | 2,401 | 8,586 | +534 | 650 delta |
+| `@zwire/solid/resource` | 5,491 | 2,276 | 8,462 | +410 | 650 delta |
+| `@zwire/svelte/resource` | 5,964 | 2,448 | 8,651 | +599 | 650 delta |
+| `@zwire/react/protocol` | 33,535 | 11,620 | 18,132 | +723 | 1,200 delta |
+| `@zwire/vue/protocol` | 32,966 | 11,662 | 18,164 | +755 | 1,200 delta |
+| `@zwire/solid/protocol` | 33,128 | 11,571 | 18,045 | +636 | 1,200 delta |
+| `@zwire/svelte/protocol` | 39,359 | 13,585 | 18,040 | +631 | 1,200 delta |
+| `@zwire/react/devtools` | 35,575 | 13,202 | 15,878 | +290 | 700 delta |
+| `@zwire/vue/devtools` | 35,721 | 13,321 | 15,986 | +398 | 700 delta |
+| `@zwire/solid/devtools` | 35,476 | 13,190 | 15,859 | +271 | 700 delta |
+| `@zwire/svelte/devtools` | 37,851 | 14,038 | 15,923 | +335 | 700 delta |
 
 ---
 
