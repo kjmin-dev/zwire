@@ -221,6 +221,7 @@ function unpark<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
 
 function evictEntry<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
   m._m.delete(key);
+  m._lo?.delete(key);
   m._in?.delete(key);
   if (m._la === atom) {
     m._lk = UNSET;
@@ -245,12 +246,34 @@ function tryEvict<K, V>(m: AtomMapImpl<K, V>, key: K, atom: AtomNode<V>): void {
 
 function enforceMaxEntries<K, V>(m: AtomMapImpl<K, V>, skipKey: K | typeof UNSET): void {
   const mx = m._mx;
-  if (!(mx > 0) || m._m.size <= mx) return;
-  for (const [k, a] of m._m) {
-    if (Object.is(k, skipKey) || isPinnedAtom(a)) continue;
-    evictEntry(m, k, a);
-    if (m._m.size <= mx) break;
+  if (!(mx > 0)) return;
+  if (skipKey !== UNSET) m._lo?.add(skipKey);
+  if (m._m.size <= mx) return;
+  if (m._lo !== undefined) {
+    const free: K[] = [];
+    for (const k of m._lo) {
+      const a = m._m.get(k);
+      if (a === undefined || a.flags & F_WATCHING) m._lo.delete(k);
+      else if (!Object.is(k, skipKey) && !isPinnedAtom(a)) free.push(k);
+      if (free.length > m._m.size - mx) break;
+    }
+    // Which ones go matters only if some may stay.
+    if (free.length <= m._m.size - mx) {
+      for (const k of free) evictEntry(m, k, m._m.get(k)!);
+      return;
+    }
   }
+  const loose = new Set<K>();
+  m._lo = undefined;
+  for (const [k, a] of m._m) {
+    if (Object.is(k, skipKey) || isPinnedAtom(a)) {
+      if (!(a.flags & F_WATCHING)) loose.add(k);
+      continue;
+    }
+    evictEntry(m, k, a);
+    if (m._m.size <= mx) return;
+  }
+  m._lo = loose;
 }
 
 function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
@@ -265,12 +288,14 @@ function createMapEntry<K, V>(m: AtomMapImpl<K, V>, key: K): AtomNode<V> {
       opts.onUnwatched = () => {
         if (m._m.get(key) !== atom) return;
         (atom as IdleAtom<V>)._uv = atom._version;
+        m._lo?.add(key);
         touch(m, atom);
         enforceMaxEntries(m, UNSET);
       };
     } else {
       if (ev === 'unchanged') (m._in ??= new Map()).set(key, init);
       opts.onUnwatched = () => {
+        m._lo?.add(key);
         if (ev !== 'none') tryEvict(m, key, atom);
         enforceMaxEntries(m, UNSET);
       };
@@ -291,6 +316,8 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
   declare _mx: number;
   declare _m: Map<K, AtomNode<V>>;
   declare _in: Map<K, V> | undefined;
+  /** Every key that may be evictable, if known: set once all others were found to be watched. */
+  declare _lo: Set<K> | undefined;
   declare _tm: ReturnType<typeof setTimeout> | undefined;
   /** Expired atoms that may still be in use, and the size at which collected ones are swept. */
   declare _wk: Map<K, WeakRef<AtomNode<V>>> | undefined;
@@ -311,6 +338,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
     this._mx = opts?.maxEntries ?? 0;
     this._m = new Map();
     this._in = undefined;
+    this._lo = undefined;
     this._tm = undefined;
     this._wk = undefined;
     this._wl = MIN_PARKED_SWEEP;
@@ -375,6 +403,7 @@ class AtomMapImpl<K, V> implements AtomMap<K, V> {
     disarm(this);
     this._wk = undefined;
     this._m.clear();
+    this._lo = undefined;
     this._in?.clear();
     this._lk = UNSET;
     this._la = undefined;
