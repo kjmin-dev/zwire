@@ -1,0 +1,8 @@
+- **Core** — Read an unwatched `computed` over several atoms, which is every one in an SSR scope, in constant time instead of checking each atom, and re-read many dependencies after a nested computed without quadratic work.
+- **TX** — Apply only the new intent when a layer is updated again, and write many store keys in `settle()` without copying the store for each. Updaters must be pure, because they may be applied incrementally.
+- **TX** — Drop rows staged earlier in a draft when the draft clears their collection.
+- **Collections** — Mount many `getSignal()` rows, write to a transactional collection with mounted rows, and read a deep page next to a pending edit independently of the collection's size.
+- **Collections** — Let `clear()` update computeds that read an unwatched `topK()` view, and keep `sizeSignal` in step with `size` after an intent rejects a write.
+- **Optics** — Watch more `AtomMap` keys than `maxEntries` without rescanning the map on every mount.
+- **Protocol** — Look up only the written key on each write with a bridge or session attached, send batched field deltas in linear time, encode frames about four times faster, and replace a collection from a snapshot in one step. A field that holds `undefined` is no longer deleted again with every write.
+- **Rust** — Read unwatched computeds over several atoms with one comparison, wake the row signals of reactive collections only for their own row, and handle child owners, keyed `SyncScope` atoms, wide `SyncScope` computeds, large optimistic layers, and many edits in one `Draft` without slowing down with their number.
