@@ -146,24 +146,37 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
             .collect()
     }
 
+    /// Orders the row at `pos` of `leaf` against `row`, with the rank to reuse if it is the same
+    /// row. `None` if the index is no longer at `version`.
+    fn probe(
+        &self,
+        (leaf, pos): (usize, usize),
+        row: &Row<T, K>,
+        compare: &Compare<T>,
+        version: u64,
+    ) -> Option<(Ordering, u128)> {
+        let item = Rc::clone(&self.data.borrow().block_row(leaf, pos)?.item);
+        let by_value = compare(&item, &row.item);
+        let col = self.data.borrow();
+        if col.version() != version {
+            return None;
+        }
+        let at = col.block_row(leaf, pos)?;
+        Some((by_value.then_with(|| at.id.cmp(&row.id)), at.rank))
+    }
+
     /// Look up the rank gap `(low, high)` between adjacent indexed rows, releasing each borrow
     /// before comparisons.
     fn rank_gap(&self, row: &Row<T, K>, compare: &Compare<T>, version: u64) -> RankGap {
-        let cmp = |old: &Row<T, K>| compare(&old.item, &row.item).then_with(|| old.id.cmp(&row.id));
         let mut lo = 0;
         let mut hi = self.data.borrow().block_count();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let Some(head) = self.data.borrow().block_rows(mid).next().cloned() else {
-                return RankGap::Stale;
-            };
-            match cmp(&head) {
-                Ordering::Equal => return RankGap::Existing(head.rank),
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-            }
-            if self.data.borrow().version() != version {
-                return RankGap::Stale;
+            match self.probe((mid, 0), row, compare, version) {
+                None => return RankGap::Stale,
+                Some((Ordering::Equal, rank)) => return RankGap::Existing(rank),
+                Some((Ordering::Less, _)) => lo = mid + 1,
+                Some((Ordering::Greater, _)) => hi = mid,
             }
         }
         let leaf = lo.saturating_sub(1);
@@ -171,16 +184,11 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
         let mut hi = self.data.borrow().block_rows(leaf).len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let Some(pivot) = self.data.borrow().block_rows(leaf).nth(mid).cloned() else {
-                return RankGap::Stale;
-            };
-            match cmp(&pivot) {
-                Ordering::Equal => return RankGap::Existing(pivot.rank),
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-            }
-            if self.data.borrow().version() != version {
-                return RankGap::Stale;
+            match self.probe((leaf, mid), row, compare, version) {
+                None => return RankGap::Stale,
+                Some((Ordering::Equal, rank)) => return RankGap::Existing(rank),
+                Some((Ordering::Less, _)) => lo = mid + 1,
+                Some((Ordering::Greater, _)) => hi = mid,
             }
         }
         let col = self.data.borrow();
@@ -189,12 +197,11 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
         }
         let low = lo
             .checked_sub(1)
-            .and_then(|i| col.block_rows(leaf).nth(i))
+            .and_then(|i| col.block_row(leaf, i))
             .map_or(0, |r| r.rank);
         let high = col
-            .block_rows(leaf)
-            .nth(lo)
-            .or_else(|| col.block_rows(leaf + 1).next())
+            .block_row(leaf, lo)
+            .or_else(|| col.block_row(leaf + 1, 0))
             .map_or(u128::MAX, |r| r.rank);
         RankGap::Between(low, high)
     }

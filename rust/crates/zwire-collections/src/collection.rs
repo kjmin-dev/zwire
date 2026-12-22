@@ -970,6 +970,12 @@ where
             .map(|&idx_item| &self.entry(Sk::slot(idx_item)).value)
     }
 
+    /// Borrows one row of a leaf by its position in `O(1)`.
+    pub fn block_row(&self, index: usize, pos: usize) -> Option<&T> {
+        let &item = self.blocks.get(index)?.get(pos)?;
+        Some(&self.entry(Sk::slot(item)).value)
+    }
+
     /// Replaces the rows and ordering while preserving registered view handles.
     pub fn replace_contents(&mut self, mut next: Self) -> Self {
         for entry in next.entries.iter_mut().flatten() {

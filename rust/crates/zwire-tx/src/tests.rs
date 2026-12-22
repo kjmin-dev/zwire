@@ -2,7 +2,8 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use zwire_core::Scope;
+use zwire_core::internal::LayerIntentRecord;
+use zwire_core::{NodeId, Scope};
 
 use crate::{Draft, DraftBase, DraftError, OptimisticGuard, OptimisticLayer};
 
@@ -436,4 +437,60 @@ fn raw_optimistic_and_draft_helpers() {
     draft.commit_verified().unwrap();
     assert!(!draft.is_open());
     assert_eq!(scope.get(count), 99);
+}
+
+/// Touched atoms are searched while there are few and indexed beyond that. Neither may lose one or
+/// list it twice.
+#[test]
+fn layers_and_settlements_track_any_number_of_atoms() {
+    for n in [1i64, 16, 17, 18, 60] {
+        let scope = Scope::new();
+        let atoms: Vec<_> = (0..n).map(|i| scope.atom(i)).collect();
+        let values = || atoms.iter().map(|&a| scope.get(a)).collect::<Vec<_>>();
+        let initial = values();
+
+        let mut layer = OptimisticLayer::new(&scope);
+        for round in 0..2 {
+            for &atom in &atoms {
+                layer.update(atom, move |v| v + 100 + round);
+            }
+        }
+        assert_eq!(values(), (0..n).map(|v| v + 201).collect::<Vec<_>>());
+        assert!(
+            layer
+                .push_raw_intent(gone(&scope), raw_intent(layer.seq))
+                .is_err()
+        );
+        let failed: Result<(), ()> = layer.try_settle(|| {
+            for &atom in atoms.iter().chain(&atoms) {
+                scope.update(atom, |v| v * 2 + 1);
+            }
+            Err(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(values(), initial, "{n} atoms");
+
+        // Without a layer every atom is first seen by the capture.
+        let failed: Result<(), ()> = layer.try_settle(|| {
+            for &atom in atoms.iter().rev().chain(&atoms) {
+                scope.update(atom, |v| v * 2 + 1);
+            }
+            Err(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(values(), initial, "{n} atoms");
+    }
+}
+
+fn gone(scope: &Scope) -> NodeId {
+    let atom = scope.atom(0i64);
+    scope.dispose(atom);
+    atom.id()
+}
+
+fn raw_intent(layer_seq: u64) -> LayerIntentRecord {
+    LayerIntentRecord {
+        layer_seq,
+        updater: Rc::new(|_| Rc::new(0i64)),
+    }
 }

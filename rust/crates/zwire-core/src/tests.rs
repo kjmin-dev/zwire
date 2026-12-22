@@ -1115,6 +1115,56 @@ fn scope_drop_runs_active_on_watched_cleanups() {
     );
 }
 
+#[cfg(feature = "sync")]
+#[test]
+fn sync_keys_name_one_live_atom_each() {
+    use crate::{SyncAtom, SyncAtomOptions, SyncScope};
+    let scope = SyncScope::new();
+    let keyed = |key: &str| scope.atom_with_eq(0i64, SyncAtomOptions::new().key(key.to_owned()));
+    let (a, b) = (keyed("a"), keyed("shared"));
+    let key_of = |atom: SyncAtom<i64>| scope.atom_key(atom.id());
+
+    scope.register_atom_key(a, "shared".to_owned()).unwrap();
+    assert_eq!((key_of(a).as_deref(), key_of(b)), (Some("shared"), None));
+    assert_eq!(scope.keyed_atom("a"), None, "an atom has one key");
+
+    // The atom that lost its key must not take it from the new holder.
+    scope.dispose(b);
+    assert_eq!(scope.keyed_atom("shared"), Some(a.id()));
+    scope.dispose(a);
+    assert_eq!((scope.keyed_atom("shared"), key_of(a)), (None, None));
+    let reused = keyed("again");
+    assert_eq!(key_of(reused).as_deref(), Some("again"));
+    assert_eq!(scope.atom_keys().len(), 1);
+}
+
+/// Dependencies are searched, then hashed, as they grow. Every size has to keep the first read of
+/// each one, in order.
+#[cfg(feature = "sync")]
+#[test]
+fn sync_computeds_track_any_number_of_repeated_reads() {
+    use crate::SyncScope;
+
+    for n in [1usize, 4, 5, 20, 21, 22, 100] {
+        let scope = SyncScope::new();
+        let atoms: Vec<_> = (0..n).map(|i| scope.atom(i as u64)).collect();
+        let reads = atoms.clone();
+        let sum = scope.computed(move |cx| {
+            let twice = reads.iter().chain(reads.iter().rev());
+            twice.map(|&a| cx.get(a)).sum::<u64>()
+        });
+        let _sub = scope.subscribe(sum, |_| {});
+        let mut expected = (0..n as u64).sum::<u64>() * 2;
+        assert_eq!(scope.get(sum), expected);
+        for &atom in &atoms {
+            assert_eq!(scope.sub_link_count(atom.id()), 1, "{n} dependencies");
+            scope.update(atom, |v| v + 1);
+            expected += 2;
+            assert_eq!(scope.get(sum), expected, "{n} dependencies");
+        }
+    }
+}
+
 #[test]
 fn register_keyed_atom_rebind_clears_previous_owner_key() {
     let scope = Scope::new();

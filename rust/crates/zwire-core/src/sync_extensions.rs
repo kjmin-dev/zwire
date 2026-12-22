@@ -350,8 +350,7 @@ impl SyncScope {
     ) -> Result<(), CoreError> {
         let mut inner = self.lock();
         inner.node(atom.id()).ok_or(CoreError::Disposed)?;
-        inner.keys.retain(|_, id| *id != atom.id());
-        inner.keys.insert(key, atom.id());
+        inner.assign_key(atom.id(), key);
         Ok(())
     }
 
@@ -362,10 +361,7 @@ impl SyncScope {
 
     /// Looks up the current key for a sync atom.
     pub fn atom_key(&self, id: NodeId) -> Option<String> {
-        self.read_lock()
-            .keys
-            .iter()
-            .find_map(|(key, registered)| (*registered == id).then(|| key.clone()))
+        self.read_lock().key_of.get(&id).cloned()
     }
 
     /// Looks up the base revision only while the given registration is still current.
@@ -402,6 +398,8 @@ impl SyncScope {
         if let Some(node) = inner.node_mut(atom.id()) {
             node.flags |= super::F_EXTERNAL;
             let previous = inner.pollers.insert(atom.id(), Arc::new(poll));
+            // Readers have relied on the scope hearing of every change so far.
+            inner.write_epoch += 1;
             drop(inner);
             drop(previous);
         }
