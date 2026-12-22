@@ -1222,6 +1222,8 @@ type ChangeListener<T, K> = (changes: readonly CollectionChange<T, K>[]) => void
 class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCollection<T, K> {
   declare _revision?: AtomNode<number>;
   declare _ksMap?: Map<K, WeakRef<AtomNode<number>>>;
+  /** Size at which collected entries of `_ksMap` are swept. */
+  declare _ksLim: number;
   declare _ch?: Set<ChangeListener<T, K>>;
   declare _cq?: (readonly [
     changes: readonly CollectionChange<T, K>[],
@@ -1346,24 +1348,25 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
       );
   }
 
-  private _keyAtom(id: K): AtomNode<number> {
+  _keyAtom(id: K): AtomNode<number> {
     let map = this._ksMap;
     const hit = map?.get(id)?.deref();
     if (hit !== undefined) return hit;
     if (map === undefined) {
-      map = new Map();
-      this._ksMap = map;
-    } else if (map.size >= 128) {
+      map = this._ksMap = new Map();
+      this._ksLim = 128;
+    } else if (map.size >= this._ksLim) {
       for (const [k, ref] of map) {
         if (ref.deref() === undefined) map.delete(k);
       }
+      this._ksLim = Math.max(128, map.size * 2);
     }
     const atom = createAtom(this._sc, 0);
     map.set(id, new WeakRef(atom));
     return atom;
   }
 
-  private _bumpKey(id: K): void {
+  _bumpKey(id: K): void {
     const map = this._ksMap;
     if (map === undefined) return;
     const ref = map.get(id);
