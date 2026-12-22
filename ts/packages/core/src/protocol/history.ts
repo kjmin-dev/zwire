@@ -22,7 +22,16 @@ export class TransactionHistory {
   }
 }
 
-/** Whether the write or change at hand is neither hydration nor made by the session or bridge that keeps `history`. */
-export function isLocalWrite(sc: ScopeImpl, history: TransactionHistory): boolean {
-  return sc._origin !== true && sc._origin !== history;
+/** Whether the write being made is neither hydration nor made by the owner of `history`. */
+export function isLocalWrite(
+  sc: ScopeImpl,
+  history: TransactionHistory,
+  origin: ScopeImpl['_origin'] = sc._origin,
+): boolean {
+  return origin !== true && origin !== history;
+}
+
+/** Same for a collection change, which may be delivered after its commit. */
+export function isLocalChange(sc: ScopeImpl, history: TransactionHistory): boolean {
+  return isLocalWrite(sc, history, sc._origin ?? sc._changeOrigin);
 }

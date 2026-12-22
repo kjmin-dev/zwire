@@ -1227,7 +1227,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
   /** Delivers in commit order: a listener's own writes queue behind the change being delivered. */
   private _emit(changes: readonly CollectionChange<T, K>[]): void {
     const sc = this._sc;
-    const own = sc._origin;
+    const { _origin: own, _changeOrigin: outer } = sc;
     const entry = [changes, [...this._ch!], own] as const;
     if (this._cq !== undefined) {
       this._cq.push(entry);
@@ -1235,7 +1235,9 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
     }
     let failed: (() => never) | undefined;
     for (const [batch, listeners, origin] of (this._cq = [entry])) {
-      sc._origin = origin;
+      // What a listener writes is a local write, whatever it reacts to.
+      sc._origin = undefined;
+      sc._changeOrigin = origin;
       for (const listener of listeners) {
         if (!this._ch?.has(listener)) continue;
         try {
@@ -1251,6 +1253,7 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
       }
     }
     sc._origin = own;
+    sc._changeOrigin = outer;
     this._cq = undefined;
     failed?.();
   }

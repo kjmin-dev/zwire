@@ -1,4 +1,4 @@
-import { TransactionHistory, isLocalWrite, remember } from './history.ts';
+import { TransactionHistory, isLocalChange, isLocalWrite, remember } from './history.ts';
 import {
   applyCollectionPatchToBinding,
   materializeCollectionDeltas,
@@ -763,7 +763,7 @@ export function createWireSession(
     if (binding.collection.subscribeChanges) {
       colUnsubs.push(
         binding.collection.subscribeChanges((changes) => {
-          if (disposed || !isLocalWrite(sc, history)) return;
+          if (disposed || !isLocalChange(sc, history)) return;
           if (!isSynced(name)) return;
           let list = pendingCollections.get(name);
           if (!list) pendingCollections.set(name, (list = []));

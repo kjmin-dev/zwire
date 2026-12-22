@@ -812,9 +812,11 @@ export class ScopeImpl implements ReactiveScope {
   declare _tombstones: Set<string> | undefined;
   /**
    * Who makes the current writes: a sync session or bridge, or `true` while hydrating, which no
-   * session may send. Undefined for local writes. A queued change keeps the origin of its commit.
+   * session may send. Undefined for local writes.
    */
   declare _origin: object | true | undefined;
+  /** `_origin` at the commit of the collection change being delivered, if any. */
+  declare _changeOrigin?: object | true | undefined;
   declare _hasExt: boolean;
   declare _inst: ScopeInstrumentation | undefined;
   declare _sched: ((flush: () => void) => void) | undefined;

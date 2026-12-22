@@ -9,6 +9,7 @@ import {
 import {
   createQueryCollection,
   createTransactionalCollection,
+  type QueryCollection,
 } from '../packages/core/src/collections/index.ts';
 import {
   ReplayLog,
@@ -1017,6 +1018,33 @@ function testChangeOrigin(): void {
         }
       }
     }
+  }
+
+  // A listener that reacts to a remote change makes local writes, to rows as well as to atoms.
+  {
+    const scope = createScope();
+    const link = new Link();
+    const x = hydratable('x', 0, { scope });
+    const [rows, others] = [1, 2].map(() =>
+      createQueryCollection<Item, number>({
+        scope,
+        getId: (r) => r.id,
+        compare: (l, r) => l.id - r.id,
+      }),
+    ) as [QueryCollection<Item, number>, QueryCollection<Item, number>];
+    others.subscribeChanges(() => {});
+    rows.subscribeChanges((changes) => {
+      if (ids(changes)[0] !== 9) return;
+      others.upsert({ id: 3 });
+      rows.upsert({ id: 2 });
+      x.set(1);
+    });
+    createWireSession(scope, link.client, { autoHandshake: false, collections: { rows } });
+    link.deliver(remoteRow);
+    assert.deepEqual(
+      link.sent('patch').map((f) => [ids(f.collections), f.patches?.map((p) => p.key)]),
+      [[[2], ['x']]],
+    );
   }
 
   // To the second session of a relay, what the first one applied is a change like any other.

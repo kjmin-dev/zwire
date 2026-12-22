@@ -1,4 +1,4 @@
-import { TransactionHistory, isLocalWrite, remember } from './history.ts';
+import { TransactionHistory, isLocalChange, remember } from './history.ts';
 import {
   ScopeImpl,
   endBatch,
@@ -302,7 +302,7 @@ export function createCollectionSyncBridge(
   for (const [name, binding] of bindings) {
     if (binding.collection.subscribeChanges) {
       const unsub = binding.collection.subscribeChanges((changes) => {
-        if (disposed || !isLocalWrite(sc, history)) return;
+        if (disposed || !isLocalChange(sc, history)) return;
         if (filter !== undefined && !filter(name)) return;
         let list = pending.get(name);
         if (!list) pending.set(name, (list = []));
