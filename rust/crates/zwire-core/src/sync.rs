@@ -3719,6 +3719,7 @@ impl SyncScope {
         &self,
         id: NodeId,
         parent_frame: Option<&EvalFrame<'_>>,
+        walked: &EvalSnapshot,
     ) -> Result<(SyncValSlot, u64), CoreError> {
         /// Version reported for a nested result that was computed but not committed.
         const UNCOMMITTED_VERSION: u64 = u64::MAX;
@@ -3759,15 +3760,13 @@ impl SyncScope {
             };
 
             // Nested evaluations share the enclosing root's snapshot so diamonds never observe
-            // torn reads across concurrent atom writes. Top-level evaluations allocate a fresh
-            // snapshot on every retry attempt.
-            let owned_snap;
-            let snap: &EvalSnapshot = if let Some(pf) = parent_frame {
-                pf.snapshot
-            } else {
-                owned_snap = EvalSnapshot::new(start_epoch);
-                &owned_snap
-            };
+            // torn reads across concurrent atom writes. A top-level evaluation continues with what
+            // the walk that led to it has read, down to the atoms, unless something was written
+            // since: looking at all of it again for every level would be quadratic.
+            let snap = parent_frame.map_or(walked, |pf| pf.snapshot);
+            if parent_frame.is_none() && (retries > 0 || snap.epoch() != start_epoch) {
+                snap.reset(start_epoch);
+            }
 
             let this_frame = EvalFrame {
                 node: id,
@@ -4054,7 +4053,7 @@ impl SyncScope {
 
             // Writers can invalidate every validation pass, so fall back to the bounded recompute.
             if is_dirty || attempts >= MAX_COMPUTE_RETRIES {
-                let res = self.update_computed(root, frame)?;
+                let res = self.update_computed(root, frame, snapshot)?;
                 snapshot.insert(root, res.0.clone(), res.1);
                 return Ok(res);
             }
@@ -4142,7 +4141,7 @@ impl SyncScope {
             }
 
             if any_changed {
-                let res = self.update_computed(root, frame)?;
+                let res = self.update_computed(root, frame, snapshot)?;
                 snapshot.insert(root, res.0.clone(), res.1);
                 return Ok(res);
             }
@@ -4169,7 +4168,7 @@ impl SyncScope {
                 if (root_flags & F_DIRTY) != 0 {
                     if frame.is_some() {
                         drop(inner);
-                        let res = self.update_computed(root, frame)?;
+                        let res = self.update_computed(root, frame, snapshot)?;
                         snapshot.insert(root, res.0.clone(), res.1);
                         return Ok(res);
                     }
