@@ -8,12 +8,17 @@
 
 extern crate alloc;
 
+#[cfg(feature = "sync")]
+mod callbacks;
 mod changes;
 mod derive;
 mod export;
 mod flags;
 pub mod internal;
+#[cfg(feature = "sync")]
+mod outbox;
 mod owner;
+mod panics;
 mod scope;
 #[cfg(feature = "sync")]
 mod sync;

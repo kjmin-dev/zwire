@@ -16,18 +16,21 @@ use core::mem::DropGuard;
 
 use zwire_core::internal::{
     ScopeInstrumentation, alloc_token, find_atom_key, is_hydrating, register_instrumentation,
-    remove_flush_hook, report_error, schedule_flush_hook,
+    remove_flush_hook, report_error, schedule_flush_hook, with_change_origin,
 };
 use zwire_core::{Atom, CleanupFn, ErrorSource, HookGuard, NodeId, Scope};
 
 use crate::collection::{
-    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, coalesce_collection_deltas,
+    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, local_patches,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
+use crate::session_state::{
+    Delivery, HeldPanic, Position, SessionState, is_foreign_log, log_name, replay_after, unsent,
+};
 use crate::ssr::{WireRegistry, dehydrate, delete_keyed, hydrate};
 use crate::sync_bridge::{
-    MAX_SENT_TX_IDS, PatchOrigin, PendingLocalPatch, StatePatch, accept_transactions,
-    apply_remote_state_patch, diff_object_into_pending, materialize_pending_patches,
+    PatchOp, PatchOrigin, PendingLocalPatch, StatePatch, apply_remote_state_patch,
+    diff_object_into_pending, latest_committed, materialize_pending_patches,
 };
 use crate::wire::{WireCodec, WireValue};
 
@@ -36,7 +39,8 @@ use crate::wire::{WireCodec, WireValue};
 pub enum ReplayResult {
     /// Contiguous sequenced `patch` frames with `seq > after_seq`.
     Patches(Vec<WireFrame>),
-    /// Requested `after_seq` is older than the retention window; caller should send a `snapshot`.
+    /// Requested `after_seq` is older than the retention window, or ahead of this log's head and
+    /// therefore from another log; caller should send a `snapshot`.
     Expired {
         /// Current authoritative head LSN.
         head_seq: u64,
@@ -119,10 +123,15 @@ impl ReplayLog {
     }
 
     /// Returns all retained frames with `seq > after_seq`, or [`ReplayResult::Expired`] if
-    /// `after_seq` has been evicted.
+    /// `after_seq` has been evicted or lies ahead of the head, as after a restart with a new log.
     pub fn since(&self, after_seq: u64) -> ReplayResult {
-        if after_seq >= self.head_seq {
+        if after_seq == self.head_seq {
             return ReplayResult::Patches(Vec::new());
+        }
+        if after_seq > self.head_seq {
+            return ReplayResult::Expired {
+                head_seq: self.head_seq,
+            };
         }
         let Some(oldest) = self.oldest_seq() else {
             return ReplayResult::Expired {
@@ -183,8 +192,8 @@ pub enum HeartbeatStatus {
 /// Settlement hooks linking an in-flight `txId` to an optimistic layer (keeping `zwire-protocol`
 /// free of any `zwire-tx` dependency per the 2-tier star topology).
 pub trait OptimisticSettlement: 'static {
-    /// Called on `ack` to settle the optimistic layer, applying any authoritative server updates
-    /// atomically inside `apply_server`.
+    /// Called on `ack` to settle the optimistic layer. `apply_server` commits the confirmed values
+    /// and any authoritative server updates; call it even if the `ack` carried none.
     fn settle_with(&mut self, apply_server: &mut dyn FnMut());
     /// Called on `nack` to revert the optimistic layer.
     fn revert(&mut self);
@@ -328,7 +337,10 @@ impl WireSessionOptions {
         self
     }
 
-    /// Sets an optional logical session identifier.
+    /// On a server, names the log that sequence numbers count in, sent as `log:<id>`. It must
+    /// change whenever the [`ReplayLog`] does not continue the previous one, so that returning
+    /// clients get a snapshot instead of a replay. On a client, it is a label sent to servers that
+    /// do not name their log.
     pub fn session_id(mut self, id: impl Into<String>) -> Self {
         self.session_id = Some(id.into());
         self
@@ -433,26 +445,13 @@ impl WireSessionOptions {
     }
 }
 
-struct SessionShared {
-    state: WireSessionState,
-    negotiated: Vec<WireCapability>,
-    last_applied_seq: u64,
-    resume_requested_for: Option<u64>,
-    gap_buffer: BTreeMap<u64, WireFrame>,
-    pending_settlements: BTreeMap<String, Box<dyn OptimisticSettlement>>,
-    sent_tx_ids: VecDeque<String>,
-    received_tx_ids: VecDeque<String>,
-    last_ping_sent_ms: Option<u64>,
-    last_pong_ms: Option<u64>,
-    last_rtt_ms: Option<u64>,
-}
+type SessionShared = SessionState<dyn OptimisticSettlement>;
 
 /// Active Wire Protocol v5 session handle (automatically disposes on `Drop`).
 #[must_use = "dropping a WireSession immediately disposes it; keep the handle alive"]
 pub struct WireSession {
     scope: Scope,
     peer_id: String,
-    session_id: Option<String>,
     local_capabilities: Vec<WireCapability>,
     filter: Option<Rc<dyn Fn(&str) -> bool>>,
     collections: Rc<BTreeMap<String, Rc<dyn CollectionBridgeTarget>>>,
@@ -525,19 +524,15 @@ impl WireSession {
         if self.disposed.get() {
             return;
         }
-        let seq_arg = {
-            let mut st = self.shared.borrow_mut();
-            st.state = WireSessionState::Handshaking;
-            after_seq.or_else(|| (st.last_applied_seq > 0).then_some(st.last_applied_seq))
-        };
+        let (after_seq, session_id) = self.shared.borrow_mut().begin_handshake(after_seq);
         let mut caps = self.local_capabilities.clone();
         caps.sort();
         caps.dedup();
         let frame = WireFrame::Hello {
             peer_id: self.peer_id.clone(),
             capabilities: caps,
-            after_seq: seq_arg,
-            session_id: self.session_id.clone(),
+            after_seq,
+            session_id,
         };
         self.adapter.send(&frame);
     }
@@ -547,17 +542,7 @@ impl WireSession {
         if self.disposed.get() {
             return;
         }
-        let target = {
-            let mut st = self.shared.borrow_mut();
-            let target = after_seq.unwrap_or(st.last_applied_seq);
-            st.state = WireSessionState::Resuming;
-            st.resume_requested_for = Some(target);
-            target
-        };
-        let frame = WireFrame::Resume {
-            after_seq: target,
-            session_id: self.session_id.clone(),
-        };
+        let frame = self.shared.borrow_mut().begin_resume(after_seq);
         self.adapter.send(&frame);
     }
 
@@ -649,14 +634,18 @@ impl WireSession {
 
     /// Binds an [`OptimisticSettlement`] handler to `tx_id` so incoming `ack`/`nack` settles or
     /// reverts the corresponding optimistic layer.
+    ///
+    /// The session does not know what was sent under `tx_id`, so only [`Self::send_optimistic`]
+    /// lets an `ack` without patches commit the confirmed values.
     pub fn bind_settlement(&self, tx_id: impl Into<String>, settlement: impl OptimisticSettlement) {
         if self.disposed.get() {
             return;
         }
-        self.shared
-            .borrow_mut()
-            .pending_settlements
-            .insert(tx_id.into(), Box::new(settlement));
+        let replaced =
+            self.shared
+                .borrow_mut()
+                .track(tx_id.into(), Vec::new(), Box::new(settlement));
+        drop(replaced);
     }
 
     /// Sends an optimistic patch batch with `requires_ack = true`, binding `settlement` to the
@@ -670,19 +659,15 @@ impl WireSession {
         if self.disposed.get() {
             return tx_id;
         }
-        {
-            let mut st = self.shared.borrow_mut();
-            if st.sent_tx_ids.len() >= MAX_SENT_TX_IDS {
-                st.sent_tx_ids.pop_front();
-            }
-            st.sent_tx_ids.push_back(tx_id.clone());
-            st.pending_settlements
-                .insert(tx_id.clone(), Box::new(settlement));
-        }
         let patches: Vec<StatePatch> = entries
             .into_iter()
             .map(|(key, value)| StatePatch::set(key, value, PatchOrigin::Local, tx_id.clone()))
             .collect();
+        let replaced =
+            self.shared
+                .borrow_mut()
+                .track(tx_id.clone(), patches.clone(), Box::new(settlement));
+        drop(replaced);
         let frame = WireFrame::Patch {
             tx_id: tx_id.clone(),
             seq: None,
@@ -806,12 +791,8 @@ impl WireSession {
             return;
         }
         self.disposed.set(true);
-        {
-            let mut st = self.shared.borrow_mut();
-            st.state = WireSessionState::Closed;
-            st.gap_buffer.clear();
-            st.pending_settlements.clear();
-        }
+        let closed = self.shared.borrow_mut().close();
+        drop(closed);
         self.pending.borrow_mut().clear();
         self.pending_collections.borrow_mut().clear();
         remove_flush_hook(&self.scope, self.flush_token);
@@ -869,7 +850,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let field_deltas_override = options.field_deltas;
     let on_delete = options.on_delete;
     let local_capabilities = options.capabilities;
-    let session_id = options.session_id;
+    let own_log = options.session_id.as_deref().map(log_name);
     let replay_log = options.replay_log;
     let max_gap_buffer = options.max_gap_buffer;
     let heartbeat_ms = options.heartbeat_ms;
@@ -888,27 +869,21 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         })
     };
 
-    let shared = Rc::new(RefCell::new(SessionShared {
-        state: WireSessionState::Idle,
-        negotiated: Vec::new(),
-        last_applied_seq: options.initial_seq,
-        resume_requested_for: None,
-        gap_buffer: BTreeMap::new(),
-        pending_settlements: BTreeMap::new(),
-        sent_tx_ids: VecDeque::new(),
-        received_tx_ids: VecDeque::new(),
-        last_ping_sent_ms: None,
-        last_pong_ms: None,
-        last_rtt_ms: None,
-    }));
+    let shared = Rc::new(RefCell::new(SessionShared::new(
+        options.initial_seq,
+        options.session_id,
+    )));
 
     let pending: Rc<RefCell<BTreeMap<String, PendingLocalPatch>>> =
         Rc::new(RefCell::new(BTreeMap::new()));
     let pending_collections: Rc<RefCell<BTreeMap<String, Vec<CollectionWireDelta>>>> =
         Rc::new(RefCell::new(BTreeMap::new()));
     let applying_remote = Rc::new(Cell::new(false));
+    // Keys whose confirmed values a settlement is publishing.
+    let settling: Rc<RefCell<BTreeSet<String>>> = Rc::new(RefCell::new(BTreeSet::new()));
     let disposed = Rc::new(Cell::new(false));
     let flush_token = alloc_token(scope);
+    let origin = Rc::as_ptr(&disposed).addr();
 
     let flush_fn: Rc<dyn Fn()> = {
         let disposed = Rc::clone(&disposed);
@@ -928,56 +903,16 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             let col_entries = core::mem::take(&mut *pending_collections.borrow_mut());
             let tx_id = mk_tx_id();
             let patches = materialize_pending_patches(entries, &tx_id);
-            let mut col_patches = Vec::new();
-            for (name, deltas) in col_entries {
-                for delta in coalesce_collection_deltas(&deltas) {
-                    match delta {
-                        CollectionWireDelta::Upsert { item, .. } => {
-                            col_patches.push(CollectionPatch::upsert(
-                                name.clone(),
-                                item,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Delete(id) => {
-                            col_patches.push(CollectionPatch::delete(
-                                name.clone(),
-                                id,
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                        CollectionWireDelta::Clear => {
-                            col_patches.push(CollectionPatch::clear(
-                                name.clone(),
-                                PatchOrigin::Local,
-                                tx_id.clone(),
-                            ));
-                        }
-                    }
-                }
-            }
+            let col_patches = local_patches(col_entries, &tx_id);
             if patches.is_empty() && col_patches.is_empty() {
                 return;
             }
-            {
-                let mut st = shared.borrow_mut();
-                if st.sent_tx_ids.len() >= MAX_SENT_TX_IDS {
-                    st.sent_tx_ids.pop_front();
-                }
-                st.sent_tx_ids.push_back(tx_id.clone());
-            }
+            shared.borrow_mut().sent_local(&tx_id, &patches);
             let frame = if let Some(log) = &replay_log {
                 let frame = log
                     .borrow_mut()
                     .append_with_collections(tx_id, patches, col_patches);
-                if let WireFrame::Patch { seq: Some(s), .. } = &frame {
-                    let mut st = shared.borrow_mut();
-                    if *s > st.last_applied_seq {
-                        st.last_applied_seq = *s;
-                    }
-                }
+                shared.borrow_mut().sent_at(&frame);
                 frame
             } else {
                 WireFrame::Patch {
@@ -1019,6 +954,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         let weak_sc = scope.downgrade();
         let disposed = Rc::clone(&disposed);
         let applying_remote = Rc::clone(&applying_remote);
+        let settling = Rc::clone(&settling);
         let explicit_by_id = Rc::clone(&explicit_by_id);
         let filter = filter.clone();
         let reg = Rc::clone(&reg);
@@ -1047,12 +983,16 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     else {
                         return;
                     };
+                    if settling.borrow().contains(&key) {
+                        return;
+                    }
                     if let Some(f) = &filter
                         && !f(&key)
                     {
                         return;
                     }
-                    let Some(next_wire) = reg.encode(id, next_base) else {
+                    let next_base = latest_committed(&sc, id, next_base);
+                    let Some(next_wire) = reg.encode(id, &next_base) else {
                         return;
                     };
                     reg.clear_tombstone(&key);
@@ -1090,124 +1030,114 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         let pending_collections = Rc::clone(&pending_collections);
         let flush_fn = Rc::clone(&flush_fn);
         let col_name = name.clone();
-        col_cleanups.push(target.subscribe_changes(Rc::new(
-            move |deltas: &[CollectionWireDelta]| {
-                if disposed.get() || applying_remote.get() || deltas.is_empty() {
-                    return;
-                }
-                let Some(sc) = weak_sc.upgrade() else {
-                    return;
-                };
-                if is_hydrating(&sc) {
-                    return;
-                }
-                if let Some(f) = &filter
-                    && !f(&col_name)
-                {
-                    return;
-                }
-                pending_collections
-                    .borrow_mut()
-                    .entry(col_name.clone())
-                    .or_default()
-                    .extend_from_slice(deltas);
-                schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
-            },
-        )));
+        let tracks_origin = target.tracks_origin();
+        let listener = Rc::new(move |deltas: &[CollectionWireDelta]| {
+            if disposed.get() || (!tracks_origin && applying_remote.get()) || deltas.is_empty() {
+                return;
+            }
+            let Some(sc) = weak_sc.upgrade() else {
+                return;
+            };
+            if is_hydrating(&sc) {
+                return;
+            }
+            if let Some(f) = &filter
+                && !f(&col_name)
+            {
+                return;
+            }
+            pending_collections
+                .borrow_mut()
+                .entry(col_name.clone())
+                .or_default()
+                .extend_from_slice(deltas);
+            schedule_flush_hook(&sc, flush_token, Rc::clone(&flush_fn));
+        });
+        col_cleanups.push(with_change_origin(scope, origin, || {
+            target.subscribe_changes(listener)
+        }));
     }
 
-    let apply_patches_batch = {
+    // Writes one delivery and returns the deleted keys.
+    let write = {
         let applying_remote = Rc::clone(&applying_remote);
-        let explicit_by_key = Rc::clone(&explicit_by_key);
         let collections = Rc::clone(&collections);
         let filter = filter.clone();
-        let on_delete = on_delete.clone();
-        let reg = Rc::clone(&reg);
-        let shared = Rc::clone(&shared);
-
-        Rc::new(
-            move |sc: &Scope, patches: &[StatePatch], col_patches: &[CollectionPatch]| {
-                if patches.is_empty() && col_patches.is_empty() {
-                    return;
+        move |sc: &Scope, delivery: &Delivery<'_, dyn OptimisticSettlement>| {
+            let prev_applying = applying_remote.replace(true);
+            let _guard = DropGuard::new(prev_applying, |p| applying_remote.set(p));
+            let synced = |key: &str| filter.as_ref().is_none_or(|f| f(key));
+            let mut deleted = Vec::new();
+            for patch in delivery.patches.iter().filter(|p| synced(&p.key)) {
+                apply_remote_state_patch(sc, &reg, &explicit_by_key, None, patch);
+                if patch.op == PatchOp::Delete {
+                    deleted.push(patch.key.clone());
                 }
-                let accepted: BTreeSet<String> = {
-                    let mut st = shared.borrow_mut();
-                    let SessionShared {
-                        received_tx_ids,
-                        sent_tx_ids,
-                        ..
-                    } = &mut *st;
-                    let mut acc = accept_transactions(received_tx_ids, sent_tx_ids, patches);
-                    for cp in col_patches {
-                        if !sent_tx_ids.contains(&cp.tx_id)
-                            && !received_tx_ids.contains(&cp.tx_id)
-                            && acc.insert(cp.tx_id.clone())
-                        {
-                            if received_tx_ids.len() == MAX_SENT_TX_IDS {
-                                received_tx_ids.pop_front();
-                            }
-                            received_tx_ids.push_back(cp.tx_id.clone());
-                        }
-                    }
-                    acc
-                };
-                if accepted.is_empty() {
-                    return;
+            }
+            for cp in delivery
+                .collections
+                .iter()
+                .filter(|c| synced(&c.collection))
+            {
+                if let Some(target) = collections.get(&cp.collection)
+                    && let Err(err) = with_change_origin(sc, origin, || target.apply_patch(cp))
+                {
+                    report_error(
+                        sc,
+                        &format!(
+                            "zwire-protocol: collection patch error for '{}': {err}",
+                            cp.collection
+                        ),
+                        ErrorSource::Effect,
+                    );
                 }
-                let failed = DropGuard::new(&accepted, |ids| {
-                    shared
-                        .borrow_mut()
-                        .received_tx_ids
-                        .retain(|id| !ids.contains(id));
-                });
-                sc.batch(|| {
-                    let prev_applying = applying_remote.replace(true);
-                    let _guard = DropGuard::new(prev_applying, |p| applying_remote.set(p));
-
-                    for patch in patches {
-                        if !accepted.contains(&patch.tx_id) {
-                            continue;
-                        }
-                        if let Some(f) = &filter
-                            && !f(&patch.key)
-                        {
-                            continue;
-                        }
-                        apply_remote_state_patch(
-                            sc,
-                            &reg,
-                            &explicit_by_key,
-                            on_delete.as_ref(),
-                            patch,
-                        );
-                    }
-                    for cp in col_patches {
-                        if !accepted.contains(&cp.tx_id) {
-                            continue;
-                        }
-                        if let Some(f) = &filter
-                            && !f(&cp.collection)
-                        {
-                            continue;
-                        }
-                        if let Some(target) = collections.get(&cp.collection)
-                            && let Err(err) = target.apply_patch(cp)
-                        {
-                            report_error(
-                                sc,
-                                &format!(
-                                    "zwire-protocol: collection patch error for '{}': {err}",
-                                    cp.collection
-                                ),
-                                ErrorSource::Effect,
-                            );
-                        }
-                    }
-                });
-                DropGuard::dismiss(failed);
-            },
-        )
+            }
+            deleted
+        }
     };
+
+    // Writes one delivery as a batch, settling or reverting its layer. `commit` records it once it
+    // is written and before observers run, and gets nothing if writing panicked.
+    let transact =
+        move |sc: &Scope,
+              held: &mut HeldPanic,
+              mut delivery: Delivery<'_, dyn OptimisticSettlement>,
+              confirms: bool,
+              commit: &dyn Fn(Option<&Delivery<'_, dyn OptimisticSettlement>>)| {
+            let settlement = delivery.settlement.take();
+            let mut callbacks = HeldPanic::default();
+            let mut committed = false;
+            held.guard(|| {
+                sc.batch(|| {
+                    let mut deleted = None;
+                    match settlement {
+                        Some(mut layer) if confirms => {
+                            // Settling publishes the writes again once it succeeded; they are not ours.
+                            settling
+                                .borrow_mut()
+                                .extend(delivery.patches.iter().map(|p| p.key.clone()));
+                            let _guard = DropGuard::new((), |()| settling.borrow_mut().clear());
+                            layer.settle_with(&mut || deleted = Some(write(sc, &delivery)));
+                        }
+                        Some(mut layer) => layer.revert(),
+                        None => {}
+                    }
+                    let deleted = deleted.unwrap_or_else(|| write(sc, &delivery));
+                    commit(Some(&delivery));
+                    committed = true;
+                    if let Some(cb) = &on_delete {
+                        for key in &deleted {
+                            callbacks.guard(|| cb(key));
+                        }
+                    }
+                });
+            });
+            held.absorb(callbacks);
+            if !committed {
+                commit(None);
+                core::mem::take(held).release();
+            }
+        };
 
     let cleanup = {
         let weak_sc = scope.downgrade();
@@ -1220,40 +1150,66 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         let collections = Rc::clone(&collections);
         let local_caps = local_capabilities.clone();
         let peer_id = peer_id.clone();
-        let session_id = session_id.clone();
-        let apply_patches_batch = Rc::clone(&apply_patches_batch);
+        let pending = Rc::clone(&pending);
+
+        let apply_patch = {
+            let shared = Rc::clone(&shared);
+            let pending = Rc::clone(&pending);
+            let transact = transact.clone();
+            move |sc: &Scope, held: &mut HeldPanic, frame: &WireFrame| {
+                let WireFrame::Patch {
+                    tx_id,
+                    seq,
+                    patches,
+                    collections,
+                    ..
+                } = frame
+                else {
+                    return;
+                };
+                let unsent = unsent(&*pending.borrow());
+                let plan =
+                    shared
+                        .borrow_mut()
+                        .plan_patch(tx_id, *seq, patches, collections, &unsent);
+                if plan.is_empty() && plan.settlement.is_none() {
+                    shared.borrow_mut().commit_patch(tx_id, *seq, &plan);
+                    return;
+                }
+                transact(sc, held, plan, true, &|plan| {
+                    if let Some(plan) = plan {
+                        shared.borrow_mut().commit_patch(tx_id, *seq, plan);
+                    }
+                });
+            }
+        };
 
         let drain_gap = {
             let shared = Rc::clone(&shared);
-            let apply_patches_batch = Rc::clone(&apply_patches_batch);
-            move |sc: &Scope| {
+            let apply_patch = apply_patch.clone();
+            move |sc: &Scope, held: &mut HeldPanic| {
                 loop {
-                    let next = {
-                        let mut st = shared.borrow_mut();
-                        let next_seq = st.last_applied_seq.saturating_add(1);
-                        st.gap_buffer.remove(&next_seq)
-                    };
-                    let Some(buffered) = next else { break };
-                    if let WireFrame::Patch {
-                        seq,
-                        patches,
-                        collections: col_patches,
-                        ..
-                    } = buffered
-                    {
-                        apply_patches_batch(sc, &patches, &col_patches);
-                        if let Some(s) = seq {
-                            let mut st = shared.borrow_mut();
-                            if s > st.last_applied_seq {
-                                st.last_applied_seq = s;
-                            }
-                        }
-                    }
+                    let next = shared.borrow_mut().next_buffered();
+                    let Some(frame) = next else { break };
+                    apply_patch(sc, held, &frame);
                 }
-                let mut st = shared.borrow_mut();
-                if st.gap_buffer.is_empty() && st.state == WireSessionState::Resuming {
-                    st.state = WireSessionState::Ready;
-                    st.resume_requested_for = None;
+            }
+        };
+
+        let recover_gap = {
+            let shared = Rc::clone(&shared);
+            let adapter = Rc::clone(&adapter);
+            move |held: &mut HeldPanic, seq: u64| {
+                let (gap, frame) = {
+                    let mut st = shared.borrow_mut();
+                    let gap = st.open_gap();
+                    (gap, gap.resume.map(|after| st.resume_frame(after)))
+                };
+                if let Some(cb) = &on_gap {
+                    held.guard(|| cb(gap.expected, seq));
+                }
+                if let Some(frame) = frame {
+                    adapter.send(&frame);
                 }
             }
         };
@@ -1299,176 +1255,150 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             let Some(sc) = weak_sc.upgrade() else {
                 return;
             };
+            let mut held = HeldPanic::default();
+            let send_welcome = |capabilities: Vec<WireCapability>, resumed: Option<bool>| {
+                let seq = replay_log.as_ref().map_or_else(
+                    || shared.borrow().last_applied_seq,
+                    |log| log.borrow().head_seq(),
+                );
+                adapter.send(&WireFrame::Welcome {
+                    peer_id: peer_id.clone(),
+                    capabilities,
+                    seq,
+                    session_id: own_log.clone(),
+                    heartbeat_ms,
+                    resumed,
+                });
+            };
             match frame {
                 WireFrame::Hello {
                     capabilities,
                     after_seq,
+                    session_id: theirs,
                     ..
                 } => {
                     let negotiated = negotiate_capabilities(&local_caps, capabilities);
-                    let head_seq = replay_log.as_ref().map_or_else(
-                        || shared.borrow().last_applied_seq,
-                        |log| log.borrow().head_seq(),
-                    );
-                    let mut resumed = None;
-                    let mut replay_frames = Vec::new();
-                    let mut need_snapshot = false;
-                    if let Some(after) = after_seq
-                        && let Some(log) = &replay_log
-                    {
-                        match log.borrow().since(*after) {
-                            ReplayResult::Patches(frames) => {
-                                resumed = Some(true);
-                                replay_frames = frames;
-                            }
-                            ReplayResult::Expired { .. } => {
-                                resumed = Some(false);
-                                need_snapshot = true;
-                            }
+                    let foreign = is_foreign_log(theirs.as_ref(), own_log.as_ref());
+                    let replay = after_seq.and_then(|after| {
+                        if foreign {
+                            return Some(None);
                         }
-                    }
+                        let log = replay_log.as_ref()?.borrow();
+                        Some(replay_after(&log, after))
+                    });
                     {
                         let mut st = shared.borrow_mut();
                         st.negotiated.clone_from(&negotiated);
                         st.state = WireSessionState::Ready;
                     }
-                    adapter.send(&WireFrame::Welcome {
-                        peer_id: peer_id.clone(),
-                        capabilities: negotiated,
-                        seq: head_seq,
-                        session_id: session_id.clone(),
-                        heartbeat_ms,
-                        resumed,
-                    });
-                    for pf in replay_frames {
-                        adapter.send(&pf);
-                    }
-                    if need_snapshot {
-                        send_snapshot_inner(&sc);
+                    send_welcome(negotiated, replay.as_ref().map(Option::is_some));
+                    match replay {
+                        Some(Some(frames)) => {
+                            for frame in &frames {
+                                adapter.send(frame);
+                            }
+                        }
+                        Some(None) => send_snapshot_inner(&sc),
+                        None => {}
                     }
                 }
                 WireFrame::Welcome {
                     capabilities,
                     seq,
+                    session_id: theirs,
                     resumed,
                     ..
                 } => {
                     let negotiated = negotiate_capabilities(&local_caps, capabilities);
-                    let mut st = shared.borrow_mut();
-                    st.negotiated = negotiated;
-                    if *resumed != Some(true) && st.last_applied_seq == 0 && *seq > 0 {
-                        st.last_applied_seq = *seq;
+                    let resume = shared.borrow_mut().on_welcome(
+                        negotiated,
+                        *seq,
+                        theirs.as_deref(),
+                        *resumed,
+                    );
+                    if let Some(frame) = resume {
+                        adapter.send(&frame);
                     }
-                    st.state = WireSessionState::Ready;
                 }
-                WireFrame::Patch {
-                    seq,
-                    patches,
-                    collections: col_patches,
-                    ..
-                } => {
-                    let Some(seq_num) = *seq else {
-                        apply_patches_batch(&sc, patches, col_patches);
-                        return;
-                    };
-                    let (last, should_request_resume) = {
-                        let mut st = shared.borrow_mut();
-                        let last = st.last_applied_seq;
-                        if seq_num <= last {
-                            return;
+                WireFrame::Patch { seq: None, .. } => apply_patch(&sc, &mut held, frame),
+                WireFrame::Patch { seq: Some(seq), .. } => {
+                    let position = shared.borrow_mut().place(*seq);
+                    match position {
+                        Position::Duplicate => {}
+                        Position::Next => {
+                            apply_patch(&sc, &mut held, frame);
+                            drain_gap(&sc, &mut held);
                         }
-                        if seq_num == last.saturating_add(1) {
-                            (last, None)
-                        } else {
-                            if st.gap_buffer.len() < max_gap_buffer {
-                                st.gap_buffer.insert(seq_num, frame.clone());
-                            }
-                            st.state = WireSessionState::Resuming;
-                            let req = if st.resume_requested_for == Some(last) {
-                                None
-                            } else {
-                                st.resume_requested_for = Some(last);
-                                Some(last)
-                            };
-                            (last, Some(req))
-                        }
-                    };
-                    if let Some(maybe_req) = should_request_resume {
-                        if let Some(cb) = &on_gap {
-                            cb(last.saturating_add(1), seq_num);
-                        }
-                        if let Some(after_seq) = maybe_req {
-                            adapter.send(&WireFrame::Resume {
-                                after_seq,
-                                session_id: session_id.clone(),
-                            });
-                        }
-                        return;
-                    }
-                    apply_patches_batch(&sc, patches, col_patches);
-                    {
-                        let mut st = shared.borrow_mut();
-                        if seq_num > st.last_applied_seq {
-                            st.last_applied_seq = seq_num;
+                        Position::Gap => {
+                            shared.borrow_mut().buffer(*seq, frame, max_gap_buffer);
+                            recover_gap(&mut held, *seq);
                         }
                     }
-                    drain_gap(&sc);
                 }
                 WireFrame::Snapshot {
                     seq,
                     state,
                     collections: snap_cols,
                 } => {
-                    {
+                    let mut committed = false;
+                    held.guard(|| {
                         let prev = applying_remote.replace(true);
                         let _guard = DropGuard::new(prev, |p| applying_remote.set(p));
-                        hydrate(&sc, state.clone());
-                        if !snap_cols.is_empty() {
-                            sc.batch(|| {
-                                for (name, rows) in snap_cols {
-                                    if let Some(f) = &filter
-                                        && !f(name)
-                                    {
-                                        continue;
-                                    }
-                                    if let Some(target) = collections.get(name)
-                                        && let Err(err) = target.replace_snapshot(rows)
-                                    {
-                                        report_error(
-                                            &sc,
-                                            &format!(
-                                                "zwire-protocol: snapshot collection decode error for '{name}': {err}"
-                                            ),
-                                            ErrorSource::Effect,
-                                        );
-                                    }
+                        sc.batch(|| {
+                            hydrate(&sc, state.clone());
+                            for (name, rows) in snap_cols {
+                                if let Some(f) = &filter
+                                    && !f(name)
+                                {
+                                    continue;
                                 }
-                            });
-                        }
+                                if let Some(target) = collections.get(name)
+                                    && let Err(err) = with_change_origin(&sc, origin, || {
+                                        target.replace_snapshot(rows)
+                                    })
+                                {
+                                    report_error(
+                                        &sc,
+                                        &format!(
+                                            "zwire-protocol: snapshot collection decode error for '{name}': {err}"
+                                        ),
+                                        ErrorSource::Effect,
+                                    );
+                                }
+                            }
+                            shared.borrow_mut().commit_snapshot(*seq, state.keys());
+                            committed = true;
+                        });
+                    });
+                    if committed {
+                        drain_gap(&sc, &mut held);
                     }
-                    {
-                        let mut st = shared.borrow_mut();
-                        st.last_applied_seq = *seq;
-                        st.gap_buffer.retain(|&s, _| s > *seq);
-                        st.resume_requested_for = None;
-                        st.state = WireSessionState::Ready;
-                    }
-                    drain_gap(&sc);
                 }
-                WireFrame::Resume { after_seq, .. } => {
-                    if let Some(log) = &replay_log {
-                        let result = log.borrow().since(*after_seq);
-                        match result {
-                            ReplayResult::Patches(frames) => {
-                                for pf in frames {
-                                    adapter.send(&pf);
-                                }
-                            }
-                            ReplayResult::Expired { .. } => {
-                                send_snapshot_inner(&sc);
-                            }
+                WireFrame::Resume {
+                    after_seq,
+                    session_id: theirs,
+                } => {
+                    let foreign = is_foreign_log(theirs.as_ref(), own_log.as_ref());
+                    let replay = if foreign {
+                        None
+                    } else {
+                        replay_log
+                            .as_ref()
+                            .and_then(|log| replay_after(&log.borrow(), *after_seq))
+                    };
+                    if let Some(frames) = replay {
+                        for frame in &frames {
+                            adapter.send(frame);
                         }
                     } else {
+                        if foreign {
+                            // A snapshot cannot name its log, so introduce the new one first.
+                            let mut caps = shared.borrow().negotiated.clone();
+                            if caps.is_empty() {
+                                caps = negotiate_capabilities(&local_caps, &local_caps);
+                            }
+                            send_welcome(caps, Some(false));
+                        }
                         send_snapshot_inner(&sc);
                     }
                 }
@@ -1476,100 +1406,39 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     tx_id,
                     seq,
                     patches,
-                    collections: col_patches,
-                } => {
-                    let (settlement, gap_info) = {
-                        let mut st = shared.borrow_mut();
-                        let mut gap: Option<(u64, u64, Option<u64>)> = None;
-                        if let Some(s) = *seq {
-                            let last = st.last_applied_seq;
-                            if s == last.saturating_add(1) {
-                                st.last_applied_seq = s;
-                            } else if s > last.saturating_add(1) {
-                                st.state = WireSessionState::Resuming;
-                                let req = if st.resume_requested_for == Some(last) {
-                                    None
-                                } else {
-                                    st.resume_requested_for = Some(last);
-                                    Some(last)
-                                };
-                                gap = Some((last.saturating_add(1), s, req));
-                            }
-                        }
-                        (st.pending_settlements.remove(tx_id), gap)
-                    };
-                    let ps = patches.as_deref().unwrap_or(&[]);
-                    let cs = col_patches.as_deref().unwrap_or(&[]);
-                    if let Some(mut s) = settlement {
-                        if !ps.is_empty() || !cs.is_empty() {
-                            s.settle_with(&mut || apply_patches_batch(&sc, ps, cs));
-                        } else {
-                            s.settle_with(&mut || {});
-                        }
-                    } else if !ps.is_empty() || !cs.is_empty() {
-                        apply_patches_batch(&sc, ps, cs);
-                    }
-                    if let Some((expected, received, maybe_req)) = gap_info {
-                        if let Some(cb) = &on_gap {
-                            cb(expected, received);
-                        }
-                        if let Some(after_seq) = maybe_req {
-                            adapter.send(&WireFrame::Resume {
-                                after_seq,
-                                session_id: session_id.clone(),
-                            });
-                        }
-                    } else {
-                        drain_gap(&sc);
-                    }
+                    collections,
                 }
-                WireFrame::Nack {
+                | WireFrame::Nack {
                     tx_id,
                     seq,
                     patches,
-                    collections: col_patches,
+                    collections,
                     ..
                 } => {
-                    let (settlement, gap_info) = {
+                    let confirms = matches!(frame, WireFrame::Ack { .. });
+                    let unsent = unsent(&*pending.borrow());
+                    let (ahead, plan) = {
                         let mut st = shared.borrow_mut();
-                        let mut gap: Option<(u64, u64, Option<u64>)> = None;
-                        if let Some(s) = *seq {
-                            let last = st.last_applied_seq;
-                            if s == last.saturating_add(1) {
-                                st.last_applied_seq = s;
-                            } else if s > last.saturating_add(1) {
-                                st.state = WireSessionState::Resuming;
-                                let req = if st.resume_requested_for == Some(last) {
-                                    None
-                                } else {
-                                    st.resume_requested_for = Some(last);
-                                    Some(last)
-                                };
-                                gap = Some((last.saturating_add(1), s, req));
-                            }
-                        }
-                        (st.pending_settlements.remove(tx_id), gap)
+                        let plan = st.plan_answer(
+                            confirms,
+                            tx_id,
+                            *seq,
+                            patches.as_deref().unwrap_or(&[]),
+                            collections.as_deref().unwrap_or(&[]),
+                            &unsent,
+                        );
+                        (st.is_ahead(*seq), plan)
                     };
-                    if let Some(mut s) = settlement {
-                        s.revert();
-                    }
-                    let ps = patches.as_deref().unwrap_or(&[]);
-                    let cs = col_patches.as_deref().unwrap_or(&[]);
-                    if !ps.is_empty() || !cs.is_empty() {
-                        apply_patches_batch(&sc, ps, cs);
-                    }
-                    if let Some((expected, received, maybe_req)) = gap_info {
-                        if let Some(cb) = &on_gap {
-                            cb(expected, received);
+                    transact(&sc, &mut held, plan, confirms, &|plan| {
+                        let mut st = shared.borrow_mut();
+                        match plan {
+                            Some(plan) => st.commit_answer(tx_id, *seq, plan),
+                            None => st.abandon(tx_id),
                         }
-                        if let Some(after_seq) = maybe_req {
-                            adapter.send(&WireFrame::Resume {
-                                after_seq,
-                                session_id: session_id.clone(),
-                            });
-                        }
-                    } else {
-                        drain_gap(&sc);
+                    });
+                    match seq {
+                        Some(seq) if ahead => recover_gap(&mut held, *seq),
+                        _ => drain_gap(&sc, &mut held),
                     }
                 }
                 WireFrame::Ping { ts, .. } => {
@@ -1591,9 +1460,19 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                         st.last_rtt_ms = Some(0);
                     }
                 }
-                WireFrame::Error { code, message, .. } => {
+                WireFrame::Error {
+                    code, message, seq, ..
+                } => {
+                    // No snapshot will come. Follow the live stream; refetching is up to the
+                    // application.
+                    if *code == WireErrorCode::ResumeExpired {
+                        let follows = shared.borrow_mut().on_resume_expired(*seq);
+                        if follows {
+                            drain_gap(&sc, &mut held);
+                        }
+                    }
                     if let Some(cb) = &on_protocol_error {
-                        cb(frame);
+                        held.guard(|| cb(frame));
                     } else {
                         report_error(
                             &sc,
@@ -1603,6 +1482,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     }
                 }
             }
+            held.release();
         }))
     };
 
@@ -1616,7 +1496,6 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let session = WireSession {
         scope: scope.clone(),
         peer_id,
-        session_id,
         local_capabilities,
         filter,
         collections,

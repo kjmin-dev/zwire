@@ -15,6 +15,10 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use std::panic::catch_unwind;
+use std::thread::ThreadId;
+
+use crate::callbacks::run_callback;
+use crate::panics::CallbackPanics;
 
 pub(super) type ComputeObserver = Arc<dyn Fn(NodeId, &SyncVal, bool, u64) + Send + Sync>;
 pub(super) type FlushObserver = Arc<dyn Fn(usize) + Send + Sync>;
@@ -528,7 +532,13 @@ impl SyncScope {
                     drop(inner);
                     return read(id);
                 }
-                SyncNodeKind::Computed(node) => (Arc::clone(&node.compute_fn), node.val.clone()),
+                SyncNodeKind::Computed(node) => (
+                    Arc::clone(&node.compute_fn),
+                    match &node.draft {
+                        Some(draft) => Some(SyncValSlot::from_sync_val(Arc::clone(draft))),
+                        None => node.val.clone(),
+                    },
+                ),
                 SyncNodeKind::Effect(_) => return Err(CoreError::TypeMismatch),
             }
         };
@@ -544,6 +554,7 @@ impl SyncScope {
             frame: None,
             recorded: None,
             overlay: Some(&next),
+            publish: Cell::new(None),
         };
         let prev_any = previous.as_ref().map(SyncValSlot::as_any);
         let val = compute(&cx, prev_any).to_sync_val();
@@ -575,6 +586,18 @@ impl SyncScope {
         changes: &[SyncAtomChange],
         reads: &[SyncReadVersion],
         remote: bool,
+    ) -> Result<Option<NodeId>, CoreError> {
+        self.publish_atoms_with(changes, reads, remote, || {})
+    }
+
+    /// Like [`Self::publish_atoms`], but runs `companion` unlocked once the changes are
+    /// installed, before observers and effects see them. A conflict or an error skips it.
+    pub fn publish_atoms_with(
+        &self,
+        changes: &[SyncAtomChange],
+        reads: &[SyncReadVersion],
+        remote: bool,
+        companion: impl FnOnce(),
     ) -> Result<Option<NodeId>, CoreError> {
         let (events, observers, claimed) = {
             let mut inner = self.lock();
@@ -622,7 +645,10 @@ impl SyncScope {
             let claimed = inner.claim_flush_for(None);
             (events, observers, claimed)
         };
-        self.deliver_commits(&events, &observers, claimed);
+        let mut panics = CallbackPanics::default();
+        panics.run(companion);
+        panics.run(|| self.deliver_commits(&events, &observers, claimed));
+        panics.finish();
 
         Ok(None)
     }
@@ -634,13 +660,13 @@ impl SyncScope {
         observers: &[BaseObserver],
         claimed: bool,
     ) {
-        let mut panics = super::CallbackPanics::default();
+        let mut panics = CallbackPanics::default();
         if !events.is_empty() {
             let notify = || {
-                let mut listeners = super::CallbackPanics::default();
+                let mut listeners = CallbackPanics::default();
                 for event in events {
                     for observe in observers {
-                        listeners.run(|| observe(event));
+                        listeners.run(|| run_callback(|| observe(event)));
                     }
                 }
                 listeners.finish();
@@ -728,18 +754,30 @@ impl SyncScope {
 
     /// Runs a deduplicated callback at the current thread's outermost batch boundary.
     pub fn after_batch(&self, token: u64, callback: Arc<dyn Fn() + Send + Sync>) {
-        if !self.has_active_batches() {
+        if let Some(callback) = self.after_batch_of(thread::current().id(), token, callback) {
             callback();
-            return;
+        }
+    }
+
+    /// Registers a deduplicated callback to run on `thread` at its outermost batch boundary.
+    /// Hands it back if that thread is not batching.
+    pub fn after_batch_of(
+        &self,
+        thread: ThreadId,
+        token: u64,
+        callback: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        if !self.has_active_batches() {
+            return Some(callback);
         }
         let mut inner = self.lock();
-        if let Some(batch) = inner.thread_batches.get_mut(&thread::current().id()) {
-            let retired = batch.after_batch.insert(token, callback);
+        let Some(batch) = inner.thread_batches.get_mut(&thread) else {
             drop(inner);
-            drop(retired);
-        } else {
-            drop(inner);
-            callback();
-        }
+            return Some(callback);
+        };
+        let retired = batch.after_batch.insert(token, callback);
+        drop(inner);
+        drop(retired);
+        None
     }
 }

@@ -6,9 +6,11 @@ import {
   createAtom,
   defaultScope,
   defineProp,
+  isDraftStoreTarget,
   registerScopeCleanup,
   resolveDepNode,
   resolveScope,
+  type DraftInterceptor,
   type LiftedWritableSignal,
 } from '../core/internal.ts';
 import type {
@@ -408,23 +410,41 @@ export interface Lens<S, V> {
   set(source: S, value: V): S;
 }
 
+function pickKey(draft: DraftInterceptor, store: any, key: string): any {
+  return { [key]: draft.readKey(store, key) };
+}
+
 class LensSignal<S, V> extends ComputedNode<V> implements Atom<V>, LiftedWritableSignal<V> {
   declare _rt: LiftedWritableSignal<S>;
   declare _lens: Lens<S, V>;
+  /** First path segment when focusing a store, whose drafts track reads and writes per key. */
+  declare _key: string | undefined;
+  declare _leaf: boolean;
 
-  constructor(root: WritableSignal<S>, projection: Lens<S, V>, options?: ComputedOptions<V>) {
+  constructor(
+    root: WritableSignal<S>,
+    projection: Lens<S, V>,
+    options?: ComputedOptions<V>,
+    path?: readonly (string | number)[],
+  ) {
+    const scope = resolveDepNode(root)?._scope ?? (defaultScope as ScopeImpl);
+    const key = path?.length && isDraftStoreTarget(root) ? String(path[0]) : undefined;
     super(
-      resolveDepNode(root)?._scope ?? (defaultScope as ScopeImpl),
-      () => projection.get(root.get()),
+      scope,
+      key === undefined
+        ? () => projection.get(root.get())
+        : () => projection.get(scope._draft ? pickKey(scope._draft, root, key) : root.get()),
       options,
     );
     this._rt = root;
     this._lens = projection;
+    this._key = key;
+    this._leaf = path?.length === 1;
   }
 
   set(next: V | ((prev: V) => V)): void {
     if (typeof next === 'function') {
-      this._rt.set(this._projectUpdate(next as (prev: V) => V));
+      this._setRoot(this._projectUpdate(next as (prev: V) => V));
     } else this.setValue(next);
   }
 
@@ -434,7 +454,31 @@ class LensSignal<S, V> extends ComputedNode<V> implements Atom<V>, LiftedWritabl
       rt.setValue(this._lens.set(rt._val, value));
       return;
     }
-    rt.set((source) => this._lens.set(source, value));
+    const d = this._scope._draft;
+    if (d !== undefined && this._key !== undefined && this._leaf) {
+      d.writeKey(rt as any, this._key, value);
+    } else this._setRoot((source) => this._lens.set(source, value));
+  }
+
+  /** In a draft, a lens over a store stages only the top-level keys it changes. */
+  _setRoot(update: (source: S) => S): void {
+    const rt = this._rt;
+    const d = this._scope._draft;
+    if (d === undefined || !isDraftStoreTarget<S>(rt)) {
+      rt.set(update);
+      return;
+    }
+    const key = this._key;
+    const prev: any = key === undefined ? d.readStore(rt) : pickKey(d, rt, key);
+    const next: any = update(prev);
+    for (const k of Reflect.ownKeys(next)) {
+      if (k === key || !Object.hasOwn(prev, k) || !Object.is(prev[k], next[k])) {
+        d.writeKey(rt, k, next[k]);
+      }
+    }
+    for (const k of Reflect.ownKeys(prev)) {
+      if (!Object.hasOwn(next, k)) d.writeKey(rt, k, undefined, true);
+    }
   }
 
   _projectUpdate(updater: (prev: V) => V): (source: S) => S {
@@ -515,10 +559,15 @@ export function focus<T extends object, V = unknown>(
     node = child;
   }
 
-  const sig = new LensSignal<T, V>(root, {
-    get: (source) => getAt(source, path) as V,
-    set: (source, value) => setAt(source, path, value),
-  });
+  const sig = new LensSignal<T, V>(
+    root,
+    {
+      get: (source) => getAt(source, path) as V,
+      set: (source, value) => setAt(source, path, value),
+    },
+    undefined,
+    path,
+  );
   node.sig = sig;
   cache.size++;
   return sig;

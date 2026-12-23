@@ -81,6 +81,8 @@ draft.set(checking, cur - amount);
 draft.set(savings, draft.get(savings) + amount);
 
 // If another writer modified `checking` or `savings` before commit,
-// `draft.commit()` throws `StmConflictError` instead of silently clobbering it.
-draft.commit();
+// a verified commit throws `StmConflictError` instead of silently clobbering it.
+draft.commit({ verifyReads: true });
 ```
+
+Plain `draft.commit()` skips the check and applies the staged writes over the current state. In both cases only what the draft staged is written: a store key, atom, or collection row it never touched keeps any concurrent write. Assigning a value is not a read, so it never causes a conflict by itself; replacing a whole store with `store.set(value)` overwrites every key.

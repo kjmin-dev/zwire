@@ -1,7 +1,7 @@
-import { TransactionHistory, remember } from './history.ts';
+import { TransactionHistory, isLocalChange, isLocalWrite, remember } from './history.ts';
 import {
   applyCollectionPatchToBinding,
-  coalesceCollectionDeltas,
+  materializeCollectionDeltas,
   normalizeCollectionBinding,
   type CollectionBinding,
   type CollectionDelta,
@@ -10,23 +10,19 @@ import {
 } from './collections.ts';
 import {
   applyRemoteStatePatch,
-  enqueueSetOrDelete,
-  enqueueStoreDiff,
+  markTombstone,
   materializePendingPatches,
+  mergeFields,
+  trackLocalWrites,
   type PendingOp,
 } from './patch_ops.ts';
-import { registerInstrumentation } from '../core/instrumentation.ts';
 import {
-  AtomNode,
   ScopeImpl,
+  defineProp,
   endBatch,
-  isDraftStoreTarget,
-  isLiftedSignal,
   registerScopeCleanup,
-  resolveDepNode,
   resolveScope,
   scheduleFlushHook,
-  type LiftedWritableSignal,
 } from '../core/internal.ts';
 import type { ReactiveScope, Unsubscribe, WritableSignal } from '../core/types.ts';
 import {
@@ -65,6 +61,10 @@ function toSeqBigInt(seq: WireSeq): bigint {
     throw new RangeError(`WireSeq must be a non-negative safe integer or u64 bigint: ${seq}`);
   }
   return BigInt(seq);
+}
+
+function seqOf(frame: { readonly seq?: WireSeq }): bigint | undefined {
+  return frame.seq === undefined ? undefined : toSeqBigInt(frame.seq);
 }
 
 function toWireSeq(seq: bigint): WireSeq {
@@ -138,11 +138,12 @@ export class ReplayLog {
 
   since(afterSeq: WireSeq): ReplaySinceResult {
     const target = toSeqBigInt(afterSeq);
-    if (target >= this._headSeq) {
+    if (target === this._headSeq) {
       return { kind: 'patches', frames: [] };
     }
     const oldest = this._entries[0]?.seq;
-    if (oldest === undefined || target + 1n < oldest) {
+    // Ahead of the head means the receiver followed another log.
+    if (target > this._headSeq || oldest === undefined || target + 1n < oldest) {
       return { kind: 'expired', headSeq: toWireSeq(this._headSeq) };
     }
     const out: PatchFrame[] = [];
@@ -189,6 +190,12 @@ export interface WireSessionOptions {
   scope?: ReactiveScope;
   role?: 'client' | 'server';
   peerId?: string;
+  /**
+   * On a server, names the log that sequence numbers count in, sent as `log:<sessionId>`. It must
+   * change whenever the `ReplayLog` does not continue the previous one, so that returning clients
+   * get a snapshot instead of a replay. On a client, it is a label sent to servers that do not name
+   * their log.
+   */
   sessionId?: string;
   capabilities?: readonly WireCapability[];
   autoHandshake?: boolean;
@@ -225,6 +232,10 @@ export interface WireSessionHandle {
   ping(): void;
   sendSnapshot(): void;
   deleteKey(key: string): void;
+  /**
+   * Settles or reverts `layer` with the answer to a transaction that was sent by other means. The
+   * session does not know its contents, so an `ack` has to bring the committed values.
+   */
   bindOptimistic(
     txId: string,
     layer: OptimisticLayerLike,
@@ -242,13 +253,41 @@ export interface WireSessionHandle {
   dispose(): void;
 }
 
+/** A value that reached a key, or one of its fields, after an in-flight transaction was sent. */
+interface NewerMark {
+  /** Its LSN, or the last one applied before it arrived. */
+  readonly seq: bigint;
+  readonly local: boolean;
+  /** Committed by a transaction sent earlier, so it only counts if the LSNs say so. */
+  readonly early: boolean;
+  /** Current value of a field. */
+  readonly value?: unknown;
+}
+
+interface NewerValues {
+  whole?: NewerMark;
+  readonly fields: Map<string, NewerMark>;
+}
+
 interface PendingOptimisticEntry {
   layer: OptimisticLayerLike;
+  /** Confirmed as sent by a plain ack; emptied once the sequenced broadcast has been applied. */
+  patches: readonly StatePatch[];
+  readonly keys: ReadonlySet<string>;
+  readonly newer: Map<string, NewerValues>;
+  /** Settled at this LSN, whose own frame may still arrive. */
+  settledAt?: bigint;
   resolve: (frame: AckFrame) => void;
   reject: (err: unknown) => void;
   onAck?: (frame: AckFrame) => void;
   onNack?: (frame: NackFrame) => void;
 }
+
+const isLocal = (mark: NewerMark): boolean => mark.local;
+
+/** Tells a `sessionId` that names a log from the label older peers give to a connection. */
+const LOG_PREFIX = 'log:';
+const isLogId = (id?: string): boolean => !!id?.startsWith(LOG_PREFIX);
 
 const DEFAULT_CAPABILITIES: readonly WireCapability[] = [
   'ack',
@@ -258,17 +297,6 @@ const DEFAULT_CAPABILITIES: readonly WireCapability[] = [
   'resume',
   'tombstone',
 ];
-
-function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
-  const keyed = sc._keyed;
-  if (!keyed) return undefined;
-  let reverse = keyed.reverse;
-  if (!reverse) {
-    reverse = keyed.reverse = new WeakMap();
-    for (const [key, signal] of keyed) reverse.set(signal, key);
-  }
-  return reverse.get(target);
-}
 
 export function createWireSession(
   scope: ReactiveScope,
@@ -291,7 +319,9 @@ export function createWireSession(
 
   const role = opts?.role ?? 'client';
   const localCapabilities: readonly WireCapability[] = opts?.capabilities ?? DEFAULT_CAPABILITIES;
+  const sortedCapabilities = [...localCapabilities].toSorted();
   const filter = opts?.filter;
+  const isSynced = (key: string): boolean => filter === undefined || filter(key);
   const maxGapBuffer = Math.max(1, Math.floor(opts?.maxGapBuffer ?? 64));
   const peerId =
     opts?.peerId ?? globalThis.crypto?.randomUUID?.() ?? `peer_${Date.now()}_${Math.random()}`;
@@ -299,34 +329,21 @@ export function createWireSession(
   let txSeq = 0;
   const mkTxId = opts?.createTxId ?? (() => `${peerId}:${++txSeq}`);
 
-  let explicitByKey: Map<string, WritableSignal<any>> | undefined;
-  let explicitByTarget: Map<object, string> | undefined;
-  let derivedByRoot: Map<object, { key: string; sig: LiftedWritableSignal<any> }[]> | undefined;
-  if (opts?.atoms) {
-    explicitByKey = new Map();
-    explicitByTarget = new Map();
-    for (const [k, sig] of Object.entries(opts.atoms)) {
-      const dep = resolveDepNode(sig);
-      if (dep && dep._scope !== sc) throw new Error('different scope');
-      explicitByKey.set(k, sig);
-      if (sig instanceof AtomNode || isDraftStoreTarget(sig)) {
-        explicitByTarget.set(sig, k);
-      } else if (isLiftedSignal(sig)) {
-        const rootSig = sig._rootSignal();
-        let list = derivedByRoot?.get(rootSig);
-        if (!list) (derivedByRoot ??= new Map()).set(rootSig, (list = []));
-        list.push({ key: k, sig });
-      }
-    }
-  }
-
   let state: WireSessionState = 'idle';
   let negotiated: WireCapability[] = [];
   let lastAppliedSeq: bigint = opts?.initialSeq !== undefined ? toSeqBigInt(opts.initialSeq) : 0n;
   let lastRttMs: number | undefined;
   let resumeRequestedFor: bigint | undefined;
+  /** Log that `lastAppliedSeq` counts in, once the peer has named it. Our own label until then. */
+  let logId = opts?.sessionId;
+  /** Applied LSN that only an ack or nack has accounted for. */
+  let ackedSeq: bigint | undefined;
+  let helloSeq = 0n;
+  /** Head the peer last announced; undefined before the first `welcome`. */
+  let headSeq: bigint | undefined;
+  /** The peer's log is not the one we followed, so no sequenced frame applies before a snapshot. */
+  let awaitingSnapshot = false;
   let disposed = false;
-  let applyingRemote = false;
 
   const pending = new Map<string, PendingOp>();
   const pendingCollections = new Map<string, CollectionDelta[]>();
@@ -339,6 +356,8 @@ export function createWireSession(
   const useFieldDeltas = (): boolean =>
     opts?.fieldDeltas !== undefined ? opts.fieldDeltas : negotiated.includes('fields');
   const history = new TransactionHistory(opts?.historySize);
+  /** Received transactions that came in an ack or nack. */
+  const answered = new Set<string>();
   const gapBuffer = new Map<bigint, PatchFrame>();
   const pendingOptimistic = new Map<string, PendingOptimisticEntry>();
 
@@ -346,6 +365,9 @@ export function createWireSession(
   let pongTimer: ReturnType<typeof setTimeout> | undefined;
   let lastPingTs: number | undefined;
   let activeHeartbeatMs = opts?.heartbeatMs;
+
+  // The highest LSN is ahead of every log, which always asks for a snapshot.
+  const resumePoint = (): bigint => (awaitingSnapshot ? MAX_U64_BIGINT : lastAppliedSeq);
 
   const reportSendError = (err: unknown, frame: WireFrame): void => {
     try {
@@ -372,6 +394,13 @@ export function createWireSession(
     }
   };
 
+  /** Sends a v5 frame made of the defined entries of `body`. */
+  const post = (body: Record<string, unknown> & { readonly type: WireFrame['type'] }): void => {
+    const frame: Record<string, unknown> = { v: WIRE_PROTOCOL_VERSION };
+    for (const k in body) if (body[k] !== undefined) frame[k] = body[k];
+    sendFrame(frame as unknown as WireFrame);
+  };
+
   const clearHeartbeatTimers = (): void => {
     if (heartbeatTimer !== undefined) {
       clearInterval(heartbeatTimer);
@@ -387,11 +416,10 @@ export function createWireSession(
     if (disposed) return;
     const ts = Date.now();
     lastPingTs = ts;
-    sendFrame({
-      v: WIRE_PROTOCOL_VERSION,
+    post({
       type: 'ping',
       ts,
-      ...(lastAppliedSeq > 0n ? { seq: toWireSeq(lastAppliedSeq) } : {}),
+      seq: lastAppliedSeq > 0n ? toWireSeq(lastAppliedSeq) : undefined,
     });
     const timeoutMs = opts?.heartbeatTimeoutMs ?? (activeHeartbeatMs ? activeHeartbeatMs * 2 : 0);
     if (timeoutMs > 0 && pongTimer === undefined) {
@@ -413,74 +441,286 @@ export function createWireSession(
     (heartbeatTimer as { unref?: () => void }).unref?.();
   };
 
-  const applyPatches = (
-    patches?: readonly StatePatch[],
-    collections?: readonly CollectionPatch[],
-  ): void => {
-    if (!patches?.length && !collections?.length) return;
-    sc._batchDepth++;
-    applyingRemote = true;
+  // Observer and callback errors surface once the frame is fully processed, so that they can
+  // neither stall the stream nor pass for a failed apply.
+  let held: [unknown] | undefined;
+  const guard = (fn: () => void): void => {
     try {
-      if (patches) {
-        for (const patch of patches) {
-          const key = patch.key;
-          if (filter && !filter(key)) continue;
-          const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
-          applyRemoteStatePatch(sc, patch, target, opts?.onDelete);
-        }
-      }
-      if (collections) {
-        for (const cp of collections) {
-          if (filter && !filter(cp.collection)) continue;
-          const binding = collectionBindings.get(cp.collection);
-          if (binding) applyCollectionPatchToBinding(binding, cp);
-        }
-      }
+      fn();
+    } catch (err) {
+      held ??= [err];
+    }
+  };
+
+  /** Runs `fn` as one inbound batch. Throws only if `fn` itself failed. */
+  const transact = (fn: () => void, quiet = false): void => {
+    const prev = sc._origin;
+    sc._batchDepth++;
+    sc._origin = history;
+    try {
+      fn();
     } finally {
-      applyingRemote = false;
-      endBatch(sc);
+      if (!quiet) sc._origin = prev;
+      guard(() => endBatch(sc));
+      sc._origin = prev;
+    }
+  };
+
+  const onDelete = opts?.onDelete && ((key: string) => guard(() => opts.onDelete!(key)));
+
+  const write = (patches: readonly StatePatch[], collections: readonly CollectionPatch[]): void => {
+    for (const patch of patches) {
+      const key = patch.key;
+      if (!isSynced(key)) continue;
+      applyRemoteStatePatch(sc, patch, local.resolve(key), onDelete);
+    }
+    for (const cp of collections) {
+      if (!isSynced(cp.collection)) continue;
+      const binding = collectionBindings.get(cp.collection);
+      if (binding) applyCollectionPatchToBinding(binding, cp);
+    }
+  };
+
+  /** Drops replays and, unless the frame answers one of our transactions, our own echoes. */
+  const accept = <P extends { readonly txId: string }>(
+    items: readonly P[] | undefined,
+    answer: boolean,
+    seen: ReadonlySet<string> = history.received,
+  ): readonly P[] =>
+    items?.filter(({ txId }) => !seen.has(txId) && (answer || !history.sent.has(txId))) ?? [];
+
+  const rememberAll = (items: readonly { readonly txId: string }[], answer = false): void => {
+    for (const { txId } of items) {
+      remember(history.received, txId, history.limit);
+      if (answer) remember(answered, txId, history.limit);
+    }
+  };
+
+  /** Records written values as newer than the other in-flight transactions, if `by` one of them. */
+  const supersede = (
+    patches: readonly StatePatch[],
+    seq = lastAppliedSeq,
+    local = false,
+    by?: PendingOptimisticEntry,
+  ): void => {
+    let sentLater = false;
+    for (const entry of pendingOptimistic.values()) {
+      if (entry === by) {
+        sentLater = true;
+        continue;
+      }
+      for (const { key, op, value, fields, deletes } of patches) {
+        if (!entry.keys.has(key)) continue;
+        let marks = entry.newer.get(key);
+        if (!marks) entry.newer.set(key, (marks = { fields: new Map() }));
+        const known = marks.fields;
+        const mark = (old?: NewerMark, current?: unknown): NewerMark => ({
+          seq,
+          local,
+          early: sentLater && old?.early !== false,
+          value: current,
+        });
+        if (op === 'fields') {
+          for (const f of deletes ?? []) known.set(f, mark(known.get(f)));
+          for (const f in fields) known.set(f, mark(known.get(f), fields[f]));
+          continue;
+        }
+        for (const [f, old] of known) {
+          if (by?.newer.get(key)?.fields.get(f)?.local) continue;
+          if (sentLater)
+            known.set(f, mark(old, (value as Record<string, unknown> | undefined)?.[f]));
+          else known.delete(f);
+        }
+        marks.whole = mark(marks.whole);
+      }
+    }
+  };
+
+  /** Leaves out of inbound `patches` what unsent writes, or marks of `entry`, are newer than. */
+  const underNewer = (
+    entry: PendingOptimisticEntry | undefined,
+    patches: readonly StatePatch[],
+    isNewer: (mark: NewerMark) => boolean,
+  ): readonly StatePatch[] => {
+    if (!entry && !pending.size) return patches;
+    const out: StatePatch[] = [];
+    for (const patch of patches) {
+      const { key, op, value, origin, txId } = patch;
+      const marks = entry?.newer.get(key);
+      const unsent = pending.get(key);
+      if ((unsent && unsent.kind !== 'fields') || (marks?.whole && isNewer(marks.whole))) continue;
+      const over = new Map<string, unknown>();
+      for (const [f, mark] of marks?.fields ?? []) if (isNewer(mark)) over.set(f, mark.value);
+      for (const [f, v] of unsent?.fields ?? []) over.set(f, v);
+      for (const f of unsent?.deletes ?? []) over.set(f, undefined);
+      if (!over.size) {
+        out.push(patch);
+        continue;
+      }
+      const fields: Record<string, unknown> = {};
+      if (op === 'fields') {
+        for (const f in patch.fields) if (!over.has(f)) defineProp(fields, f, patch.fields[f]);
+        const deletes = patch.deletes?.filter((f) => !over.has(f));
+        out.push({ key, op, fields, deletes, origin, txId });
+        continue;
+      }
+      const deletes: string[] = [];
+      for (const [f, v] of over) {
+        if (v === undefined) deletes.push(f);
+        else defineProp(fields, f, v);
+      }
+      out.push({ key, value: mergeFields(value, { fields, deletes }), origin, txId });
+    }
+    return out;
+  };
+
+  const advance = (seq: bigint | undefined): void => {
+    if (seq === undefined) return;
+    if (seq > lastAppliedSeq) lastAppliedSeq = seq;
+    dropSettled(lastAppliedSeq);
+  };
+
+  const dropSettled = (until: bigint): void => {
+    for (const [txId, { settledAt }] of pendingOptimistic) {
+      if (settledAt !== undefined && settledAt <= until) pendingOptimistic.delete(txId);
     }
   };
 
   const applyPatchFrame = (frame: PatchFrame): void => {
-    const rawPatches = frame.patches ?? [];
-    const rawCols = frame.collections ?? [];
-    const acceptedPatches = rawPatches.length ? history.accept(rawPatches) : [];
-    const acceptedCols = rawCols.filter(
-      ({ txId }) => !history.sent.has(txId) && !history.received.has(txId),
-    );
-    if (acceptedCols.length) {
-      for (const txId of new Set(acceptedCols.map((c) => c.txId))) {
-        remember(history.received, txId, history.limit);
-      }
-    }
-    if (acceptedPatches.length || acceptedCols.length) {
-      try {
-        applyPatches(acceptedPatches, acceptedCols);
-      } catch (err) {
-        for (const p of acceptedPatches) history.received.delete(p.txId);
-        for (const c of acceptedCols) history.received.delete(c.txId);
-        throw err;
-      }
-    }
-    if (frame.seq !== undefined) {
-      const seqBig = toSeqBigInt(frame.seq);
-      if (seqBig > lastAppliedSeq) lastAppliedSeq = seqBig;
-    }
+    const seq = seqOf(frame);
+    // A sequenced broadcast of an in-flight transaction is its commit, not an echo.
+    const entry = seq === undefined ? undefined : pendingOptimistic.get(frame.txId);
+    // The LSN already identifies a sequenced frame, and a restarted peer may repeat its ids. Only
+    // what an ack or nack delivered ahead of the broadcast is a replay.
+    const seen = seq === undefined ? undefined : answered;
+    const patches = accept(frame.patches, !!entry, seen);
+    const cols = accept(frame.collections, !!entry, seen);
+    transact(() => {
+      const written = underNewer(entry, patches, isLocal);
+      const apply = (): void => write(written, cols);
+      if (entry?.layer.active) entry.layer.settle(apply);
+      else apply();
+      if (entry) entry.patches = [];
+      rememberAll(patches);
+      rememberAll(cols);
+      supersede(written, seq, false, entry);
+      advance(seq);
+    });
+  };
+
+  const sendResume = (target: bigint): void => {
+    state = 'resuming';
+    resumeRequestedFor = target;
+    post({
+      type: 'resume',
+      afterSeq: toWireSeq(target),
+      sessionId: logId,
+    });
+  };
+
+  const onSeqGap = (seq: bigint): void => {
+    state = 'resuming';
+    guard(() => opts?.onGap?.(toWireSeq(lastAppliedSeq + 1n), toWireSeq(seq)));
+    if (resumeRequestedFor !== resumePoint()) sendResume(resumePoint());
   };
 
   const drainGapBuffer = (): void => {
+    if (awaitingSnapshot) return;
     for (;;) {
       const nextSeq = lastAppliedSeq + 1n;
       const buffered = gapBuffer.get(nextSeq);
       if (!buffered) break;
-      gapBuffer.delete(nextSeq);
       applyPatchFrame(buffered);
+      gapBuffer.delete(nextSeq);
     }
     if (gapBuffer.size === 0 && state === 'resuming') {
       state = 'ready';
       resumeRequestedFor = undefined;
     }
+  };
+
+  /** Drops everything keyed by the numbering of a log that is no longer followed. */
+  const forgetLog = (): void => {
+    ackedSeq = undefined;
+    history.received.clear();
+    answered.clear();
+    gapBuffer.clear();
+    dropSettled(MAX_U64_BIGINT);
+  };
+
+  /** Continues from `seq`, which may be behind what was applied from a previous log. */
+  const continueFrom = (seq: bigint): void => {
+    if (seq < lastAppliedSeq) forgetLog();
+    lastAppliedSeq = seq;
+    advance(seq);
+    for (const buffered of gapBuffer.keys()) {
+      if (buffered <= seq) gapBuffer.delete(buffered);
+    }
+    awaitingSnapshot = false;
+    resumeRequestedFor = undefined;
+    state = 'ready';
+  };
+
+  const settleFrame = (frame: AckFrame | NackFrame): void => {
+    const entry = pendingOptimistic.get(frame.txId);
+    const seq = seqOf(frame);
+    const ahead = seq !== undefined && (awaitingSnapshot || seq > lastAppliedSeq + 1n);
+    const answer = accept(frame.patches, true);
+    const cols = accept(frame.collections, true);
+    try {
+      transact(() => {
+        let patches = underNewer(entry, answer, isLocal);
+        if (entry && frame.type === 'ack') {
+          const confirmed = entry.patches.filter(
+            ({ key }) => !frame.patches?.some((p) => p.key === key && p.op !== 'fields'),
+          );
+          patches = underNewer(
+            entry,
+            confirmed,
+            (mark) => mark.local || (seq === undefined ? !mark.early : mark.seq >= seq),
+          ).concat(patches);
+        }
+        const apply = (): void => write(patches, cols);
+        if (entry?.layer.active && frame.type === 'ack') {
+          entry.layer.settle(apply);
+        } else {
+          if (entry?.layer.active) entry.layer.revert();
+          apply();
+        }
+        supersede(patches, seq, false, entry);
+        if (ahead || seq === lastAppliedSeq + 1n) {
+          // The frame at `seq`, if there is one, still brings whatever else was committed there.
+          if (entry) entry.settledAt = seq;
+          if (!ahead) {
+            lastAppliedSeq = ackedSeq = seq;
+            dropSettled(seq - 1n);
+          }
+        } else {
+          rememberAll(answer, true);
+          rememberAll(cols, true);
+          pendingOptimistic.delete(frame.txId);
+        }
+      });
+    } catch (err) {
+      // The transaction ends here, so its broadcast is no longer an echo.
+      pendingOptimistic.delete(frame.txId);
+      history.sent.delete(frame.txId);
+      entry?.reject(err);
+      throw err;
+    }
+    if (entry) {
+      const { onAck, onNack } = entry;
+      entry.onAck = entry.onNack = undefined;
+      if (frame.type === 'ack') {
+        guard(() => onAck?.(frame));
+        entry.resolve(frame);
+      } else {
+        guard(() => onNack?.(frame));
+        entry.reject(new WireNackError(frame));
+      }
+    }
+    if (ahead) onSeqGap(seq);
+    else drainGapBuffer();
   };
 
   const flushPending = (): void => {
@@ -489,27 +729,10 @@ export function createWireSession(
     const patches = materializePendingPatches(pending, txId);
     pending.clear();
 
-    const colPatches: CollectionPatch[] = [];
-    for (const [name, rawDeltas] of pendingCollections) {
-      const binding = collectionBindings.get(name);
-      const coalesced = coalesceCollectionDeltas(rawDeltas, binding?.getId);
-      for (let i = 0; i < coalesced.length; i++) {
-        const d = coalesced[i]!;
-        if (d.op === 'clear') {
-          colPatches.push({ collection: name, op: 'clear', origin: 'local', txId });
-        } else if (d.op === 'upsert') {
-          const item = binding?.encodeItem ? binding.encodeItem(d.item) : d.item;
-          colPatches.push({ collection: name, op: 'upsert', item, origin: 'local', txId });
-        } else {
-          const id = binding?.encodeId ? binding.encodeId(d.id) : d.id;
-          colPatches.push({ collection: name, op: 'delete', id, origin: 'local', txId });
-        }
-      }
-    }
-    pendingCollections.clear();
-
+    const colPatches = materializeCollectionDeltas(pendingCollections, collectionBindings, txId);
     if (patches.length === 0 && colPatches.length === 0) return;
     remember(history.sent, txId, history.limit);
+    supersede(patches, undefined, true);
 
     const frame: PatchFrame = opts?.replayLog
       ? opts.replayLog.append(txId, patches, colPatches)
@@ -520,78 +743,28 @@ export function createWireSession(
           ...(patches.length > 0 ? { patches } : {}),
           ...(colPatches.length > 0 ? { collections: colPatches } : {}),
         };
-    if (frame.seq !== undefined) {
-      const seqBig = toSeqBigInt(frame.seq);
-      if (seqBig > lastAppliedSeq) lastAppliedSeq = seqBig;
-    }
+    advance(seqOf(frame));
     sendFrame(frame);
   };
 
-  const enqueueKey = (key: string, value: unknown): void => {
-    if (filter !== undefined && !filter(key)) return;
-    if (sc._tombstones !== undefined && value !== undefined) {
-      if (sc._tombstones.delete(key) && sc._tombstones.size === 0) sc._tombstones = undefined;
-    }
-    enqueueSetOrDelete(pending, key, value);
-    scheduleFlushHook(sc, flushPending);
-  };
-
-  const emitDerived = (root: object, prevBase: unknown, nextBase: unknown): void => {
-    const list = derivedByRoot?.get(root);
-    if (list) {
-      for (const e of list) {
-        const nv = e.sig._readFromRoot!(nextBase);
-        if (!Object.is(e.sig._readFromRoot!(prevBase), nv)) enqueueKey(e.key, nv);
-      }
-    }
-    if (sc._keyed) {
-      for (const [k, sig] of sc._keyed) {
-        if (sig instanceof AtomNode || isDraftStoreTarget(sig) || explicitByKey?.has(k)) continue;
-        if (isLiftedSignal(sig) && sig._rootSignal() === root) {
-          const nv = sig._readFromRoot(nextBase);
-          if (!Object.is(sig._readFromRoot(prevBase), nv)) enqueueKey(k, nv);
-        }
-      }
-    }
-  };
-
-  const onLocalWrite = (t: object, p: unknown, n: unknown): void => {
-    if (disposed || applyingRemote || sc._hydrating) return;
-    const key = explicitByTarget?.get(t) ?? findSignalKey(sc, t);
-    if (key !== undefined) enqueueKey(key, n);
-    emitDerived(t, p, n);
-  };
-  const onLocalStoreWrite = (t: object, p: unknown, n: unknown): void => {
-    if (disposed || applyingRemote || sc._hydrating) return;
-    const key = explicitByTarget?.get(t) ?? findSignalKey(sc, t);
-    if (key !== undefined) {
-      if (useFieldDeltas()) {
-        if (filter === undefined || filter(key)) {
-          if (sc._tombstones !== undefined) {
-            if (sc._tombstones.delete(key) && sc._tombstones.size === 0) sc._tombstones = undefined;
-          }
-          if (enqueueStoreDiff(pending, key, p, n)) {
-            scheduleFlushHook(sc, flushPending);
-          }
-        }
-      } else {
-        enqueueKey(key, n);
-      }
-    }
-    emitDerived(t, p, n);
-  };
-  const unsubInst = registerInstrumentation(sc, {
-    onWrite: onLocalWrite,
-    onStoreWrite: onLocalStoreWrite,
-  });
+  const local = trackLocalWrites(
+    sc,
+    opts?.atoms,
+    pending,
+    isSynced,
+    useFieldDeltas,
+    () => !disposed && isLocalWrite(sc, history),
+    () => scheduleFlushHook(sc, flushPending),
+  );
+  const unsubInst = local.stop;
 
   const colUnsubs: Unsubscribe[] = [];
   for (const [name, binding] of collectionBindings) {
     if (binding.collection.subscribeChanges) {
       colUnsubs.push(
         binding.collection.subscribeChanges((changes) => {
-          if (disposed || applyingRemote || sc._hydrating) return;
-          if (filter !== undefined && !filter(name)) return;
+          if (disposed || !isLocalChange(sc, history)) return;
+          if (!isSynced(name)) return;
           let list = pendingCollections.get(name);
           if (!list) pendingCollections.set(name, (list = []));
           for (let i = 0; i < changes.length; i++) list.push(changes[i]!);
@@ -601,55 +774,42 @@ export function createWireSession(
     }
   }
 
+  const ownHeadSeq = (): WireSeq =>
+    opts?.replayLog ? opts.replayLog.headSeq : toWireSeq(lastAppliedSeq);
+
   const sendSnapshotFrame = (): void => {
-    const seq = opts?.replayLog ? opts.replayLog.headSeq : toWireSeq(lastAppliedSeq);
-    const raw = dehydrate(sc);
-    let stateSnap = raw;
-    if (filter) {
-      stateSnap = {};
-      for (const [k, v] of Object.entries(raw)) {
-        if (filter(k)) stateSnap[k] = v;
-      }
+    const values = dehydrate(sc);
+    for (const k of Object.keys(values)) if (!isSynced(k)) delete values[k];
+    let collections: Record<string, unknown[]> | undefined;
+    for (const [name, { collection, encodeItem }] of collectionBindings) {
+      if (!isSynced(name) || !collection.values) continue;
+      const rows = [...(collection.values() as Iterable<unknown>)];
+      (collections ??= {})[name] = encodeItem ? rows.map((row) => encodeItem(row)) : rows;
     }
-    let collectionsSnap: Record<string, unknown[]> | undefined;
-    if (collectionBindings.size > 0) {
-      collectionsSnap = {};
-      for (const [name, binding] of collectionBindings) {
-        if (filter && !filter(name)) continue;
-        if (binding.collection.values) {
-          const rows: unknown[] = [];
-          for (const item of binding.collection.values()) {
-            rows.push(binding.encodeItem ? binding.encodeItem(item) : item);
-          }
-          collectionsSnap[name] = rows;
-        }
-      }
-    }
-    sendFrame({
-      v: WIRE_PROTOCOL_VERSION,
-      type: 'snapshot',
-      seq,
-      state: stateSnap,
-      ...(collectionsSnap !== undefined && Object.keys(collectionsSnap).length > 0
-        ? { collections: collectionsSnap }
-        : {}),
-    });
+    post({ type: 'snapshot', seq: ownHeadSeq(), state: values, collections });
   };
 
-  const handleResumeRequest = (afterSeq: WireSeq): void => {
-    if (!opts?.replayLog) {
-      sendSnapshotFrame();
-      return;
-    }
-    const result = opts.replayLog.since(afterSeq);
-    if (result.kind === 'patches') {
-      for (const frame of result.frames) {
-        sendFrame(frame);
-      }
-    } else {
-      sendSnapshotFrame();
-    }
+  const sendWelcome = (
+    resumed: boolean | undefined,
+    capabilities: readonly WireCapability[] = negotiated,
+  ): WireSeq => {
+    const seq = ownHeadSeq();
+    post({
+      type: 'welcome',
+      peerId,
+      capabilities,
+      seq,
+      sessionId: ownLog,
+      heartbeatMs: opts?.heartbeatMs,
+      resumed,
+    });
+    return seq;
   };
+
+  const ownLog = opts?.sessionId && LOG_PREFIX + opts.sessionId;
+  /** Whether `sessionId` names a log other than ours; peers that name none are trusted. */
+  const isForeignLog = (sessionId?: string): boolean =>
+    !!ownLog && isLogId(sessionId) && sessionId !== ownLog;
 
   const handleFrame = (frame: WireFrame): void => {
     if (disposed || sc.disposed) return;
@@ -657,245 +817,112 @@ export function createWireSession(
     switch (frame.type) {
       case 'hello': {
         negotiated = negotiateCapabilities(localCapabilities, frame.capabilities);
-        const headSeq = opts?.replayLog ? opts.replayLog.headSeq : toWireSeq(lastAppliedSeq);
+        const foreign = isForeignLog(frame.sessionId);
         let resumed: boolean | undefined;
-        let replayFrames: readonly PatchFrame[] | undefined;
-        let needSnapshot = false;
-        if (frame.afterSeq !== undefined && opts?.replayLog) {
-          const res = opts.replayLog.since(frame.afterSeq);
-          if (res.kind === 'patches') {
-            resumed = true;
-            replayFrames = res.frames;
-          } else {
-            resumed = false;
-            needSnapshot = true;
-          }
+        let replay: readonly PatchFrame[] = [];
+        if (frame.afterSeq !== undefined && (foreign || opts?.replayLog)) {
+          const res = foreign ? undefined : opts?.replayLog?.since(frame.afterSeq);
+          resumed = res?.kind === 'patches';
+          if (res?.kind === 'patches') replay = res.frames;
         }
         state = 'ready';
-        sendFrame({
-          v: WIRE_PROTOCOL_VERSION,
-          type: 'welcome',
-          peerId,
-          capabilities: negotiated,
-          seq: headSeq,
-          ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-          ...(opts?.heartbeatMs !== undefined ? { heartbeatMs: opts.heartbeatMs } : {}),
-          ...(resumed !== undefined ? { resumed } : {}),
-        });
-        if (replayFrames) {
-          for (const pf of replayFrames) sendFrame(pf);
-        } else if (needSnapshot) {
-          sendSnapshotFrame();
-        }
-        opts?.onReady?.(negotiated, headSeq);
+        const seq = sendWelcome(resumed);
+        for (const pf of replay) sendFrame(pf);
+        if (resumed === false) sendSnapshotFrame();
+        guard(() => opts?.onReady?.(negotiated, seq));
         break;
       }
 
       case 'welcome': {
         negotiated = negotiateCapabilities(localCapabilities, frame.capabilities);
-        const headSeqBig = toSeqBigInt(frame.seq);
-        if (frame.resumed !== true && lastAppliedSeq === 0n && headSeqBig > 0n) {
-          lastAppliedSeq = headSeqBig;
-        }
+        headSeq = toSeqBigInt(frame.seq);
+        const { sessionId, resumed } = frame;
+        const named = isLogId(sessionId);
+        const moved = named && isLogId(logId) && sessionId !== logId;
+        if (named) logId = sessionId;
         state = 'ready';
+        if (moved || (resumed !== undefined && headSeq < helloSeq)) {
+          forgetLog();
+          lastAppliedSeq = 0n;
+          awaitingSnapshot = resumed === false;
+          if (awaitingSnapshot) state = 'resuming';
+          // This peer ignores log identity, so the whole log is the most it can be asked for.
+          else if (helloSeq > 0n && (headSeq > 0n || resumed === undefined)) sendResume(0n);
+        }
+        if (resumed === undefined && state === 'ready' && lastAppliedSeq === 0n) {
+          lastAppliedSeq = headSeq;
+        }
         if (negotiated.includes('heartbeat')) {
           const interval =
             frame.heartbeatMs !== undefined ? Number(frame.heartbeatMs) : opts?.heartbeatMs;
           startHeartbeat(interval);
         }
-        opts?.onReady?.(negotiated, toWireSeq(headSeqBig));
+        guard(() => opts?.onReady?.(negotiated, frame.seq));
         break;
       }
 
       case 'patch': {
-        if (frame.seq === undefined) {
+        const seq = seqOf(frame);
+        if (seq === undefined) {
           applyPatchFrame(frame);
-          break;
-        }
-        const seqBig = toSeqBigInt(frame.seq);
-        if (seqBig <= lastAppliedSeq) {
-          // Duplicate or already applied frame; ignore idempotently.
-          break;
-        }
-        if (seqBig === lastAppliedSeq + 1n) {
+        } else if (awaitingSnapshot || seq > lastAppliedSeq + 1n) {
+          if (gapBuffer.size < maxGapBuffer) gapBuffer.set(seq, frame);
+          onSeqGap(seq);
+        } else if (seq > lastAppliedSeq || (seq === lastAppliedSeq && seq === ackedSeq)) {
+          ackedSeq = undefined;
           applyPatchFrame(frame);
           drainGapBuffer();
-        } else {
-          // Gap detected!
-          if (gapBuffer.size < maxGapBuffer) {
-            gapBuffer.set(seqBig, frame);
-          }
-          state = 'resuming';
-          opts?.onGap?.(toWireSeq(lastAppliedSeq + 1n), toWireSeq(seqBig));
-          if (resumeRequestedFor !== lastAppliedSeq) {
-            resumeRequestedFor = lastAppliedSeq;
-            sendFrame({
-              v: WIRE_PROTOCOL_VERSION,
-              type: 'resume',
-              afterSeq: toWireSeq(lastAppliedSeq),
-              ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-            });
-          }
         }
         break;
       }
 
       case 'snapshot': {
-        const snapSeq = toSeqBigInt(frame.seq);
-        applyingRemote = true;
-        try {
+        const seq = toSeqBigInt(frame.seq);
+        transact(() => {
           hydrate(sc, frame.state);
-          if (frame.collections) {
-            sc._batchDepth++;
-            try {
-              for (const [name, rows] of Object.entries(frame.collections)) {
-                if (filter && !filter(name)) continue;
-                const binding = collectionBindings.get(name);
-                if (!binding) continue;
-                binding.collection.clear();
-                for (let i = 0; i < rows.length; i++) {
-                  const item = binding.decodeItem ? binding.decodeItem(rows[i]) : rows[i];
-                  binding.collection.upsert(item);
-                }
-              }
-            } finally {
-              endBatch(sc);
+          for (const [name, rows] of Object.entries(frame.collections ?? {})) {
+            if (!isSynced(name)) continue;
+            const binding = collectionBindings.get(name);
+            if (!binding) continue;
+            binding.collection.clear();
+            for (let i = 0; i < rows.length; i++) {
+              const item = binding.decodeItem ? binding.decodeItem(rows[i]) : rows[i];
+              binding.collection.upsert(item);
             }
           }
-        } finally {
-          applyingRemote = false;
-        }
-        lastAppliedSeq = snapSeq;
-        for (const bufferedSeq of gapBuffer.keys()) {
-          if (bufferedSeq <= snapSeq) gapBuffer.delete(bufferedSeq);
-        }
-        resumeRequestedFor = undefined;
-        state = 'ready';
+          continueFrom(seq);
+          supersede(
+            Object.keys(frame.state).map((key) => ({ key, origin: 'remote', txId: '' })),
+            seq,
+          );
+        }, true);
         drainGapBuffer();
         break;
       }
 
       case 'resume': {
-        handleResumeRequest(frame.afterSeq);
-        break;
-      }
-
-      case 'ack': {
-        const entry = pendingOptimistic.get(frame.txId);
-        if (entry) pendingOptimistic.delete(frame.txId);
-        let gapReceived: bigint | undefined;
-        if (frame.seq !== undefined) {
-          const seqBig = toSeqBigInt(frame.seq);
-          if (seqBig === lastAppliedSeq + 1n) {
-            lastAppliedSeq = seqBig;
-          } else if (seqBig > lastAppliedSeq + 1n) {
-            gapReceived = seqBig;
-          }
-        }
-        const patches = frame.patches;
-        const cols = frame.collections;
-        const applyAckPayloads = (): void => {
-          const acceptedP = patches && patches.length > 0 ? history.accept(patches) : [];
-          const acceptedC =
-            cols && cols.length > 0
-              ? cols.filter(({ txId }) => !history.sent.has(txId) && !history.received.has(txId))
-              : [];
-          if (acceptedC.length) {
-            for (const txId of new Set(acceptedC.map((c) => c.txId))) {
-              remember(history.received, txId, history.limit);
-            }
-          }
-          if (acceptedP.length || acceptedC.length) applyPatches(acceptedP, acceptedC);
-        };
-        if (entry) {
-          if (entry.layer.active) {
-            if ((patches && patches.length > 0) || (cols && cols.length > 0)) {
-              entry.layer.settle(applyAckPayloads);
-            } else {
-              entry.layer.settle();
-            }
-          } else {
-            applyAckPayloads();
-          }
-          entry.onAck?.(frame);
-          entry.resolve(frame);
+        const foreign = isForeignLog(frame.sessionId);
+        const res = foreign ? undefined : opts?.replayLog?.since(frame.afterSeq);
+        if (res?.kind === 'patches') {
+          for (const pf of res.frames) sendFrame(pf);
         } else {
-          applyAckPayloads();
-        }
-        if (gapReceived !== undefined) {
-          state = 'resuming';
-          opts?.onGap?.(toWireSeq(lastAppliedSeq + 1n), toWireSeq(gapReceived));
-          if (resumeRequestedFor !== lastAppliedSeq) {
-            resumeRequestedFor = lastAppliedSeq;
-            sendFrame({
-              v: WIRE_PROTOCOL_VERSION,
-              type: 'resume',
-              afterSeq: toWireSeq(lastAppliedSeq),
-              ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-            });
-          }
-        } else {
-          drainGapBuffer();
+          // A snapshot cannot name its log, so introduce the new one first.
+          if (foreign) sendWelcome(false, negotiated.length ? negotiated : sortedCapabilities);
+          sendSnapshotFrame();
         }
         break;
       }
 
-      case 'nack': {
-        const entry = pendingOptimistic.get(frame.txId);
-        if (entry) pendingOptimistic.delete(frame.txId);
-        let gapReceived: bigint | undefined;
-        if (frame.seq !== undefined) {
-          const seqBig = toSeqBigInt(frame.seq);
-          if (seqBig === lastAppliedSeq + 1n) {
-            lastAppliedSeq = seqBig;
-          } else if (seqBig > lastAppliedSeq + 1n) {
-            gapReceived = seqBig;
-          }
-        }
-        if (entry && entry.layer.active) {
-          entry.layer.revert();
-        }
-        const patches = frame.patches;
-        const cols = frame.collections;
-        const acceptedP = patches && patches.length > 0 ? history.accept(patches) : [];
-        const acceptedC =
-          cols && cols.length > 0
-            ? cols.filter(({ txId }) => !history.sent.has(txId) && !history.received.has(txId))
-            : [];
-        if (acceptedC.length) {
-          for (const txId of new Set(acceptedC.map((c) => c.txId))) {
-            remember(history.received, txId, history.limit);
-          }
-        }
-        if (acceptedP.length || acceptedC.length) applyPatches(acceptedP, acceptedC);
-        if (entry) {
-          entry.onNack?.(frame);
-          entry.reject(new WireNackError(frame));
-        }
-        if (gapReceived !== undefined) {
-          state = 'resuming';
-          opts?.onGap?.(toWireSeq(lastAppliedSeq + 1n), toWireSeq(gapReceived));
-          if (resumeRequestedFor !== lastAppliedSeq) {
-            resumeRequestedFor = lastAppliedSeq;
-            sendFrame({
-              v: WIRE_PROTOCOL_VERSION,
-              type: 'resume',
-              afterSeq: toWireSeq(lastAppliedSeq),
-              ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-            });
-          }
-        } else {
-          drainGapBuffer();
-        }
+      case 'ack':
+      case 'nack':
+        settleFrame(frame);
         break;
-      }
 
       case 'ping': {
-        sendFrame({
-          v: WIRE_PROTOCOL_VERSION,
+        post({
           type: 'pong',
-          ...(frame.ts !== undefined ? { ts: frame.ts } : {}),
-          ...(lastAppliedSeq > 0n ? { seq: toWireSeq(lastAppliedSeq) } : {}),
+          ts: frame.ts,
+          seq: lastAppliedSeq > 0n ? toWireSeq(lastAppliedSeq) : undefined,
         });
         break;
       }
@@ -915,6 +942,12 @@ export function createWireSession(
       }
 
       case 'error': {
+        const head = seqOf(frame) ?? (awaitingSnapshot ? headSeq : undefined);
+        if (frame.code === 'RESUME_EXPIRED' && head !== undefined) {
+          // No snapshot will come. Follow the live stream; refetching is up to the application.
+          continueFrom(head);
+          guard(drainGapBuffer);
+        }
         if (opts?.onProtocolError) {
           opts.onProtocolError(frame);
         } else {
@@ -930,7 +963,18 @@ export function createWireSession(
 
   let unsubRemote: Unsubscribe;
   try {
-    unsubRemote = adapter.subscribe(handleFrame);
+    unsubRemote = adapter.subscribe((frame) => {
+      const outer = held;
+      held = undefined;
+      let error: [unknown] | undefined;
+      try {
+        handleFrame(frame);
+      } finally {
+        error = held;
+        held = outer;
+      }
+      if (error) throw error[0];
+    });
   } catch (err) {
     unsubInst();
     throw err;
@@ -939,27 +983,46 @@ export function createWireSession(
   const doHandshake = (afterSeq?: WireSeq): void => {
     if (disposed) return;
     state = 'handshaking';
-    const seqArg =
-      afterSeq !== undefined
-        ? afterSeq
-        : lastAppliedSeq > 0n
-          ? toWireSeq(lastAppliedSeq)
-          : undefined;
-    sendFrame({
-      v: WIRE_PROTOCOL_VERSION,
+    helloSeq = afterSeq !== undefined ? toSeqBigInt(afterSeq) : resumePoint();
+    // A request made on the previous connection may never be answered.
+    resumeRequestedFor = undefined;
+    post({
       type: 'hello',
       peerId,
-      capabilities: [...localCapabilities].toSorted(),
-      ...(seqArg !== undefined ? { afterSeq: seqArg } : {}),
-      ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+      capabilities: sortedCapabilities,
+      // Only a client that never followed a log has nothing to resume from.
+      afterSeq:
+        afterSeq !== undefined || helloSeq > 0n || headSeq !== undefined
+          ? toWireSeq(helloSeq)
+          : undefined,
+      sessionId: logId,
     });
   };
+
+  const track = (
+    txId: string,
+    layer: OptimisticLayerLike,
+    patches: readonly StatePatch[],
+    bindOpts?: BindOptimisticOptions,
+  ): Promise<AckFrame> =>
+    new Promise((resolve, reject) => {
+      pendingOptimistic.set(txId, {
+        layer,
+        patches,
+        keys: new Set(patches.map((p) => p.key)),
+        newer: new Map(),
+        resolve,
+        reject,
+        onAck: bindOpts?.onAck,
+        onNack: bindOpts?.onNack,
+      });
+    });
 
   let unsubReconnect: Unsubscribe | undefined;
   if (role === 'client' && opts?.autoResume !== false && adapter.onReconnect) {
     unsubReconnect = adapter.onReconnect(() => {
       if (!disposed && !sc.disposed) {
-        doHandshake(toWireSeq(lastAppliedSeq));
+        doHandshake(toWireSeq(resumePoint()));
       }
     });
   }
@@ -1015,25 +1078,14 @@ export function createWireSession(
     handshake: doHandshake,
     resume(afterSeq?: WireSeq): void {
       if (disposed) return;
-      const targetBig = afterSeq !== undefined ? toSeqBigInt(afterSeq) : lastAppliedSeq;
-      const target = toWireSeq(targetBig);
-      state = 'resuming';
-      resumeRequestedFor = targetBig;
-      sendFrame({
-        v: WIRE_PROTOCOL_VERSION,
-        type: 'resume',
-        afterSeq: target,
-        ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
-      });
+      sendResume(afterSeq !== undefined ? toSeqBigInt(afterSeq) : resumePoint());
     },
     ping: sendPing,
     sendSnapshot: sendSnapshotFrame,
     deleteKey(key: string): void {
       if (disposed) return;
-      if (filter !== undefined && !filter(key)) return;
-      const hyd = sc._hydrated;
-      if (hyd !== undefined && hyd.delete(key) && hyd.size === 0) sc._hydrated = undefined;
-      (sc._tombstones ??= new Set()).add(key);
+      if (!isSynced(key)) return;
+      markTombstone(sc, key);
       pending.set(key, { kind: 'delete' });
       scheduleFlushHook(sc, flushPending);
     },
@@ -1045,15 +1097,7 @@ export function createWireSession(
       if (disposed) {
         return Promise.reject(new Error('WireSession is disposed'));
       }
-      return new Promise<AckFrame>((resolve, reject) => {
-        pendingOptimistic.set(txId, {
-          layer,
-          resolve,
-          reject,
-          onAck: bindOpts?.onAck,
-          onNack: bindOpts?.onNack,
-        });
-      });
+      return track(txId, layer, [], bindOpts);
     },
     sendOptimistic(
       layer: OptimisticLayerLike,
@@ -1061,72 +1105,46 @@ export function createWireSession(
       bindOpts?: BindOptimisticOptions,
     ): SendOptimisticResult {
       const txId = mkTxId();
+      if (disposed) return { txId, ack: Promise.reject(new Error('WireSession is disposed')) };
       remember(history.sent, txId, history.limit);
-      const patches: StatePatch[] = rawPatches.map((p) => ({
-        ...p,
-        origin: 'local',
-        txId,
-      }));
-      const ackPromise = new Promise<AckFrame>((resolve, reject) => {
-        if (disposed) {
-          reject(new Error('WireSession is disposed'));
-          return;
-        }
-        pendingOptimistic.set(txId, {
-          layer,
-          resolve,
-          reject,
-          onAck: bindOpts?.onAck,
-          onNack: bindOpts?.onNack,
-        });
-      });
-      if (!disposed) {
-        sendFrame({
-          v: WIRE_PROTOCOL_VERSION,
-          type: 'patch',
-          txId,
-          patches,
-          requiresAck: true,
-        });
-      }
-      return { txId, ack: ackPromise };
+      const patches = rawPatches.map((p): StatePatch => ({ ...p, origin: 'local', txId }));
+      const ack = track(txId, layer, patches, bindOpts);
+      post({ type: 'patch', txId, patches, requiresAck: true });
+      return { txId, ack };
     },
     ack(txId: string, ackOpts?: AckOptions): void {
       if (disposed) return;
-      sendFrame({
-        v: WIRE_PROTOCOL_VERSION,
+      post({
         type: 'ack',
         txId,
-        ...(ackOpts?.seq !== undefined ? { seq: ackOpts.seq } : {}),
-        ...(ackOpts?.patches !== undefined ? { patches: ackOpts.patches } : {}),
-        ...(ackOpts?.collections !== undefined ? { collections: ackOpts.collections } : {}),
+        seq: ackOpts?.seq,
+        patches: ackOpts?.patches,
+        collections: ackOpts?.collections,
       });
     },
     nack(txId: string, code: WireErrorCode, nackOpts?: NackOptions): void {
       if (disposed) return;
-      sendFrame({
-        v: WIRE_PROTOCOL_VERSION,
+      post({
         type: 'nack',
         txId,
         code,
-        ...(nackOpts?.reason !== undefined ? { reason: nackOpts.reason } : {}),
-        ...(nackOpts?.seq !== undefined ? { seq: nackOpts.seq } : {}),
-        ...(nackOpts?.retryable !== undefined ? { retryable: nackOpts.retryable } : {}),
-        ...(nackOpts?.patches !== undefined ? { patches: nackOpts.patches } : {}),
-        ...(nackOpts?.collections !== undefined ? { collections: nackOpts.collections } : {}),
+        reason: nackOpts?.reason,
+        seq: nackOpts?.seq,
+        retryable: nackOpts?.retryable,
+        patches: nackOpts?.patches,
+        collections: nackOpts?.collections,
       });
     },
     sendError(code: WireErrorCode, message: string, errOpts?: SendErrorOptions): void {
       if (disposed) return;
-      sendFrame({
-        v: WIRE_PROTOCOL_VERSION,
+      post({
         type: 'error',
         code,
         message,
         recoverable: errOpts?.recoverable ?? true,
-        ...(errOpts?.txId !== undefined ? { txId: errOpts.txId } : {}),
-        ...(errOpts?.seq !== undefined ? { seq: errOpts.seq } : {}),
-        ...(errOpts?.details !== undefined ? { details: errOpts.details } : {}),
+        txId: errOpts?.txId,
+        seq: errOpts?.seq,
+        details: errOpts?.details,
       });
     },
     flush(): void {

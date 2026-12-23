@@ -16,11 +16,13 @@ use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
 use std::thread::{self, ThreadId};
 
+use crate::callbacks::run_callback;
 use crate::flags::{
     F_ATOM_INIT, F_CHECK_MASK, F_COMP_INIT, F_DIRTY, F_DISPOSED, F_ERROR, F_EXTERNAL, F_HAS_HOOKS,
     F_HAS_VALUE, F_IS_COMPUTED, F_IS_EFFECT, F_PENDING, F_QUEUED, F_UNWATCHED, F_USER_EFFECT,
     F_WATCHING,
 };
+use crate::panics::{CallbackPanics, run_contained};
 use crate::types::{
     CoreError, ErrorSource, GraphNodeInfo, GraphNodeKind, GraphNodeState, NodeId, OwnerId,
     ScopeMode, WatchOptions,
@@ -195,10 +197,6 @@ type SyncErrorCallback = Arc<dyn Fn(&str, ErrorSource) + Send + Sync>;
 
 /// Optional thread-safe cleanup closure returned from `on_watched` or [`SyncScope::effect`].
 pub type SyncCleanupFn = Box<dyn FnOnce() + Send + Sync>;
-
-fn run_sync_unwatch_callback(cb: impl FnOnce()) {
-    drop(std::panic::catch_unwind(core::panic::AssertUnwindSafe(cb)));
-}
 
 /// Configuration options for creating a [`SyncAtom<T>`] via [`SyncScope::atom_with`] or
 /// [`SyncScope::atom_with_eq`].
@@ -632,6 +630,8 @@ struct SyncAtomData {
 
 struct SyncComputedData {
     val: Option<SyncValSlot>,
+    /// Projection state that is ahead of `val` because `f` declined to publish it.
+    draft: Option<SyncVal>,
     eq: SyncEqFn,
     compute_fn: SyncComputeFn,
     deps: Option<u32>,
@@ -667,26 +667,6 @@ struct SyncHookEntry {
     watched: Vec<(u64, SyncWatchedCallback)>,
     unwatched: Vec<(u64, SyncUnwatchedCallback)>,
     cleanups: Vec<SyncCleanupFn>,
-}
-
-#[derive(Default)]
-struct CallbackPanics(Option<Box<dyn Any + Send>>);
-
-impl CallbackPanics {
-    fn run(&mut self, f: impl FnOnce()) {
-        if let Err(payload) = std::panic::catch_unwind(core::panic::AssertUnwindSafe(f))
-            && self.0.is_none()
-        {
-            self.0 = Some(payload);
-        }
-    }
-    fn finish(self) {
-        if !thread::panicking()
-            && let Some(payload) = self.0
-        {
-            std::panic::resume_unwind(payload);
-        }
-    }
 }
 
 struct ThreadBatch {
@@ -834,15 +814,17 @@ impl SyncScopeInner {
         self.next_token
     }
 
+    /// Registers hooks on `dep`. Hands them back if the node is gone, so that the caller drops
+    /// them after releasing the lock.
     fn add_hook_entry(
         &mut self,
         dep: NodeId,
         token: u64,
-        on_watched: Option<SyncWatchedCallback>,
-        on_unwatched: Option<SyncUnwatchedCallback>,
-    ) {
+        watched: Option<SyncWatchedCallback>,
+        unwatched: Option<SyncUnwatchedCallback>,
+    ) -> Option<(Option<SyncWatchedCallback>, Option<SyncUnwatchedCallback>)> {
         let Some(n) = self.node_mut(dep) else {
-            return;
+            return Some((watched, unwatched));
         };
         n.flags |= F_HAS_HOOKS;
         let entry = self.hooks.entry(dep).or_insert_with(|| SyncHookEntry {
@@ -850,12 +832,9 @@ impl SyncScopeInner {
             unwatched: Vec::new(),
             cleanups: Vec::new(),
         });
-        if let Some(w) = on_watched {
-            entry.watched.push((token, w));
-        }
-        if let Some(u) = on_unwatched {
-            entry.unwatched.push((token, u));
-        }
+        entry.watched.extend(watched.map(|w| (token, w)));
+        entry.unwatched.extend(unwatched.map(|u| (token, u)));
+        None
     }
 
     fn claim_flush_for(&mut self, tid: Option<ThreadId>) -> bool {
@@ -1323,23 +1302,25 @@ impl SyncScopeInner {
 
 impl Drop for SyncScopeInner {
     fn drop(&mut self) {
+        let mut panics = CallbackPanics::default();
         let mut owners = core::mem::take(&mut self.owners);
         while let Some(slot) = owners.pop() {
             if let Some(mut owner) = slot.owner {
                 while let Some(mut sub) = owner.subs.pop() {
-                    run_sync_unwatch_callback(|| sub.unsubscribe());
+                    panics.run(|| sub.unsubscribe());
                 }
                 while let Some(cleanup) = owner.cleanups.pop() {
-                    run_sync_unwatch_callback(cleanup);
+                    panics.run(cleanup);
                 }
             }
         }
         let hooks = core::mem::take(&mut self.hooks);
         for (_, entry) in hooks {
             for cleanup in entry.cleanups {
-                run_sync_unwatch_callback(cleanup);
+                panics.run(cleanup);
             }
         }
+        panics.finish();
     }
 }
 
@@ -1440,6 +1421,8 @@ pub struct SyncEvalContext<'a> {
     frame: Option<&'a EvalFrame<'a>>,
     overlay: Option<&'a dyn Fn(NodeId) -> Result<SyncVal, CoreError>>,
     recorded: Option<&'a RefCell<Vec<(NodeId, u64)>>>,
+    /// Verdict of a projection, which overrides the equality check.
+    publish: Cell<Option<bool>>,
 }
 
 impl fmt::Debug for SyncEvalContext<'_> {
@@ -1547,6 +1530,7 @@ impl SyncEvalContext<'_> {
             frame: self.frame,
             overlay: self.overlay,
             recorded: None,
+            publish: Cell::new(None),
         };
         f(&ucx)
     }
@@ -1836,34 +1820,30 @@ impl SyncScope {
     /// Creates a thread-safe mutable-draft projection signal.
     ///
     /// `f` mutates a persistent draft in place and returns `true` if the value changed.
-    /// During `SyncDraft` overlay evaluations, `f` runs against a detached clone so speculative
-    /// reads never corrupt the live projection state.
+    /// `f` runs unlocked on a copy of the last committed draft. The copy is kept only if every
+    /// input is still current afterwards, so `f` can run again when evaluations overlap or a
+    /// dependency changes meanwhile. `SyncDraft` overlay evaluations always discard their copy.
     pub fn projection<T: Clone + Send + Sync + 'static>(
         &self,
         initial: T,
         f: impl Fn(&SyncEvalContext<'_>, &mut T) -> bool + Send + Sync + 'static,
     ) -> SyncComputed<T> {
-        let draft = Arc::new(Mutex::new(initial));
-        let last_changed = Arc::new(AtomicBool::new(false));
-        let eq_changed = Arc::clone(&last_changed);
-        self.computed_with(
-            move |cx, _| {
-                if cx.overlay.is_some() {
-                    let mut tmp = draft
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    let _ = f(cx, &mut tmp);
-                    return tmp;
-                }
-                let mut state = draft
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Every attempt works on a copy of the last committed state, which the engine replaces
+        // only together with the node, so a superseded attempt leaves no trace.
+        self.create_computed_inner(
+            Arc::new(move |cx, prev| {
+                let mut state = prev
+                    .and_then(|p| p.downcast_ref::<T>())
+                    .unwrap_or(&initial)
+                    .clone();
                 let changed = f(cx, &mut state);
-                last_changed.store(changed, Ordering::Release);
-                state.clone()
-            },
-            SyncComputedOptions::new().equals(move |_, _| !eq_changed.load(Ordering::Acquire)),
+                cx.publish.set(Some(changed));
+                SyncValSlot::from_value(state)
+            }),
+            ptr_only_sync_eq(),
+            None,
+            None,
+            None,
         )
     }
 
@@ -1983,7 +1963,7 @@ impl SyncScope {
         });
         if on_watched.is_some() || on_unwatched.is_some() {
             let tok = inner.alloc_token();
-            inner.add_hook_entry(id, tok, on_watched, on_unwatched);
+            drop(inner.add_hook_entry(id, tok, on_watched, on_unwatched));
         }
         if let Some(key) = key {
             inner.keys.insert(key, id);
@@ -2067,6 +2047,7 @@ impl SyncScope {
             subs_tail: None,
             kind: SyncNodeKind::Computed(SyncComputedData {
                 val: None,
+                draft: None,
                 eq,
                 compute_fn,
                 deps: None,
@@ -2074,7 +2055,7 @@ impl SyncScope {
         });
         if on_watched.is_some() || on_unwatched.is_some() {
             let tok = inner.alloc_token();
-            inner.add_hook_entry(id, tok, on_watched, on_unwatched);
+            drop(inner.add_hook_entry(id, tok, on_watched, on_unwatched));
         }
         if let Some(label) = label {
             inner.labels.insert(id, label);
@@ -2563,7 +2544,7 @@ impl SyncScope {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
                     if let Some(c) = pending {
-                        run_sync_unwatch_callback(c);
+                        run_contained(c);
                     }
                 },
             );
@@ -2591,7 +2572,7 @@ impl SyncScope {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             if let Some(c) = pending {
-                run_sync_unwatch_callback(c);
+                run_contained(c);
             }
         }))
     }
@@ -2646,11 +2627,74 @@ impl SyncScope {
         }))
     }
 
+    /// Runs a new effect for the first time. `initial` was read before it subscribed to `sig`, so
+    /// the value can have changed in between without an announcement. After that, another thread
+    /// can run the effect for a later change while this run is still going on. This one then
+    /// finishes last, and is followed by one with the latest value.
+    fn run_initially<V: Send + Sync + 'static>(
+        &self,
+        sig: SyncSignal<V>,
+        run: &(impl Fn(&V, Option<&V>) -> Option<SyncCleanupFn> + ?Sized),
+        initial: Arc<V>,
+        latest: &Mutex<Option<Arc<V>>>,
+        cleanup_slot: &Mutex<Option<SyncCleanupFn>>,
+        active: &AtomicBool,
+    ) {
+        fn lock<T>(slot: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        let mut value = self
+            .try_get_arc(sig)
+            .unwrap_or_else(|_| Arc::clone(&initial));
+        // Values are dropped after the lock is released.
+        let outdated = {
+            let mut latest = lock(latest);
+            match &*latest {
+                Some(newer) if !Arc::ptr_eq(newer, &initial) => {
+                    Some(core::mem::replace(&mut value, Arc::clone(newer)))
+                }
+                _ => latest.replace(Arc::clone(&value)),
+            }
+        };
+        drop((outdated, initial));
+        self.batch(|| {
+            let mut prev: Option<Arc<V>> = None;
+            loop {
+                if let Some(cleanup) = run(&value, prev.as_deref()) {
+                    if active.load(Ordering::Acquire) {
+                        let displaced = lock(cleanup_slot).replace(cleanup);
+                        if let Some(old) = displaced {
+                            old();
+                        }
+                    } else {
+                        cleanup();
+                    }
+                }
+                // Changes made by this run itself are not announced before the batch ends.
+                let newer = lock(latest).clone();
+                let Some(newer) = newer.filter(|newer| !Arc::ptr_eq(newer, &value)) else {
+                    break;
+                };
+                let outdated = lock(cleanup_slot).take();
+                if let Some(cleanup) = outdated {
+                    cleanup();
+                }
+                if !active.load(Ordering::Acquire) {
+                    break;
+                }
+                prev = Some(core::mem::replace(&mut value, newer));
+            }
+        });
+    }
+
     /// Separates a pure tracked computation (`track`) with `PartialEq` early-cutoff from an
     /// untracked thread-safe side effect (`run`).
     ///
     /// `run` executes eagerly once with `(&initial, None)`, and on every subsequent change of
-    /// `track` with `(&next, Some(&prev))` outside internal locks. Dropping the returned
+    /// `track` with `(&next, Some(&prev))` outside internal locks. If another thread changes the
+    /// value during the first run, the latest value follows on the calling thread.
+    /// Dropping the returned
     /// [`SyncSubscription`] automatically disposes the internal [`SyncComputed<V>`].
     pub fn split_effect<V: PartialEq + Send + Sync + 'static>(
         &self,
@@ -2753,26 +2797,19 @@ impl SyncScope {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(c) = pending {
-                    run_sync_unwatch_callback(c);
+                    run_contained(c);
                 }
             }))
         };
 
-        self.batch(|| {
-            if let Some(init_cleanup) = run(&init_arc, None) {
-                if active.load(Ordering::Acquire) {
-                    let displaced = cleanup_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .replace(init_cleanup);
-                    if let Some(old) = displaced {
-                        old();
-                    }
-                } else {
-                    init_cleanup();
-                }
-            }
-        });
+        self.run_initially(
+            tracked.into(),
+            &*run,
+            init_arc,
+            &prev_val,
+            &cleanup_slot,
+            &active,
+        );
 
         guard_sub
     }
@@ -2780,7 +2817,8 @@ impl SyncScope {
     /// Watches `sig` for changes, invoking `cb(prev, next)` outside internal locks with optional
     /// cleanup support.
     ///
-    /// When `options.immediate` is `true`, `cb(None, &current)` runs eagerly upon registration.
+    /// When `options.immediate` is `true`, `cb(None, &current)` runs eagerly upon registration. If
+    /// another thread changes the value meanwhile, the latest one follows on the calling thread.
     pub fn watch<T: Send + Sync + 'static>(
         &self,
         sig: impl Into<SyncSignal<T>>,
@@ -2867,27 +2905,14 @@ impl SyncScope {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(c) = pending {
-                    run_sync_unwatch_callback(c);
+                    run_contained(c);
                 }
             }))
         };
 
         if options.immediate {
-            self.batch(|| {
-                if let Some(init_cleanup) = cb(None, &init_arc) {
-                    if active.load(Ordering::Acquire) {
-                        let displaced = cleanup_slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .replace(init_cleanup);
-                        if let Some(old) = displaced {
-                            old();
-                        }
-                    } else {
-                        init_cleanup();
-                    }
-                }
-            });
+            let run = |next: &T, prev: Option<&T>| cb(prev, next);
+            self.run_initially(sig, &run, init_arc, &prev_val, &cleanup_slot, &active);
         }
 
         guard_sub
@@ -2901,12 +2926,13 @@ impl SyncScope {
         hook: impl Fn() -> Option<SyncCleanupFn> + Send + Sync + 'static,
     ) -> SyncHookGuard {
         let dep = sig.into().id;
-        let token = {
+        let (token, rejected) = {
             let mut inner = self.lock();
             let tok = inner.alloc_token();
-            inner.add_hook_entry(dep, tok, Some(Arc::new(hook)), None);
-            tok
+            let rejected = inner.add_hook_entry(dep, tok, Some(Arc::new(hook)), None);
+            (tok, rejected)
         };
+        drop(rejected);
         let weak_sc = self.downgrade();
         SyncHookGuard::from_cancel(Box::new(move || {
             let Some(sc) = weak_sc.upgrade() else {
@@ -2950,12 +2976,13 @@ impl SyncScope {
         hook: impl Fn() + Send + Sync + 'static,
     ) -> SyncHookGuard {
         let dep = sig.into().id;
-        let token = {
+        let (token, rejected) = {
             let mut inner = self.lock();
             let tok = inner.alloc_token();
-            inner.add_hook_entry(dep, tok, None, Some(Arc::new(hook)));
-            tok
+            let rejected = inner.add_hook_entry(dep, tok, None, Some(Arc::new(hook)));
+            (tok, rejected)
         };
+        drop(rejected);
         let weak_sc = self.downgrade();
         SyncHookGuard::from_cancel(Box::new(move || {
             let Some(sc) = weak_sc.upgrade() else {
@@ -3246,30 +3273,38 @@ impl SyncScope {
                 .collect()
         };
 
-        self.batch(|| {
-            for oid in root_owners.into_iter().rev() {
-                self.dispose_owner(oid);
-            }
+        // Finish the teardown even if user code panics: a second call returns immediately.
+        let mut panics = CallbackPanics::default();
+        let mut nodes = CallbackPanics::default();
+        panics.run(|| {
+            self.batch(|| {
+                for oid in root_owners.into_iter().rev() {
+                    nodes.run(|| self.dispose_owner(oid));
+                }
 
-            let live_ids: Vec<NodeId> = {
-                let inner = self.read_lock();
-                let sid = inner.scope_id;
-                inner
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, slot)| {
-                        slot.node.as_ref().map(|_| NodeId {
-                            scope_id: sid,
-                            index: idx as u32,
-                            generation: slot.generation,
+                let live_ids: Vec<NodeId> = {
+                    let inner = self.read_lock();
+                    let sid = inner.scope_id;
+                    inner
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, slot)| {
+                            slot.node.as_ref().map(|_| NodeId {
+                                scope_id: sid,
+                                index: idx as u32,
+                                generation: slot.generation,
+                            })
                         })
-                    })
-                    .collect()
-            };
-            for id in live_ids.into_iter().rev() {
-                let _ = self.dispose_id(id);
-            }
+                        .collect()
+                };
+                for id in live_ids.into_iter().rev() {
+                    nodes.run(|| {
+                        let _ = self.dispose_id(id);
+                    });
+                }
+                nodes.finish();
+            });
         });
 
         let (
@@ -3313,23 +3348,26 @@ impl SyncScope {
                 scheduler,
             )
         };
-        drop((
-            error_hooks,
-            observers,
-            compute_observers,
-            flush_observers,
-            pollers,
-            extensions,
-            scheduler,
-        ));
+        panics.run(|| {
+            drop((
+                error_hooks,
+                observers,
+                compute_observers,
+                flush_observers,
+                pollers,
+                extensions,
+                scheduler,
+            ));
+        });
         for cleanup in dispose_cleanups.into_iter().rev() {
-            run_sync_unwatch_callback(cleanup);
+            panics.run(cleanup);
         }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
-                run_sync_unwatch_callback(cleanup);
+                panics.run(cleanup);
             }
         }
+        panics.finish();
     }
 
     pub(crate) fn alloc_owner(&self, parent: Option<OwnerId>) -> OwnerId {
@@ -3407,7 +3445,7 @@ impl SyncScope {
             }
         };
         if run_now {
-            run_sync_unwatch_callback(cleanup);
+            run_contained(cleanup);
         }
     }
 
@@ -3436,47 +3474,39 @@ impl SyncScope {
         };
 
         self.batch(|| {
+            let mut panics = CallbackPanics::default();
             let mut children = children;
             while let Some(child) = children.pop() {
-                self.dispose_owner(child);
+                panics.run(|| self.dispose_owner(child));
             }
-
-            let (subs, cleanups, nodes) = {
-                let mut inner = self.lock();
-                let sid = inner.scope_id;
-                let Some(slot) = inner.owners.get_mut(owner.index as usize) else {
-                    return;
-                };
-                if owner.scope_id != sid || slot.generation != owner.generation {
-                    return;
+            if let Some(mut retired) = self.retire_owner(owner) {
+                while let Some(mut sub) = retired.subs.pop() {
+                    panics.run(|| sub.unsubscribe());
                 }
-                let retired = slot.owner.take();
-                slot.generation = slot.generation.wrapping_add(1).max(1);
-                inner.free_owners.push(owner.index);
-                match retired {
-                    Some(o) => (o.subs, o.cleanups, o.nodes),
-                    None => return,
+                while let Some(cleanup) = retired.cleanups.pop() {
+                    panics.run(cleanup);
                 }
-            };
-
-            let drain_all =
-                |(s, c, n): &mut (Vec<SyncSubscription>, Vec<SyncCleanupFn>, Vec<NodeId>)| {
-                    while let Some(mut sub) = s.pop() {
-                        run_sync_unwatch_callback(|| sub.unsubscribe());
-                    }
-                    while let Some(cleanup) = c.pop() {
-                        run_sync_unwatch_callback(cleanup);
-                    }
-                    while let Some(nid) = n.pop() {
-                        let _ = self.dispose_id(nid);
-                    }
-                };
-            let mut guard = DropGuard::new((subs, cleanups, nodes), |mut items| {
-                drain_all(&mut items);
-            });
-            drain_all(&mut guard);
-            drop(DropGuard::dismiss(guard));
+                while let Some(id) = retired.nodes.pop() {
+                    panics.run(|| {
+                        let _ = self.dispose_id(id);
+                    });
+                }
+            }
+            panics.finish();
         });
+    }
+
+    fn retire_owner(&self, owner: OwnerId) -> Option<SyncOwnerNode> {
+        let mut inner = self.lock();
+        let sid = inner.scope_id;
+        let slot = inner.owners.get_mut(owner.index as usize)?;
+        if owner.scope_id != sid || slot.generation != owner.generation {
+            return None;
+        }
+        let retired = slot.owner.take();
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        inner.free_owners.push(owner.index);
+        retired
     }
 
     /// Returns the number of currently live nodes (atoms + computeds + active effects) in the
@@ -3502,6 +3532,7 @@ impl SyncScope {
     }
 
     fn fire_pending_hooks(&self, pending: Vec<(NodeId, bool)>) {
+        let mut panics = CallbackPanics::default();
         for (dep, is_watched) in pending {
             if is_watched {
                 let cbs: Vec<SyncWatchedCallback> = {
@@ -3537,13 +3568,14 @@ impl SyncScope {
                     }
                 };
                 for c in cleanups {
-                    run_sync_unwatch_callback(c);
+                    panics.run(c);
                 }
                 for u in unwatched {
-                    run_sync_unwatch_callback(|| u());
+                    panics.run(|| u());
                 }
             }
         }
+        panics.finish();
     }
 
     fn notify_error(&self, msg: &str, source: ErrorSource) {
@@ -3574,16 +3606,27 @@ impl SyncScope {
 
         let mut retries = 0usize;
         loop {
-            let (pf_flags, start_ver, start_epoch, compute_fn, prev_val, eq) = {
+            let (pf_flags, start_ver, start_epoch, compute_fn, prev_val, prev_draft, eq) = {
                 let inner = self.read_lock();
                 let node = inner.node(id).ok_or(CoreError::Disposed)?;
                 match &node.kind {
+                    // An overlapping evaluation already committed the current inputs. An effect
+                    // that was overtaken must run again all the same: its older run has finished
+                    // last, so what it did is what the outside world is left with.
+                    SyncNodeKind::Computed(SyncComputedData { val: Some(val), .. })
+                        if parent_frame.is_none()
+                            && (node.flags & F_CHECK_MASK) == 0
+                            && (retries == 0 || (node.flags & F_USER_EFFECT) == 0) =>
+                    {
+                        return Ok((val.clone(), node.version));
+                    }
                     SyncNodeKind::Computed(c) => (
                         node.flags,
                         node.version,
                         inner.write_epoch,
                         Arc::clone(&c.compute_fn),
                         c.val.clone(),
+                        c.draft.clone(),
                         c.eq.clone(),
                     ),
                     _ => return Err(CoreError::Disposed),
@@ -3612,6 +3655,7 @@ impl SyncScope {
                 frame: Some(&this_frame),
                 overlay: None,
                 recorded: Some(&recorded),
+                publish: Cell::new(None),
             };
 
             // Mark dirty + error if compute_fn or PartialEq unwinds so downstream subscribers
@@ -3623,15 +3667,22 @@ impl SyncScope {
             });
 
             // Run compute closure strictly with ZERO lock held
-            let prev_any: Option<&dyn Any> = prev_val.as_ref().map(SyncValSlot::as_any);
+            let prev_any: Option<&dyn Any> = match &prev_draft {
+                Some(draft) => Some(&**draft),
+                None => prev_val.as_ref().map(SyncValSlot::as_any),
+            };
             let next_val = compute_fn(&cx, prev_any);
+            let verdict = cx.publish.get();
             let deps = recorded.into_inner();
 
             let changed = (pf_flags & F_HAS_VALUE) == 0
-                || match &prev_val {
-                    Some(pv) => !sync_slots_equal(&eq, pv, &next_val),
-                    None => true,
+                || match (&prev_val, verdict) {
+                    (Some(_), Some(publish)) => publish,
+                    (Some(pv), None) => !sync_slots_equal(&eq, pv, &next_val),
+                    (None, _) => true,
                 };
+            // Declared before the guard so a value the commit discards is dropped unlocked.
+            let mut discarded = None;
             let _ = DropGuard::dismiss(error_guard);
 
             let mut pending_hooks = Vec::new();
@@ -3642,9 +3693,20 @@ impl SyncScope {
                 // Optimistic concurrency check: retry if another thread already updated this node
                 // OR if any recorded dependency (including transitive unwatched dependencies when
                 // a concurrent atom write occurred) mutated or became dirty/pending during eval.
-                let current_ver = inner.node(id).ok_or(CoreError::Disposed)?.version;
+                let node = inner.node(id).ok_or(CoreError::Disposed)?;
+                let current_ver = node.version;
+                // An unpublished draft does not advance the version, so compare it as well.
+                let draft_replaced = verdict.is_some()
+                    && match (&node.kind, &prev_draft) {
+                        (SyncNodeKind::Computed(c), Some(prev)) => {
+                            c.draft.as_ref().is_none_or(|d| !Arc::ptr_eq(d, prev))
+                        }
+                        (SyncNodeKind::Computed(c), None) => c.draft.is_some(),
+                        _ => return Err(CoreError::Disposed),
+                    };
                 let epoch_changed = inner.write_epoch != snap.epoch();
                 let stale = current_ver != start_ver
+                    || draft_replaced
                     || !inner.all_deps_transitively_valid(&deps, epoch_changed);
                 if stale {
                     if parent_frame.is_some() {
@@ -3691,14 +3753,27 @@ impl SyncScope {
                                     n.version += 1;
                                     if let SyncNodeKind::Computed(c) = &mut n.kind {
                                         c.val = Some(next_val.clone());
+                                        if verdict.is_some() {
+                                            c.draft = None;
+                                        }
                                     }
                                     (next_val, n.version, n.subs_head)
                                 } else {
-                                    let kept = match &n.kind {
+                                    let kept = match &mut n.kind {
                                         SyncNodeKind::Computed(c) => {
-                                            c.val.clone().unwrap_or(next_val)
+                                            if verdict.is_some() {
+                                                c.draft = Some(next_val.to_sync_val());
+                                            }
+                                            c.val.clone()
                                         }
-                                        _ => next_val,
+                                        _ => None,
+                                    };
+                                    let kept = match kept {
+                                        Some(kept) => {
+                                            discarded = Some(next_val);
+                                            kept
+                                        }
+                                        None => next_val,
                                     };
                                     (kept, n.version, None)
                                 }
@@ -3735,6 +3810,7 @@ impl SyncScope {
                 }
             };
 
+            drop(discarded);
             if !pending_hooks.is_empty() {
                 self.fire_pending_hooks(pending_hooks);
             }
@@ -3787,6 +3863,7 @@ impl SyncScope {
             return Ok(hit);
         }
 
+        let mut attempts = 0usize;
         loop {
             let (is_dirty, start_epoch, deps_snapshot) = {
                 let inner = self.read_lock();
@@ -3840,7 +3917,8 @@ impl SyncScope {
                 }
             };
 
-            if is_dirty {
+            // Writers can invalidate every validation pass, so fall back to the bounded recompute.
+            if is_dirty || attempts >= MAX_COMPUTE_RETRIES {
                 let res = self.update_computed(root, frame)?;
                 snapshot.insert(root, res.0.clone(), res.1);
                 return Ok(res);
@@ -3932,6 +4010,11 @@ impl SyncScope {
                 let res = self.update_computed(root, frame)?;
                 snapshot.insert(root, res.0.clone(), res.1);
                 return Ok(res);
+            }
+
+            attempts += 1;
+            if attempts >= 4 {
+                thread::yield_now();
             }
 
             // Re-validate atomically under the write lock before clearing `F_PENDING` so we never
@@ -4234,7 +4317,7 @@ impl SyncScope {
         let mut first_panic: Option<Box<dyn Any + Send>> = None;
         loop {
             let res = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-                self.drain_once(&phase, &count);
+                run_callback(|| self.drain_once(&phase, &count));
             }));
             if let Err(payload) = res {
                 let source = phase.replace(ErrorSource::Effect);
@@ -4262,12 +4345,15 @@ impl SyncScope {
                 drop(inner);
                 let _ = DropGuard::dismiss(guard);
                 for observer in observers {
-                    observer(count.get());
+                    run_callback(|| observer(count.get()));
                 }
                 break;
             }
         }
-        if let Some(payload) = first_panic {
+        // A caller that is already unwinding keeps its own panic; this one was reported above.
+        if let Some(payload) = first_panic
+            && !thread::panicking()
+        {
             std::panic::resume_unwind(payload);
         }
     }

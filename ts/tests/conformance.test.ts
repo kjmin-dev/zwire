@@ -1,19 +1,29 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createScope, atom, batch, computed } from '../packages/core/src/index.ts';
+import {
+  createScope,
+  atom,
+  batch,
+  computed,
+  type WritableSignal,
+} from '../packages/core/src/index.ts';
 import {
   StmConflictError,
   createDraft,
   createOptimisticLayer,
   type OptimisticLayer,
 } from '../packages/core/src/tx/index.ts';
+import { focus } from '../packages/core/src/optics/index.ts';
+import { createDeepStore, createObjectStore } from '../packages/core/src/store/index.ts';
 import {
   createQueryCollection,
   createTransactionalCollection,
 } from '../packages/core/src/collections/index.ts';
 import { decodePatches } from '../packages/core/src/protocol/transports/wire.ts';
 import {
+  ReplayLog,
   createSyncBridge,
+  createWireSession,
   decodeCollectionPatches,
   decodeFrame,
   decodeWireMessage,
@@ -23,6 +33,7 @@ import {
   hydratable,
   hydrate,
   type StatePatch,
+  type WireFrame,
 } from '../packages/core/src/protocol/index.ts';
 
 interface OptimisticOp {
@@ -99,6 +110,21 @@ interface ConformanceSpec {
   version: number;
   optimisticRebaseCases: OptimisticCase[];
   stmDraftCases: StmDraftCase[];
+  stmKeyedDraftCases: {
+    name: string;
+    initial: Record<string, number>;
+    draftReads: string[];
+    draftWrites: Record<string, number>;
+    concurrentWrites: Record<string, number>;
+    expectedConflict: boolean;
+    expected: Record<string, number>;
+  }[];
+  collectionSettleBatchCases: {
+    name: string;
+    initial: ScoredRow[];
+    settles: { upsert: ScoredRow[]; delete: number[]; fail: boolean }[];
+    expected: ScoredRow[];
+  }[];
   collectionTopKCases: CollectionCase[];
   bridgeReplay: {
     initial: Record<string, number>;
@@ -126,6 +152,7 @@ interface ConformanceSpec {
   invalidStatePatches: string[];
   invalidWireFrames: string[];
   invalidCollectionPatches: string[];
+  wireSessionCases: WireSessionCase[];
   errorRecoveryDiamond: {
     depth: number;
     initial: number;
@@ -146,6 +173,108 @@ interface ConformanceSpec {
     expectedTotalNotifications: number;
     expectedTraceHash: string;
   };
+}
+
+interface WireSessionCase {
+  name: string;
+  role: 'client' | 'server';
+  initial: Record<string, unknown>;
+  sessionId?: string;
+  /** Capacity of the replay log, if there is one. */
+  replayLog?: number;
+  /** Sends changes of an object as `op: "fields"`. */
+  fieldDeltas?: boolean;
+  steps: {
+    handshake?: true;
+    resume?: true;
+    write?: { key: string; value: unknown };
+    /** Starts a layer adding to integers and sends `patches` as its transaction. */
+    optimistic?: {
+      add: Record<string, number>;
+      patches: { key: string; value: unknown }[];
+    };
+    deliver?: object;
+    /** Writes `value`, and delivers a frame before the write is sent. */
+    unsent?: { key: string; value: unknown; deliver: object };
+    /** `sent` lists the frames since it was last checked. */
+    expect?: {
+      state?: Record<string, unknown>;
+      committed?: Record<string, unknown>;
+      seq?: number;
+      status?: string;
+      sent?: object[];
+    };
+  }[];
+}
+
+function runWireSessionCase(tc: WireSessionCase): void {
+  const scope = createScope();
+  const atoms = new Map(
+    Object.entries(tc.initial).map(([key, value]): [string, WritableSignal<unknown>] => [
+      key,
+      tc.fieldDeltas && typeof value === 'object'
+        ? hydratable(createObjectStore(scope, value as Record<string, unknown>), key)
+        : hydratable(key, value, { scope }),
+    ]),
+  );
+  const id = tc.role === 'client' ? 'cli' : 'srv';
+  const sent: unknown[] = [];
+  let deliver!: (frame: WireFrame) => void;
+  let txSeq = 0;
+  const session = createWireSession(
+    scope,
+    {
+      send: (frame) => void sent.push(JSON.parse(encodeFrame(frame))),
+      subscribe(onFrame) {
+        deliver = onFrame;
+        return () => {};
+      },
+    },
+    {
+      role: tc.role,
+      peerId: id,
+      createTxId: () => `${id}:${++txSeq}`,
+      capabilities: ['ack', 'resume'],
+      autoHandshake: false,
+      ...(tc.sessionId !== undefined ? { sessionId: tc.sessionId } : {}),
+      ...(tc.replayLog !== undefined ? { replayLog: new ReplayLog(tc.replayLog) } : {}),
+      ...(tc.fieldDeltas !== undefined ? { fieldDeltas: tc.fieldDeltas } : {}),
+    },
+  );
+  tc.steps.forEach((step, i) => {
+    const at = `${tc.name}, step ${i}`;
+    if (step.handshake) session.handshake();
+    if (step.resume) session.resume();
+    if (step.write) atoms.get(step.write.key)!.set(step.write.value);
+    if (step.optimistic) {
+      const layer = createOptimisticLayer(scope);
+      for (const [key, add] of Object.entries(step.optimistic.add)) {
+        layer.update(atoms.get(key)!, (v) => (v as number) + add);
+      }
+      session.sendOptimistic(layer, step.optimistic.patches).ack.catch(() => {});
+    }
+    if (step.deliver) deliver(decodeFrame(JSON.stringify(step.deliver)));
+    if (step.unsent) {
+      const { key, value, deliver: frame } = step.unsent;
+      batch(() => {
+        atoms.get(key)!.set(value);
+        deliver(decodeFrame(JSON.stringify(frame)));
+      }, scope);
+    }
+    const expected = step.expect;
+    if (!expected) return;
+    if (expected.state) {
+      const state = Object.fromEntries([...atoms].map(([key, a]) => [key, a.get()]));
+      assert.deepStrictEqual(state, expected.state, at);
+    }
+    if (expected.committed) {
+      assert.deepStrictEqual({ ...dehydrate(scope) }, expected.committed, at);
+    }
+    if (expected.seq !== undefined) assert.strictEqual(session.lastAppliedSeq, expected.seq, at);
+    if (expected.status) assert.strictEqual(session.state, expected.status, at);
+    if (expected.sent) assert.deepStrictEqual(sent.splice(0), expected.sent, at);
+  });
+  session.dispose();
 }
 
 function modE(x: number, m: number): number {
@@ -258,6 +387,38 @@ export function test20CrossLanguageConformanceSpec(): void {
     );
   }
 
+  // Keyed drafts: only staged keys are committed, only keys that were read can conflict
+  for (const tc of spec.stmKeyedDraftCases) {
+    for (const kind of ['atoms', 'fields', 'object', 'deep'] as const) {
+      const scope = createScope();
+      const init = { ...tc.initial };
+      const store = kind === 'deep' ? createDeepStore(scope, init) : createObjectStore(scope, init);
+      const atoms = new Map(
+        Object.entries(tc.initial).map(([k, v]) => [
+          k,
+          kind === 'atoms'
+            ? atom(v, { scope })
+            : 'field' in store && kind === 'fields'
+              ? store.field(k)
+              : focus(store, k),
+        ]),
+      );
+      const draft = createDraft(scope);
+      for (const k of tc.draftReads) assert.strictEqual(draft.get(atoms.get(k)!), tc.initial[k]);
+      for (const [k, v] of Object.entries(tc.draftWrites)) {
+        if (kind === 'atoms' || kind === 'fields') draft.set(atoms.get(k)!, v);
+        else draft.run(() => store.setKey(k, v));
+      }
+      for (const [k, v] of Object.entries(tc.concurrentWrites)) atoms.get(k)!.set(v);
+      const commit = () => draft.commit({ verifyReads: true });
+      if (tc.expectedConflict) assert.throws(commit, StmConflictError, `${tc.name} (${kind})`);
+      else commit();
+      for (const [k, v] of Object.entries(tc.expected)) {
+        assert.strictEqual(atoms.get(k)!.get(), v, `conformance stm keyed '${tc.name}' (${kind})`);
+      }
+    }
+  }
+
   // 3. Deterministic Filtered + Sorted Top-K Collection vectors
   for (const tc of spec.collectionTopKCases) {
     const scope = createScope();
@@ -320,6 +481,30 @@ export function test20CrossLanguageConformanceSpec(): void {
   clean.run(() => rows.delete(scenario.draftDelete));
   clean.commit({ verifyReads: true });
   assert.deepEqual(ids(), scenario.committedIds);
+
+  // Each settle in a batch commits or rolls back on its own
+  for (const tc of spec.collectionSettleBatchCases) {
+    const settleScope = createScope();
+    const table = createTransactionalCollection<ScoredRow>({
+      scope: settleScope,
+      getId: ([id]) => id,
+      compare: (a, b) => b[1] - a[1],
+      initial: tc.initial,
+    });
+    batch(() => {
+      for (const step of tc.settles) {
+        const run = () =>
+          createOptimisticLayer(settleScope).settle(() => {
+            for (const row of step.upsert) table.upsert(row);
+            for (const id of step.delete) table.delete(id);
+            if (step.fail) throw new Error('settle rejected');
+          });
+        if (step.fail) assert.throws(run, /settle rejected/);
+        else run();
+      }
+    }, settleScope);
+    assert.deepEqual(table.getRange(0, 10), tc.expected, `conformance settle batch '${tc.name}'`);
+  }
 
   const replayScope = createScope();
   const replay = spec.bridgeReplay;
@@ -448,6 +633,9 @@ export function test20CrossLanguageConformanceSpec(): void {
   for (const bad of spec.invalidWireFrames) {
     assert.throws(() => decodeFrame(bad), `expected invalid v5 WireFrame to be rejected: ${bad}`);
   }
+
+  // v5 session recovery and settlement
+  for (const tc of spec.wireSessionCases) runWireSessionCase(tc);
 
   // v5 Delta & CollectionPatch canonical round-trip & negative validation
   {

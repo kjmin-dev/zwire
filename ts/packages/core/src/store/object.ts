@@ -44,21 +44,6 @@ function shallowCloneObj(obj: Record<PropertyKey, any>): Record<PropertyKey, unk
   return Object.assign(Object.getPrototypeOf(obj) === null ? Object.create(null) : {}, obj);
 }
 
-function patchKeyOnObj<T extends Record<string, any>>(
-  prev: T,
-  dk: string | symbol,
-  value: unknown,
-  isDel?: boolean,
-): T {
-  if (isDel ? !hasOwn(prev, dk) : hasOwn(prev, dk) && Object.is((prev as any)[dk], value)) {
-    return prev;
-  }
-  const copy = shallowCloneObj(prev);
-  if (isDel) delete copy[dk];
-  else defineProp(copy, dk, value);
-  return copy as T;
-}
-
 function normKey(key: PropertyKey): string | symbol {
   return typeof key === 'string' || typeof key === 'symbol' ? key : String(key);
 }
@@ -241,7 +226,7 @@ function writeStoreKey<T extends Record<string, any>>(
   const d = s._sc._draft;
   const k = normKey(key);
   if (d !== undefined) {
-    d.writeStore(s, (prev) => patchKeyOnObj(prev, k, value, isDel));
+    d.writeKey(s, k, value, isDel);
     return;
   }
   const atom = findKeyAtom(s, k);
@@ -452,10 +437,6 @@ class ObjectStoreImpl<T extends Record<string, any>>
 
   _draftCommit(next: T): void {
     applyFullSet(this, next);
-  }
-
-  _draftSetKey(prev: T, key: string | symbol, val: unknown): T {
-    return patchKeyOnObj(prev, key, val);
   }
 
   _applyFields(fields?: Record<string, unknown>, deletes?: readonly string[]): void {

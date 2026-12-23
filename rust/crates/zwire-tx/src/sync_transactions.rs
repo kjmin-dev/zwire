@@ -3,10 +3,135 @@ use crate::{DraftBase, DraftError};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::{mem::DropGuard, panic::AssertUnwindSafe};
+use core::any::Any;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{fmt, mem::DropGuard, panic::AssertUnwindSafe};
+use std::collections::HashMap;
 use std::panic::{catch_unwind, resume_unwind};
-use zwire_core::internal::{SyncReadVersion, SyncVal};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
+use zwire_core::internal::{CallbackPanics, SyncReadVersion, SyncVal, callback_depth};
 use zwire_core::{CoreError, NodeId, SyncAtom, SyncScope, SyncSignal};
+
+/// A write that a settlement merges into the latest committed value of its atom, so that it can
+/// stand for one of many rows kept in there.
+///
+/// No method is called with a lock held.
+pub trait SyncStagedWrite: Any + Send + Sync {
+    /// Returns the value to commit over `committed`, or `None` if something the write depends
+    /// on has changed since it was read. Runs again whenever a concurrent commit wins.
+    fn merge(&self, committed: &SyncVal) -> Option<SyncVal>;
+    /// Runs once after `value`, the last result of [`Self::merge`], was committed, and before
+    /// observers and effects see it.
+    fn installed(&self, value: &SyncVal);
+    /// Runs once after the settlement has notified effects.
+    fn settled(&self);
+}
+
+type StagedWrites = BTreeMap<NodeId, Arc<dyn SyncStagedWrite>>;
+
+/// Writes staged so far by one running [`SyncOptimisticLayer::settle_with`] closure.
+#[derive(Default)]
+pub struct SyncStage {
+    depth: u32,
+    writes: Mutex<StagedWrites>,
+}
+
+impl fmt::Debug for SyncStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncStage").finish_non_exhaustive()
+    }
+}
+
+impl SyncStage {
+    fn lock(&self) -> MutexGuard<'_, StagedWrites> {
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the write staged for `id`.
+    pub fn get<W: SyncStagedWrite>(&self, id: NodeId) -> Option<Arc<W>> {
+        let write = Arc::clone(self.lock().get(&id)?);
+        let write: Arc<dyn Any + Send + Sync> = write;
+        write.downcast().ok()
+    }
+
+    /// Returns the write staged for `id`, staging `init` if there is none.
+    pub fn get_or_stage<W: SyncStagedWrite>(&self, id: NodeId, init: impl FnOnce() -> W) -> Arc<W> {
+        if let Some(write) = self.get(id) {
+            return write;
+        }
+        let write = Arc::new(init());
+        let staged = Arc::clone(&write);
+        let replaced = self.lock().insert(id, staged);
+        drop(replaced);
+        write
+    }
+}
+
+/// Registry of the settlements being staged on a scope.
+#[derive(Debug, Default)]
+pub struct SyncStages {
+    /// Innermost last, for each thread.
+    threads: Mutex<HashMap<ThreadId, Vec<Arc<SyncStage>>>>,
+    active: AtomicUsize,
+}
+
+impl SyncStages {
+    /// The registry of `scope`.
+    pub fn of(scope: &SyncScope) -> Arc<Self> {
+        scope.extension(Self::default)
+    }
+
+    /// Stage of the innermost `settle_with` closure the current thread runs, if any.
+    ///
+    /// Effects, observers, and change listeners that run meanwhile are not part of the closure:
+    /// they react to writes that are already committed, so theirs commit at once as well.
+    #[inline]
+    pub fn current(&self) -> Option<Arc<SyncStage>> {
+        if self.active.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        self.find_current()
+    }
+
+    fn find_current(&self) -> Option<Arc<SyncStage>> {
+        let stage = self
+            .lock()
+            .get(&thread::current().id())
+            .and_then(|stack| stack.last())
+            .map(Arc::clone)?;
+        (stage.depth == callback_depth()).then_some(stage)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<ThreadId, Vec<Arc<SyncStage>>>> {
+        self.threads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `f` with a new stage and returns what it staged.
+    fn stage<R>(&self, f: impl FnOnce() -> R) -> (R, StagedWrites) {
+        let stage = Arc::new(SyncStage {
+            depth: callback_depth(),
+            ..SyncStage::default()
+        });
+        let id = thread::current().id();
+        self.lock().entry(id).or_default().push(Arc::clone(&stage));
+        self.active.fetch_add(1, Ordering::Relaxed);
+        let end = DropGuard::new(self, |this| {
+            this.active.fetch_sub(1, Ordering::Relaxed);
+            let mut threads = this.lock();
+            if let Some(stack) = threads.get_mut(&id) {
+                stack.pop();
+                if stack.is_empty() {
+                    threads.remove(&id);
+                }
+            }
+        });
+        let result = f();
+        drop(end);
+        let writes = core::mem::take(&mut *stage.lock());
+        (result, writes)
+    }
+}
 
 /// Detached thread-safe transaction. Reads capture committed or effective revisions and
 /// staged writes are visible only through this draft until its atomic commit.
@@ -123,12 +248,12 @@ impl SyncDraft {
 
     /// Publishes all staged writes atomically.
     pub fn commit(&mut self) -> Result<(), DraftError> {
-        self.finish(false, None, &BTreeSet::new())
+        self.finish(false, None, &BTreeSet::new(), &StagedWrites::new())
     }
 
     /// Publishes only when every captured atom revision still matches.
     pub fn commit_verified(&mut self) -> Result<(), DraftError> {
-        self.finish(true, None, &BTreeSet::new())
+        self.finish(true, None, &BTreeSet::new(), &StagedWrites::new())
     }
 
     fn finish(
@@ -136,6 +261,7 @@ impl SyncDraft {
         verify: bool,
         seq: Option<u64>,
         touched: &BTreeSet<NodeId>,
+        staged: &StagedWrites,
     ) -> Result<(), DraftError> {
         self.check_open()?;
         self.closed = true;
@@ -149,15 +275,33 @@ impl SyncDraft {
         };
         self.reads.clear();
         let writes = core::mem::take(&mut self.writes);
-        let ids: BTreeSet<_> = writes.keys().chain(touched).copied().collect();
+        let ids: BTreeSet<_> = writes
+            .keys()
+            .chain(touched)
+            .chain(staged.keys())
+            .copied()
+            .collect();
         loop {
             let mut changes = Vec::with_capacity(ids.len());
+            let mut merged = Vec::with_capacity(staged.len());
             for &id in &ids {
                 let snapshot = match self.scope.atom_snapshot(id) {
-                    Err(CoreError::Disposed) if !writes.contains_key(&id) => continue,
+                    Err(CoreError::Disposed)
+                        if !writes.contains_key(&id) && !staged.contains_key(&id) =>
+                    {
+                        continue;
+                    }
                     other => other?,
                 };
-                let base = writes.get(&id).cloned();
+                let base = if let Some(write) = staged.get(&id) {
+                    let Some(next) = write.merge(snapshot.committed()) else {
+                        return Err(DraftError::StmConflict { node: id });
+                    };
+                    merged.push((write, Arc::clone(&next)));
+                    Some(next)
+                } else {
+                    writes.get(&id).cloned()
+                };
                 changes.push(
                     if let Some(seq) = seq
                         && touched.contains(&id)
@@ -168,11 +312,30 @@ impl SyncDraft {
                     },
                 );
             }
-            match self.scope.publish_atoms(&changes, &reads, false) {
+            let mut installed = false;
+            let mut panics = CallbackPanics::default();
+            let mut outcome = Ok(None);
+            panics.run(|| {
+                outcome = self.scope.publish_atoms_with(&changes, &reads, false, || {
+                    installed = true;
+                    let mut panics = CallbackPanics::default();
+                    for (write, value) in &merged {
+                        panics.run(|| write.installed(value));
+                    }
+                    panics.finish();
+                });
+            });
+            if installed {
+                for (write, _) in &merged {
+                    panics.run(|| write.settled());
+                }
+            }
+            panics.finish();
+            match outcome {
                 Ok(None) => return Ok(()),
                 Ok(Some(_)) => {}
                 Err(CoreError::Disposed) if seq.is_some() => {
-                    for &id in writes.keys() {
+                    for &id in writes.keys().chain(staged.keys()) {
                         self.scope.atom_snapshot(id)?;
                     }
                     self.scope.publish_atoms(&[], &reads, false)?;
@@ -337,7 +500,7 @@ impl SyncOptimisticLayer {
         };
         // Graph repair still runs during unwinding; a secondary subscriber/transform
         // panic must never replace the original failure or abort the process.
-        if std::thread::panicking() {
+        if thread::panicking() {
             drop(catch_unwind(AssertUnwindSafe(repair)));
         } else {
             repair();
@@ -353,6 +516,10 @@ impl SyncOptimisticLayer {
     ///
     /// An error, read-set conflict, or panic during staging discards all writes and
     /// reverts this layer. Other layers rebase over the latest committed values.
+    ///
+    /// Writes staged through [`SyncSettlement`] take part, and so do edits of transactional
+    /// collections. A direct [`SyncScope::set`] inside `stage` commits at once, along with what
+    /// effects write in response.
     pub fn settle_with(
         &mut self,
         stage: impl FnOnce(&mut SyncSettlement<'_>) -> Result<(), DraftError>,
@@ -364,8 +531,10 @@ impl SyncOptimisticLayer {
         let touched = core::mem::take(&mut self.touched);
         let rollback = DropGuard::new(&touched, |ids| self.rollback(ids));
         let mut draft = SyncDraft::new(&self.scope);
-        stage(&mut SyncSettlement { draft: &mut draft })?;
-        draft.finish(true, Some(self.seq), &touched)?;
+        let stages = SyncStages::of(&self.scope);
+        let (staged, writes) = stages.stage(|| stage(&mut SyncSettlement { draft: &mut draft }));
+        staged?;
+        draft.finish(true, Some(self.seq), &touched, &writes)?;
         let _ = DropGuard::dismiss(rollback);
         Ok(())
     }

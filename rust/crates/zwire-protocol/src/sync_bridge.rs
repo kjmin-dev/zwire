@@ -9,7 +9,7 @@ use core::cell::{Cell, RefCell};
 use core::mem::DropGuard;
 
 use zwire_core::internal::{
-    ScopeInstrumentation, alloc_token, delete_hydrated_key, find_atom_key, find_keyed_atom,
+    AnyVal, ScopeInstrumentation, alloc_token, delete_hydrated_key, find_atom_key, find_keyed_atom,
     get_committed_val, is_hydrating, register_instrumentation, remove_flush_hook, report_error,
     schedule_flush_hook, write_atom_base_raw,
 };
@@ -416,6 +416,7 @@ impl SyncBridgeOptions {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum PendingLocalPatch {
     Set(WireValue),
     Delete,
@@ -475,6 +476,34 @@ pub(crate) fn diff_object_into_pending(
         }
     }
     true
+}
+
+impl PendingLocalPatch {
+    /// Replaces the values to send with those in `current`.
+    #[cfg(feature = "sync")]
+    pub(crate) fn refresh(&mut self, current: WireValue) {
+        match self {
+            Self::Delete => {}
+            Self::Fields { fields, deletes } if let Some(object) = current.as_object() => {
+                let mut names = core::mem::take(deletes);
+                names.extend(core::mem::take(fields).into_keys());
+                for name in names {
+                    if let Some(value) = object.get(&name) {
+                        fields.insert(name, value.clone());
+                    } else {
+                        deletes.insert(name);
+                    }
+                }
+            }
+            Self::Set(_) | Self::Fields { .. } => *self = Self::Set(current),
+        }
+    }
+}
+
+/// The value to send for a write of `next`. It is a later one if an earlier observer has already
+/// written again, since that write is then observed first.
+pub(crate) fn latest_committed(sc: &Scope, id: NodeId, next: &AnyVal) -> AnyVal {
+    get_committed_val(sc, id).unwrap_or_else(|_| Rc::clone(next))
 }
 
 pub(crate) fn materialize_pending_patches(
@@ -817,7 +846,8 @@ pub fn create_sync_bridge<A: SyncAdapter>(
                     {
                         return;
                     }
-                    let Some(next_wire) = reg.encode(id, next_base) else {
+                    let next_base = latest_committed(&sc, id, next_base);
+                    let Some(next_wire) = reg.encode(id, &next_base) else {
                         return;
                     };
                     reg.clear_tombstone(&key);

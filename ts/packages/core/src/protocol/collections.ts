@@ -1,4 +1,4 @@
-import { TransactionHistory, remember } from './history.ts';
+import { TransactionHistory, isLocalChange, remember } from './history.ts';
 import {
   ScopeImpl,
   endBatch,
@@ -188,6 +188,30 @@ export function coalesceCollectionDeltas(
   return out;
 }
 
+export function materializeCollectionDeltas(
+  pending: Map<string, CollectionDelta[]>,
+  bindings: Map<string, CollectionBinding>,
+  txId: string,
+): CollectionPatch[] {
+  const patches: CollectionPatch[] = [];
+  for (const [collection, rawDeltas] of pending) {
+    const binding = bindings.get(collection);
+    for (const d of coalesceCollectionDeltas(rawDeltas, binding?.getId)) {
+      if (d.op === 'clear') {
+        patches.push({ collection, op: 'clear', origin: 'local', txId });
+      } else if (d.op === 'upsert') {
+        const item = binding?.encodeItem ? binding.encodeItem(d.item) : d.item;
+        patches.push({ collection, op: 'upsert', item, origin: 'local', txId });
+      } else {
+        const id = binding?.encodeId ? binding.encodeId(d.id) : d.id;
+        patches.push({ collection, op: 'delete', id, origin: 'local', txId });
+      }
+    }
+  }
+  pending.clear();
+  return patches;
+}
+
 export function applyCollectionPatchToBinding(
   binding: CollectionBinding,
   patch: CollectionPatch,
@@ -239,7 +263,6 @@ export function createCollectionSyncBridge(
 
   const pending = new Map<string, CollectionDelta[]>();
   const history = new TransactionHistory(opts.historySize);
-  let applyingRemote = false;
   let disposed = false;
 
   const reportPushError = (err: unknown, patches: readonly CollectionPatch[]): void => {
@@ -255,24 +278,7 @@ export function createCollectionSyncBridge(
     if (disposed || pending.size === 0) return;
     const txId = mkTxId();
     remember(history.sent, txId, history.limit);
-    const patches: CollectionPatch[] = [];
-    for (const [name, rawDeltas] of pending) {
-      const binding = bindings.get(name);
-      const coalesced = coalesceCollectionDeltas(rawDeltas, binding?.getId);
-      for (let i = 0; i < coalesced.length; i++) {
-        const d = coalesced[i]!;
-        if (d.op === 'clear') {
-          patches.push({ collection: name, op: 'clear', origin: 'local', txId });
-        } else if (d.op === 'upsert') {
-          const item = binding?.encodeItem ? binding.encodeItem(d.item) : d.item;
-          patches.push({ collection: name, op: 'upsert', item, origin: 'local', txId });
-        } else {
-          const id = binding?.encodeId ? binding.encodeId(d.id) : d.id;
-          patches.push({ collection: name, op: 'delete', id, origin: 'local', txId });
-        }
-      }
-    }
-    pending.clear();
+    const patches = materializeCollectionDeltas(pending, bindings, txId);
     if (patches.length === 0) return;
     let res: void | Promise<void>;
     if (opts.onPushError) {
@@ -296,7 +302,7 @@ export function createCollectionSyncBridge(
   for (const [name, binding] of bindings) {
     if (binding.collection.subscribeChanges) {
       const unsub = binding.collection.subscribeChanges((changes) => {
-        if (disposed || applyingRemote || sc._hydrating) return;
+        if (disposed || !isLocalChange(sc, history)) return;
         if (filter !== undefined && !filter(name)) return;
         let list = pending.get(name);
         if (!list) pending.set(name, (list = []));
@@ -318,8 +324,9 @@ export function createCollectionSyncBridge(
       for (const txId of new Set(fresh.map((p) => p.txId))) {
         remember(history.received, txId, history.limit);
       }
+      const prevOrigin = sc._origin;
       sc._batchDepth++;
-      applyingRemote = true;
+      sc._origin = history;
       try {
         for (let i = 0; i < fresh.length; i++) {
           const patch = fresh[i]!;
@@ -331,7 +338,7 @@ export function createCollectionSyncBridge(
         for (const p of fresh) history.received.delete(p.txId);
         throw err;
       } finally {
-        applyingRemote = false;
+        sc._origin = prevOrigin;
         endBatch(sc);
       }
     });

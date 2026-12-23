@@ -29,6 +29,22 @@ console.log(clientBalance.get()); // 1500
 
 `@zwire/core/protocol/transports` includes ready-to-use browser transports (such as WebSocket and BroadcastChannel adapters), and `@zwire/core/protocol/wasm` pairs with [`zwire-wasm`](/rust/wasm-bridge/) to connect a browser `ReactiveScope` directly to an in-browser Rust `WireScope` over WebAssembly.
 
+## Reconnects, restarts, and acknowledgements
+
+`createWireSession` (TS) and `WireSession` / `SyncWireSession` (Rust) resume from the last sequence number they applied. A number only has a meaning within one `ReplayLog`, so give the server a `sessionId` that lives and dies with its log. After a restart with a new log, returning clients then get a snapshot instead of a replay of unrelated frames.
+
+```ts
+const session = createWireSession(scope, adapter, {
+  role: 'server',
+  replayLog: new ReplayLog(256),
+  // New log, new identity. Share it between all sessions on this log, and persist both together if
+  // the log survives restarts.
+  sessionId: crypto.randomUUID(),
+});
+```
+
+An `ack` without patches commits exactly what `sendOptimistic` sent, unless a newer value for the same key arrived in the meantime. If the server stored something else, or if others write the same keys concurrently, pass the resulting values: `session.ack(txId, { patches })`. A transaction that you send yourself and only bind with `bindOptimistic(txId, layer)` always needs those patches (or a sequenced broadcast under the same `txId`): the session never saw what was sent, so a plain `ack` removes the layer and commits nothing. The [protocol specification](/protocol/specification/) lists the precise rules.
+
 ## Lossless 64-bit integers (`i64` / `u64`)
 
 JavaScript `Number` loses precision outside `±(2^53 - 1)` (`±9,007,199,254,740,991`). The `zwire` wire protocol defines deterministic rules shared by TypeScript (`BigInt`) and Rust (`i64`/`u64`):

@@ -12,6 +12,7 @@ import {
   F_MUTABLE,
   F_PENDING,
   F_QUEUED,
+  F_RETRY,
   F_UNWATCHED,
   F_WATCHING,
 } from './flags.ts';
@@ -70,7 +71,6 @@ export interface DraftStoreTarget<T = any> {
   _draftRead(base: 'committed' | 'effective'): T;
   _draftVersion(base: 'committed' | 'effective'): number;
   _draftCommit(next: T): void;
-  _draftSetKey?(prev: T, key: string | symbol, val: unknown): T;
   _applyFields?(fields?: Record<string, unknown>, deletes?: readonly string[]): void;
 }
 
@@ -80,6 +80,8 @@ export interface DraftInterceptor {
   readComputed<T>(comp: ComputedNode<T>): T;
   readStore<T>(store: DraftStoreTarget<T>): T;
   writeStore<T>(store: DraftStoreTarget<T>, next: T | ((prev: T) => T), raw?: boolean): void;
+  readKey(store: DraftStoreTarget, key: string | symbol): unknown;
+  writeKey(store: DraftStoreTarget, key: string | symbol, val: unknown, isDel?: boolean): void;
 }
 
 export interface ScopeInstrumentation {
@@ -104,7 +106,7 @@ export interface ScopeInstrumentation {
 type HookEntry = [WatchedHook[], UnwatchedHook[], CleanupFn[]];
 
 const F_ATOM_INIT = F_IS_ATOM | F_MUTABLE | F_HAS_VALUE;
-const F_CHECK_MASK = F_UNWATCHED | F_DIRTY | F_PENDING;
+const F_PULL_MASK = F_DIRTY | F_PENDING | F_ERROR;
 
 export const noop: () => void = (): void => {};
 export const NO_ERR: Record<string, never> = {};
@@ -195,7 +197,9 @@ export function linkSub(link: Link): void {
       for (let l = comp._deps; l !== undefined; l = l.n) {
         if (l.a === undefined && l.d._subs !== l) linkSub(l);
         if (l.d._version !== l.v) comp.flags |= F_DIRTY;
-        else if ((l.d.flags & (F_DIRTY | F_PENDING)) !== 0) comp.flags |= F_PENDING;
+        else if ((l.d.flags & (F_DIRTY | F_PENDING)) !== 0 && (l.d.flags & F_RETRY) === 0) {
+          comp.flags |= F_PENDING;
+        }
       }
     }
   } catch (err) {
@@ -266,16 +270,16 @@ export function propagate(_source: DepNode, e: Link, scope: ScopeImpl): void {
 
     const comp = sub as ComputedNode<any>;
     let child: Link | undefined;
-    if ((f & (F_DIRTY | F_PENDING | F_ERROR)) === 0) {
+    if ((f & (F_DIRTY | F_PENDING | F_RETRY)) === 0) {
       sub.flags = f | F_DIRTY;
       if (errStamp !== 0) comp._m = errStamp;
       child = comp._subs;
     } else {
-      if ((f & F_ERROR) !== 0 && errStamp === 0) errStamp = ++scope._c;
+      if ((f & F_RETRY) !== 0 && errStamp === 0) errStamp = ++scope._c;
       const clean = (f & (F_DIRTY | F_PENDING)) === 0 || (errStamp !== 0 && comp._m !== errStamp);
       if (errStamp !== 0) comp._m = errStamp;
       if (clean || (f & F_PENDING) !== 0) {
-        sub.flags = (f & ~(F_PENDING | F_ERROR)) | F_DIRTY;
+        sub.flags = (f & ~(F_PENDING | F_RETRY)) | F_DIRTY;
       }
       if (clean) child = comp._subs;
     }
@@ -287,7 +291,7 @@ export function propagate(_source: DepNode, e: Link, scope: ScopeImpl): void {
       const csub = cur.s;
       const cf = csub.flags;
 
-      if ((cf & (F_IS_EFFECT | F_DIRTY | F_PENDING | F_ERROR)) === 0) {
+      if ((cf & (F_IS_EFFECT | F_DIRTY | F_PENDING | F_RETRY)) === 0) {
         csub.flags = cf | F_PENDING;
         const ccomp = csub as ComputedNode<any>;
         if (errStamp !== 0) ccomp._m = errStamp;
@@ -311,12 +315,12 @@ export function propagate(_source: DepNode, e: Link, scope: ScopeImpl): void {
           else scope._qh = eff;
           scope._qt = eff;
         }
-      } else if (errStamp !== 0 || (cf & F_ERROR) !== 0) {
+      } else if (errStamp !== 0 || (cf & F_RETRY) !== 0) {
         const ccomp = csub as ComputedNode<any>;
         if (errStamp === 0) errStamp = ++scope._c;
         if (ccomp._m !== errStamp) {
           ccomp._m = errStamp;
-          csub.flags = (cf & ~(F_PENDING | F_ERROR)) | ((cf & F_DIRTY) !== 0 ? F_DIRTY : F_PENDING);
+          csub.flags = (cf & ~(F_PENDING | F_RETRY)) | ((cf & F_DIRTY) !== 0 ? F_DIRTY : F_PENDING);
           const nextChild = ccomp._subs;
           if (nextChild !== undefined) {
             if (cur.b !== undefined) {
@@ -374,7 +378,7 @@ function _drain(scope: ScopeImpl): number {
       const link = eff._d;
       const tgt = link.d;
       const tf = tgt.flags;
-      if ((tf & (F_DIRTY | F_PENDING)) !== 0) (tgt as ComputedNode<any>)._pull(tf, scope);
+      if ((tf & F_PULL_MASK) !== 0) (tgt as ComputedNode<any>)._pull(tf, scope);
       if ((eff.flags & F_DISPOSED) === 0 && link.v !== tgt._version) {
         link.v = tgt._version;
         count++;
@@ -393,7 +397,7 @@ function _flushFast(scope: ScopeImpl): number {
       const link = eff._d;
       const tgt = link.d;
       const tf = tgt.flags;
-      if ((tf & (F_DIRTY | F_PENDING)) !== 0) (tgt as ComputedNode<any>)._pull(tf, scope);
+      if ((tf & F_PULL_MASK) !== 0) (tgt as ComputedNode<any>)._pull(tf, scope);
       if ((eff.flags & F_DISPOSED) === 0 && link.v !== tgt._version) {
         link.v = tgt._version;
         count = 1;
@@ -410,11 +414,9 @@ export function safeOnError(
   scope: ScopeImpl,
   err: unknown,
   source: 'compute' | 'effect' | 'flushHook',
-  fromUpdate?: boolean,
 ): void {
   const onError = scope._inst?.onError;
-  if (onError === undefined) return;
-  if (fromUpdate && scope._batchDepth > 0) scope._lastComputeErr = err;
+  if (onError === undefined || isNotReady(err)) return;
   try {
     onError(err, source);
   } catch {
@@ -424,10 +426,9 @@ export function safeOnError(
 
 function reportDrainErr(scope: ScopeImpl, err: unknown): void {
   const isHook = scope._lastHookErr === err;
-  if (isHook) scope._lastHookErr = NO_ERR;
-  const wasComp = scope._lastComputeErr === err;
-  if (wasComp) scope._lastComputeErr = NO_ERR;
-  if (!wasComp && !isNotReady(err)) safeOnError(scope, err, isHook ? 'flushHook' : 'effect');
+  // Computeds report their own failures, before the error reaches a subscriber.
+  if (scope._lastComputeErr !== err) safeOnError(scope, err, isHook ? 'flushHook' : 'effect');
+  scope._lastComputeErr = scope._lastHookErr = NO_ERR;
 }
 
 function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
@@ -447,6 +448,7 @@ function flushScopeNow(scope: ScopeImpl): void {
   scope._batchDepth++;
   const prevSub = scope._sub;
   scope._sub = undefined;
+  scope._lastComputeErr = NO_ERR;
   let count = 0;
   try {
     count = _flushFast(scope);
@@ -454,7 +456,6 @@ function flushScopeNow(scope: ScopeImpl): void {
     count += _drainErr(scope, err);
     throw err;
   } finally {
-    if (scope._batchDepth === 1) scope._lastComputeErr = scope._lastHookErr = NO_ERR;
     scope._sub = prevSub;
     scope._batchDepth--;
     const inst = scope._inst;
@@ -602,6 +603,17 @@ function finishSub(
   return unsub;
 }
 
+// Not a runUntracked() closure: that would cost every subscribe a heap context.
+function pullUntracked(sc: ScopeImpl, node: ComputedNode<any>): void {
+  const prev = sc._sub;
+  sc._sub = undefined;
+  try {
+    node._pull(node.flags, sc);
+  } finally {
+    sc._sub = prev;
+  }
+}
+
 export function subscribeDep<T>(
   sc: ScopeImpl,
   target: DepNode,
@@ -610,35 +622,12 @@ export function subscribeDep<T>(
 ): Unsubscribe {
   if (sc._batchDepth < 0) return noop;
 
-  const tf = target.flags;
-  if ((tf & F_IS_ATOM) !== 0) {
-    const hasHooks = (tf & F_HAS_HOOKS) !== 0;
-    const eff: EffectNode = {
-      _scope: sc,
-      flags: F_IS_EFFECT,
-      _f: hasHooks ? noop : listener,
-      _d: undefined as unknown as Link,
-      _q: undefined,
-      _ep: undefined,
-      _en: undefined,
-    };
-    const link = mkLink(target, eff, target._version);
-    eff._d = link;
-    linkSub(link);
-    if (hasHooks) {
-      link.v = target._version;
-      eff._f = listener;
-      if (sc._disposed) {
-        eff.flags |= F_DISPOSED;
-        unlinkSub(link);
-        return noop;
-      }
+  if ((target.flags & (F_PULL_MASK | F_UNWATCHED)) !== 0) {
+    // Nothing links a failed subscribe to the graph, so each attempt re-runs the failed chain.
+    for (let n: any = target; n !== undefined && (n.flags & F_ERROR) !== 0; n = n._u?.d) {
+      n.flags |= F_DIRTY | F_RETRY;
     }
-    return finishSub(sc, eff, link, registerOwner);
-  }
-
-  if ((tf & F_CHECK_MASK) !== 0) {
-    runUntracked(sc, () => (target as ComputedNode<T>)._pull(target.flags, sc));
+    pullUntracked(sc, target as ComputedNode<T>);
   }
 
   const eff: EffectNode = {
@@ -655,23 +644,19 @@ export function subscribeDep<T>(
   linkSub(link);
 
   try {
-    if ((target.flags & (F_DIRTY | F_PENDING)) !== 0) {
-      runUntracked(sc, () => (target as ComputedNode<T>)._pull(target.flags, sc));
-    }
-    link.v = target._version;
-    eff._f = listener;
+    if ((target.flags & F_PULL_MASK) !== 0) pullUntracked(sc, target as ComputedNode<T>);
   } catch (err) {
     eff.flags |= F_DISPOSED;
     unlinkSub(link, true);
     throw err;
   }
+  link.v = target._version;
+  eff._f = listener;
 
-  if (sc._disposed) {
-    eff.flags |= F_DISPOSED;
-    unlinkSub(link);
-    return noop;
-  }
-  return finishSub(sc, eff, link, registerOwner);
+  const stop = finishSub(sc, eff, link, registerOwner);
+  if (!sc._disposed) return stop;
+  stop();
+  return noop;
 }
 
 export abstract class BaseNode<T = any> {
@@ -812,6 +797,7 @@ export class ScopeImpl implements ReactiveScope {
   declare _disposed: boolean;
   declare _batchDepth: number;
   declare _c: number;
+  declare _ep: number;
   declare _stk: Link[];
   declare _sub: ComputedNode<any> | undefined;
   declare _qh: EffectNode | undefined;
@@ -824,7 +810,13 @@ export class ScopeImpl implements ReactiveScope {
   declare _keyed: KeyedSignals | undefined;
   declare _hydrated: Map<string, unknown> | undefined;
   declare _tombstones: Set<string> | undefined;
-  declare _hydrating: boolean | undefined;
+  /**
+   * Who makes the current writes: a sync session or bridge, or `true` while hydrating, which no
+   * session may send. Undefined for local writes.
+   */
+  declare _origin: object | true | undefined;
+  /** `_origin` at the commit of the collection change being delivered, if any. */
+  declare _changeOrigin?: object | true | undefined;
   declare _hasExt: boolean;
   declare _inst: ScopeInstrumentation | undefined;
   declare _sched: ((flush: () => void) => void) | undefined;
@@ -840,6 +832,7 @@ export class ScopeImpl implements ReactiveScope {
     this._disposed = false;
     this._batchDepth = isSsr ? -(1 << 29) : 0;
     this._c = 0;
+    this._ep = 0;
     this._stk = [];
     this._sub = undefined;
     this._qh = undefined;
@@ -852,7 +845,7 @@ export class ScopeImpl implements ReactiveScope {
     this._keyed = undefined;
     this._hydrated = undefined;
     this._tombstones = undefined;
-    this._hydrating = undefined;
+    this._origin = undefined;
     this._hasExt = false;
     this._inst = undefined;
     const sched = options?.scheduler;
@@ -1017,20 +1010,16 @@ export function subscribe<T>(
 ): Unsubscribe {
   const ownerScope = scope as ScopeImpl | undefined;
   if (ownerScope !== undefined && ownerScope._batchDepth < 0) return noop;
-  const fallback = ownerScope ?? _defaultScope;
-  let source: ScopeImpl;
+  const source = resolveDepNode(sig)?._scope ?? ownerScope ?? _defaultScope;
+  if (source._batchDepth < 0) return noop;
+  const registerSourceOwner = ownerScope === undefined || source === ownerScope;
   let stop: Unsubscribe;
   if (sig instanceof BaseNode) {
-    source = (sig as DepNode)._scope;
-    const registerSourceOwner = ownerScope === undefined || source === ownerScope;
     stop = subscribeDep(source, sig as DepNode, listener, registerSourceOwner);
   } else if (typeof (sig as { subscribe?: unknown }).subscribe === 'function') {
-    const dep = resolveDepNode(sig);
-    source = dep !== undefined ? dep._scope : fallback;
-    if (source._batchDepth < 0) return noop;
     let ready = false;
     const prevSrcOwner = source._owner;
-    if (ownerScope !== undefined && source !== ownerScope) source._owner = undefined;
+    if (!registerSourceOwner) source._owner = undefined;
     try {
       stop = (sig as unknown as { subscribe(l: Subscriber<T>): Unsubscribe }).subscribe((v) => {
         if (ready) listener(v);
@@ -1040,13 +1029,9 @@ export function subscribe<T>(
       source._owner = prevSrcOwner;
     }
   } else {
-    const dep = resolveDepNode(sig);
-    source = dep !== undefined ? dep._scope : fallback;
-    if (source._batchDepth < 0) return noop;
     if (_makeFallbackComputed === undefined) {
       throw new Error('subscribe() requires computed() for get-only signals');
     }
-    const registerSourceOwner = ownerScope === undefined || source === ownerScope;
     stop = subscribeDep(
       source,
       _makeFallbackComputed(source, () => sig.get()),
@@ -1054,7 +1039,7 @@ export function subscribe<T>(
       registerSourceOwner,
     );
   }
-  if (ownerScope === undefined || source === ownerScope || stop === noop) return stop;
+  if (registerSourceOwner || stop === noop) return stop;
   // An explicitly owned cross-scope subscription ends with either graph or ownerScope's owner.
   if (ownerScope._disposed) {
     stop();

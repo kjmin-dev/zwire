@@ -1312,7 +1312,11 @@ async function testM2Ergonomics(): Promise<void> {
     },
     { scope, retry: { count: 3, delayMs: 5 } },
   );
-  await new Promise((r) => setTimeout(r, 40));
+  // Poll instead of one fixed sleep: a busy machine can delay the two retry timers for longer.
+  for (const end = Date.now() + 5000; retryRes.state.get().status !== 'ready';) {
+    assert.ok(Date.now() < end, `retry did not recover after ${tries} attempts`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
   assert.equal(tries, 3);
   assert.deepEqual(retryRes.state.get(), { status: 'ready', value: 'recovered' });
   retryRes.dispose();

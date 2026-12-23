@@ -25,9 +25,9 @@ use zwire_collections::{AcceptAll, ItemFilter, KeyedCollection, TopKViewId};
 use zwire_core::{SyncAtom, SyncCleanupFn, SyncComputed, SyncScope, SyncSignal, WeakSyncScope};
 
 use crate::CollectionChange;
+use crate::change_feed::{Changes, Source, SyncChangeFeed};
+use crate::sync_reactive_collection::{SharedChanges, expand_shared};
 use crate::sync_top_k::{DirtyView, TopKView};
-
-type SyncPureChangeListener<T, K> = (u64, Arc<dyn Fn(&[CollectionChange<T, K>]) + Send + Sync>);
 
 type ArcIdFn<T, K> = Box<dyn Fn(&Arc<T>) -> K + Send + Sync>;
 type ArcSkFn<T, S> = Box<dyn Fn(&Arc<T>) -> S + Send + Sync>;
@@ -45,7 +45,6 @@ where
     views: Vec<Arc<TopKView<T>>>,
     cached_top_k: BTreeMap<usize, SyncAtom<Vec<T>>>,
     revision: Option<SyncAtom<u64>>,
-    change_listeners: Vec<SyncPureChangeListener<T, K>>,
 }
 
 struct SyncPureInner<T, K, S>
@@ -56,6 +55,7 @@ where
 {
     scope: WeakSyncScope,
     state: RwLock<SyncPureState<T, K, S>>,
+    feed: Arc<SyncChangeFeed<CollectionChange<T, K>, SharedChanges<T, K>>>,
 }
 
 impl<T, K, S> SyncPureInner<T, K, S>
@@ -179,8 +179,8 @@ where
                     views: Vec::new(),
                     cached_top_k: BTreeMap::new(),
                     revision: None,
-                    change_listeners: Vec::new(),
                 }),
+                feed: SyncChangeFeed::new(),
             }),
             _marker: PhantomData,
         }
@@ -315,52 +315,15 @@ where
     }
 
     /// Subscribes to local row mutations (`Upsert`, `Delete`, `Clear`) invoked outside locks.
+    ///
+    /// Every listener sees changes in commit order, across threads as well: a change committed
+    /// while another one is being delivered is queued behind it, and the thread that is already
+    /// delivering passes it on. A panicking listener does not stop the others.
     pub fn subscribe_changes(
         &self,
         listener: impl Fn(&[CollectionChange<T, K>]) + Send + Sync + 'static,
     ) -> SyncCleanupFn {
-        let token = self.scope.extension_token();
-        self.inner
-            .state
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .change_listeners
-            .push((token, Arc::new(listener)));
-        let weak = Arc::downgrade(&self.inner);
-        Box::new(move || {
-            if let Some(inner) = weak.upgrade() {
-                inner
-                    .state
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .change_listeners
-                    .retain(|(id, _)| *id != token);
-            }
-        })
-    }
-
-    fn emit_changes(&self, changes: &[CollectionChange<T, K>]) {
-        if changes.is_empty() {
-            return;
-        }
-        let listeners: Vec<_> = {
-            let state = self
-                .inner
-                .state
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            if state.change_listeners.is_empty() {
-                return;
-            }
-            state
-                .change_listeners
-                .iter()
-                .map(|(_, cb)| Arc::clone(cb))
-                .collect()
-        };
-        for cb in listeners {
-            cb(changes);
-        }
+        self.inner.feed.subscribe(&self.scope, listener)
     }
 
     /// Reactive sorted window signal `[offset, offset + limit)`.
@@ -475,22 +438,14 @@ where
 
     /// Inserts or replaces an item and incrementally updates any affected watched Top-K signals.
     pub fn upsert(&self, item: T) {
-        let arc = Arc::new(item);
-        let item_for_change = Arc::clone(&arc);
-        self.mutate(|index| {
-            index.upsert(arc);
-            Some(())
+        let row = Arc::new(item);
+        let displaced = self.mutate(|index, changes| {
+            if let Some(changes) = changes {
+                changes.push(CollectionChange::Upsert(Arc::clone(&row)));
+            }
+            Some(index.replace(row))
         });
-        if !self
-            .inner
-            .state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .change_listeners
-            .is_empty()
-        {
-            self.emit_changes(&[CollectionChange::Upsert((*item_for_change).clone())]);
-        }
+        drop(displaced);
     }
 
     /// Inserts or replaces a batch of items and updates any affected watched Top-K signals.
@@ -502,26 +457,19 @@ where
         if batch.is_empty() {
             return;
         }
-        let track = !self
-            .inner
-            .state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .change_listeners
-            .is_empty();
-        let changes = track.then(|| {
-            batch
-                .iter()
-                .map(|a| CollectionChange::Upsert((**a).clone()))
-                .collect::<Vec<_>>()
+        let displaced = self.mutate(|index, changes| {
+            if let Some(changes) = changes {
+                *changes = Changes::Many(
+                    batch
+                        .iter()
+                        .cloned()
+                        .map(CollectionChange::Upsert)
+                        .collect(),
+                );
+            }
+            Some(index.replace_many(batch))
         });
-        self.mutate(|index| {
-            index.upsert_many(batch);
-            Some(())
-        });
-        if let Some(c) = changes {
-            self.emit_changes(&c);
-        }
+        drop(displaced);
     }
 
     /// Updates a detached snapshot and migrates changed keys. Returns `false` if the
@@ -531,72 +479,48 @@ where
             return false;
         };
         let next = Arc::new(f(&original));
-        let next_id = (self.id)(&next);
-        let next_for_change = Arc::clone(&next);
-        let updated = self
-            .mutate(|index| {
-                if !index.get(id).is_some_and(|cur| Arc::ptr_eq(cur, &original)) {
-                    return None;
-                }
-                // The displaced row is returned so its payload drops after the lock is released.
-                let displaced = if &next_id == id {
-                    None
-                } else {
-                    index.delete(id)
-                };
-                index.upsert(next);
-                Some(displaced)
-            })
-            .is_some();
-        if updated
-            && !self
-                .inner
-                .state
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .change_listeners
-                .is_empty()
-        {
-            let mut changes = Vec::new();
-            if &next_id != id {
-                changes.push(CollectionChange::Delete(id.clone()));
+        let migrates = (self.id)(&next) != *id;
+        // Rows that leave the index, or never enter it, are dropped after the lock is released.
+        let row = Arc::clone(&next);
+        let displaced = self.mutate(|index, changes| {
+            if !index.get(id).is_some_and(|cur| Arc::ptr_eq(cur, &original)) {
+                return None;
             }
-            changes.push(CollectionChange::Upsert((*next_for_change).clone()));
-            self.emit_changes(&changes);
-        }
-        updated
+            if let Some(changes) = changes {
+                if migrates {
+                    changes.push(CollectionChange::Delete(id.clone()));
+                }
+                changes.push(CollectionChange::Upsert(Arc::clone(&next)));
+            }
+            let migrated = if migrates { index.delete(id) } else { None };
+            Some((migrated, index.replace(row)))
+        });
+        displaced.is_some()
     }
 
     /// Deletes an item by key, returning the removed `Arc<T>` payload if present.
     pub fn delete(&self, id: &K) -> Option<Arc<T>> {
-        let removed = self.mutate(|index| index.delete(id))?;
-        if !self
-            .inner
-            .state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .change_listeners
-            .is_empty()
-        {
-            self.emit_changes(&[CollectionChange::Delete(id.clone())]);
-        }
-        Some(removed)
+        self.mutate(|index, changes| {
+            let removed = index.delete(id)?;
+            if let Some(changes) = changes {
+                changes.push(CollectionChange::Delete(id.clone()));
+            }
+            Some(removed)
+        })
     }
 
     /// Removes all items from the collection.
     pub fn clear(&self) {
-        let changed = self
-            .mutate(|index| {
-                if index.is_empty() {
-                    return None;
-                }
-                index.clear();
-                Some(())
-            })
-            .is_some();
-        if changed {
-            self.emit_changes(&[CollectionChange::Clear]);
-        }
+        let removed = self.mutate(|index, changes| {
+            if index.is_empty() {
+                return None;
+            }
+            if let Some(changes) = changes {
+                changes.push(CollectionChange::Clear);
+            }
+            Some(index.take_all())
+        });
+        drop(removed);
     }
 
     /// Creates (or returns a cached live) first-class reactive [`SyncSignal<Vec<T>>`] tracking
@@ -729,28 +653,40 @@ where
             .retain(|_, atom| !dead_ids.contains(&atom.id()));
     }
 
-    /// Applies `mutate` under the index write lock. When it reports a change (`Some`), publishes
-    /// every affected watched view after the lock is released.
+    /// Applies `mutate` under the index write lock. When it reports a change (`Some`), queues the
+    /// row changes under the same lock, then publishes every affected watched view and delivers
+    /// the queue after the lock is released.
+    ///
+    /// `mutate` records row changes only if it is given a buffer, and returns every row it
+    /// removes so that the caller drops them unlocked.
     fn mutate<R>(
         &self,
-        mutate: impl FnOnce(&mut SyncPureIndex<T, K, S>) -> Option<R>,
+        mutate: impl FnOnce(&mut SyncPureIndex<T, K, S>, Option<&mut SharedChanges<T, K>>) -> Option<R>,
     ) -> Option<R> {
+        let feed = &self.inner.feed;
         let (out, dirty, rev_update) = {
             let mut state = self
                 .inner
                 .state
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            let out = mutate(&mut state.index)?;
+            let mut changes = feed.is_active().then(Changes::default);
+            let out = mutate(&mut state.index, changes.as_mut())?;
+            if let Some(changes) = changes {
+                feed.push(Source::current(), changes);
+            }
             let rev_update = state.revision.map(|atom| (atom, state.index.version()));
             (out, collect_dirty_watched(&mut state), rev_update)
         };
-        for (view, version, rows) in dirty {
-            view.publish(&self.scope, version, rows, false);
-        }
-        if let Some((atom, ver)) = rev_update {
-            self.scope.set(atom, ver);
-        }
+        let publish = || {
+            for (view, version, rows) in dirty {
+                view.publish(&self.scope, version, rows, false);
+            }
+            if let Some((atom, ver)) = rev_update {
+                self.scope.set(atom, ver);
+            }
+        };
+        feed.deliver_after(publish, expand_shared);
         Some(out)
     }
 }
@@ -766,6 +702,10 @@ where
     SkFn: Fn(&T) -> S + Send + Sync + 'static,
     Flt: ItemFilter<T> + Send + Sync + 'static,
 {
+    fn tracks_origin(&self) -> bool {
+        true
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,
@@ -800,22 +740,26 @@ where
         listener: Arc<dyn Fn(&[zwire_protocol::CollectionWireDelta]) + Send + Sync>,
     ) -> SyncCleanupFn {
         let get_id = Arc::clone(&self.id);
-        Self::subscribe_changes(self, move |changes| {
-            let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
-                .iter()
-                .map(|c| match c {
-                    CollectionChange::Upsert(item) => zwire_protocol::CollectionWireDelta::Upsert {
-                        id: get_id(item).to_wire(),
-                        item: item.to_wire(),
-                    },
-                    CollectionChange::Delete(id) => {
-                        zwire_protocol::CollectionWireDelta::Delete(id.to_wire())
-                    }
-                    CollectionChange::Clear => zwire_protocol::CollectionWireDelta::Clear,
-                })
-                .collect();
-            listener(&wire_deltas);
-        })
+        self.inner
+            .feed
+            .subscribe(&self.scope, move |changes: &[CollectionChange<T, K>]| {
+                let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
+                    .iter()
+                    .map(|c| match c {
+                        CollectionChange::Upsert(item) => {
+                            zwire_protocol::CollectionWireDelta::Upsert {
+                                id: get_id(item).to_wire(),
+                                item: item.to_wire(),
+                            }
+                        }
+                        CollectionChange::Delete(id) => {
+                            zwire_protocol::CollectionWireDelta::Delete(id.to_wire())
+                        }
+                        CollectionChange::Clear => zwire_protocol::CollectionWireDelta::Clear,
+                    })
+                    .collect();
+                listener(&wire_deltas);
+            })
     }
 
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {

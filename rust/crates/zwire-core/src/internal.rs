@@ -4,11 +4,22 @@
 //! `zwire-core` solely through these 5 zero-cost extension slots without creating circular
 //! dependencies.
 
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::cell::RefCell;
+use core::mem::DropGuard;
 
+#[cfg(feature = "sync")]
+pub use crate::callbacks::{
+    callback_depth, change_writer, run_callback, run_delivery, sync_change_origin,
+    with_sync_change_origin,
+};
+#[cfg(feature = "sync")]
+pub use crate::outbox::SyncOutbox;
+pub use crate::panics::CallbackPanics;
 use crate::scope::{Scope, ScopeInner};
 use crate::types::{
     Computed, CoreError, ErrorSource, HookGuard, NodeId, TypedEqFn, UnwatchedCallback,
@@ -265,6 +276,67 @@ pub fn push_write_capture(scope: &Scope, token: u64, capture: WriteCaptureFn) {
 /// Pops a write-capture interceptor by token.
 pub fn pop_write_capture(scope: &Scope, token: u64) {
     scope.pop_write_capture_impl(token);
+}
+
+/// Returns `true` while an atomic write that can still roll back is capturing writes.
+pub fn is_capturing_writes(scope: &Scope) -> bool {
+    scope.is_capturing_writes_impl()
+}
+
+/// Bridge that the changes made right now come from, or 0 for local ones.
+pub fn change_origin(scope: &Scope) -> usize {
+    scope.change_origin_impl()
+}
+
+/// Replaces [`change_origin`] and returns the previous one, which the caller must restore.
+pub fn set_change_origin(scope: &Scope, origin: usize) -> usize {
+    scope.set_change_origin_impl(origin)
+}
+
+/// Attributes the changes and change subscriptions made by `f` to the bridge `origin`.
+///
+/// A collection does not report a bridge's own patches back to it. `origin` is any nonzero
+/// number no other live bridge uses, such as the address of an allocation the bridge owns.
+///
+/// Runs as a batch, so that effects run afterwards: what they write is a local change.
+pub fn with_change_origin<R>(scope: &Scope, origin: usize, f: impl FnOnce() -> R) -> R {
+    scope.batch(|| {
+        let _restore = DropGuard::new(set_change_origin(scope, origin), |previous| {
+            set_change_origin(scope, previous);
+        });
+        f()
+    })
+}
+
+/// Commits a value staged by a draft, given a callback that writes the atom's committed base.
+pub type DraftCommitFn = Rc<dyn Fn(&Scope, &AnyVal, &dyn Fn(AnyVal))>;
+
+#[derive(Default)]
+struct DraftCommits(RefCell<BTreeMap<NodeId, DraftCommitFn>>);
+
+/// Makes drafts commit their staged value of `id` through `commit` instead of replacing the
+/// committed value, so an atom that stands for many rows can merge only the staged ones.
+pub fn set_draft_commit(scope: &Scope, id: NodeId, commit: DraftCommitFn) {
+    let commits = get_or_init_scope_ext(scope, DraftCommits::default);
+    let mut map = commits.0.borrow_mut();
+    let dead: Vec<_> = map
+        .extract_if(.., |id, _| !is_node_alive(scope, *id))
+        .collect();
+    let previous = map.insert(id, commit);
+    drop(map);
+    drop((dead, previous));
+}
+
+/// Writes a value staged by a draft to the committed base of `id`.
+pub fn commit_draft_write(scope: &Scope, id: NodeId, staged: AnyVal) {
+    let commits = get_or_init_scope_ext(scope, DraftCommits::default);
+    let commit = commits.0.borrow().get(&id).map(Rc::clone);
+    match commit {
+        Some(commit) => commit(scope, &staged, &|next| {
+            write_atom_base_raw(scope, id, next);
+        }),
+        None => write_atom_base_raw(scope, id, staged),
+    }
 }
 
 /// Returns `true` if there is an outer write capture or instrumentation `on_write` listener behind

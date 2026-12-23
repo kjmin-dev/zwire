@@ -16,6 +16,8 @@ use zwire_core::internal::{
 };
 use zwire_core::{Atom, CleanupFn, Computed, NodeId, Scope, WeakScope};
 
+use crate::change_feed::{ChangeFeed, Changes};
+
 /// Row-level change emitted by [`ReactiveCollection::subscribe_changes`],
 /// [`crate::SyncReactiveCollection::subscribe_changes`], and
 /// [`crate::TransactionalCollection::subscribe_changes`].
@@ -41,8 +43,6 @@ impl Drop for FlushTokenGuard {
         }
     }
 }
-
-type ChangeListener<T, K> = (u64, Rc<dyn Fn(&[CollectionChange<T, K>])>);
 
 struct WatchedTopK {
     view_id: TopKViewId,
@@ -102,7 +102,7 @@ where
     cached_top_k: Rc<RefCell<BTreeMap<usize, Computed<Vec<T>>>>>,
     query_revision: Rc<Cell<Option<Atom<u64>>>>,
     key_revisions: Rc<RefCell<BTreeMap<K, Atom<u64>>>>,
-    change_listeners: Rc<RefCell<Vec<ChangeListener<T, K>>>>,
+    feed: Rc<ChangeFeed<CollectionChange<T, K>>>,
     flush_guard: Rc<FlushTokenGuard>,
     flush_scheduled: Rc<Cell<bool>>,
 }
@@ -125,7 +125,7 @@ where
             cached_top_k: Rc::clone(&self.cached_top_k),
             query_revision: Rc::clone(&self.query_revision),
             key_revisions: Rc::clone(&self.key_revisions),
-            change_listeners: Rc::clone(&self.change_listeners),
+            feed: Rc::clone(&self.feed),
             flush_guard: Rc::clone(&self.flush_guard),
             flush_scheduled: Rc::clone(&self.flush_scheduled),
         }
@@ -201,7 +201,7 @@ where
             cached_top_k: Rc::new(RefCell::new(BTreeMap::new())),
             query_revision: Rc::new(Cell::new(None)),
             key_revisions: Rc::new(RefCell::new(BTreeMap::new())),
-            change_listeners: Rc::new(RefCell::new(Vec::new())),
+            feed: ChangeFeed::new(scope),
             flush_guard: Rc::new(FlushTokenGuard {
                 scope: scope.downgrade(),
                 token: flush_token,
@@ -213,42 +213,21 @@ where
     /// Subscribes to committed row-level mutations (`Upsert`, `Delete`, `Clear`).
     ///
     /// Listeners run strictly outside internal `RefCell` borrows.
+    ///
+    /// Every listener sees changes in commit order: a write made while a change is being
+    /// delivered is queued behind it. A panicking listener does not stop the others.
     pub fn subscribe_changes(
         &self,
         listener: impl Fn(&[CollectionChange<T, K>]) + 'static,
     ) -> CleanupFn {
-        let token = alloc_token(&self.scope);
-        self.change_listeners
-            .borrow_mut()
-            .push((token, Rc::new(listener)));
-        let listeners = Rc::downgrade(&self.change_listeners);
-        Box::new(move || {
-            if let Some(list) = listeners.upgrade() {
-                list.borrow_mut().retain(|(id, _)| *id != token);
-            }
-        })
+        self.feed.subscribe(&self.scope, listener)
     }
 
-    fn emit_changes(&self, changes: &[CollectionChange<T, K>]) {
-        if changes.is_empty() || self.change_listeners.borrow().is_empty() {
+    fn push_row_deltas(&self, deltas: &[RowDelta<T, K>]) {
+        if deltas.is_empty() || !self.feed.is_active() {
             return;
         }
-        let snapshot: Vec<Rc<dyn Fn(&[CollectionChange<T, K>])>> = self
-            .change_listeners
-            .borrow()
-            .iter()
-            .map(|(_, cb)| Rc::clone(cb))
-            .collect();
-        for cb in snapshot {
-            cb(changes);
-        }
-    }
-
-    fn emit_row_deltas(&self, deltas: &[RowDelta<T, K>]) {
-        if deltas.is_empty() || self.change_listeners.borrow().is_empty() {
-            return;
-        }
-        let mut changes = Vec::with_capacity(deltas.len());
+        let mut changes = Changes::default();
         for d in deltas {
             match (&d.old, &d.new) {
                 (Some(old), Some(new)) if old.id != new.id => {
@@ -264,7 +243,7 @@ where
                 (None, None) => {}
             }
         }
-        self.emit_changes(&changes);
+        self.feed.push(changes);
     }
 
     /// Total number of stored items.
@@ -551,10 +530,9 @@ where
                 .iter()
                 .position(|v| v.signal_id == target)
                 .map(|idx| fviews.swap_remove(idx))
-                .is_some()
         };
         let disposed = self.scope.dispose(sig);
-        removed_view.is_some() || removed_filtered || disposed
+        removed_view.is_some() || removed_filtered.is_some() || disposed
     }
 
     fn prune_disposed_views(&self) {
@@ -574,9 +552,12 @@ where
                 .borrow_mut()
                 .retain(|_, sig| is_node_alive(&self.scope, sig.id()));
         }
-        self.filtered_views
+        let dead_filtered: Vec<_> = self
+            .filtered_views
             .borrow_mut()
-            .retain(|v| is_node_alive(&self.scope, v.signal_id));
+            .extract_if(.., |v| !is_node_alive(&self.scope, v.signal_id))
+            .collect();
+        drop(dead_filtered);
     }
 
     fn build_top_k_signal(&self, view_id: TopKViewId, initial: Vec<T>) -> Computed<Vec<T>> {
@@ -644,7 +625,27 @@ where
     fn needs_delta(&self) -> bool {
         !self.filtered_views.borrow().is_empty()
             || !self.key_revisions.borrow().is_empty()
-            || !self.change_listeners.borrow().is_empty()
+            || self.feed.is_active()
+    }
+
+    fn publish_put(&self, delta: Option<&RowDelta<T, K>>, rebuilt: bool) {
+        if let Some(delta) = delta {
+            let deltas = core::slice::from_ref(delta);
+            self.push_row_deltas(deltas);
+            self.feed.deliver_after(|| {
+                if rebuilt {
+                    self.mark_all_filtered_dirty();
+                } else {
+                    self.mark_filtered_delta(delta);
+                }
+                self.notify_views_delta(deltas);
+            });
+        } else if self.needs_delta() {
+            self.mark_all_filtered_dirty();
+            self.notify_views_all();
+        } else {
+            self.notify_views_no_key_deltas();
+        }
     }
 
     /// Returns false if a reentrant policy callback changed the index during this edit.
@@ -654,20 +655,7 @@ where
         let Some((delta, rebuilt)) = self.inner.put(item, None, version, need_delta) else {
             return false;
         };
-        if let Some(delta) = &delta {
-            if rebuilt {
-                self.mark_all_filtered_dirty();
-            } else {
-                self.mark_filtered_delta(delta);
-            }
-            self.notify_views_delta(core::slice::from_ref(delta));
-            self.emit_row_deltas(core::slice::from_ref(delta));
-        } else if self.needs_delta() {
-            self.mark_all_filtered_dirty();
-            self.notify_views_all();
-        } else {
-            self.notify_views_no_key_deltas();
-        }
+        self.publish_put(delta.as_ref(), rebuilt);
         true
     }
 
@@ -688,32 +676,36 @@ where
         if items.len() == 1 {
             return self.try_upsert(items.pop().expect("one item"));
         }
-        let track_changes = !self.change_listeners.borrow().is_empty();
+        let track_changes = self.feed.is_active();
         let changes_for_rebuild = track_changes.then(|| {
-            items
-                .iter()
-                .cloned()
-                .map(CollectionChange::Upsert)
-                .collect::<Vec<_>>()
+            Changes::Many(
+                items
+                    .iter()
+                    .cloned()
+                    .map(CollectionChange::Upsert)
+                    .collect(),
+            )
         });
         match self.inner.bulk(items) {
             BulkOutcome::Aborted => false,
             BulkOutcome::Incremental(deltas) => {
-                for delta in &deltas {
-                    self.mark_filtered_delta(delta);
-                }
-                self.notify_views_delta(&deltas);
                 if track_changes {
-                    self.emit_row_deltas(&deltas);
+                    self.push_row_deltas(&deltas);
                 }
+                self.feed.deliver_after(|| {
+                    for delta in &deltas {
+                        self.mark_filtered_delta(delta);
+                    }
+                    self.notify_views_delta(&deltas);
+                });
                 true
             }
             BulkOutcome::Rebuilt => {
-                self.mark_all_filtered_dirty();
-                self.notify_views_all();
-                if let Some(changes) = changes_for_rebuild {
-                    self.emit_changes(&changes);
-                }
+                self.feed.push(changes_for_rebuild.unwrap_or_default());
+                self.feed.deliver_after(|| {
+                    self.mark_all_filtered_dirty();
+                    self.notify_views_all();
+                });
                 true
             }
         }
@@ -753,20 +745,7 @@ where
         };
         let need_delta = self.needs_delta();
         if let Some((delta, rebuilt)) = self.inner.put(next, Some(id), version, need_delta) {
-            if let Some(delta) = &delta {
-                if rebuilt {
-                    self.mark_all_filtered_dirty();
-                } else {
-                    self.mark_filtered_delta(delta);
-                }
-                self.notify_views_delta(core::slice::from_ref(delta));
-                self.emit_row_deltas(core::slice::from_ref(delta));
-            } else if self.needs_delta() {
-                self.mark_all_filtered_dirty();
-                self.notify_views_all();
-            } else {
-                self.notify_views_no_key_deltas();
-            }
+            self.publish_put(delta.as_ref(), rebuilt);
             true
         } else {
             false
@@ -776,9 +755,12 @@ where
     /// Deletes an item by key.
     pub fn delete(&self, id: &K) -> Option<T> {
         let (removed, delta) = self.inner.delete(id)?;
-        self.mark_filtered_delta(&delta);
-        self.notify_views_delta(core::slice::from_ref(&delta));
-        self.emit_row_deltas(core::slice::from_ref(&delta));
+        let deltas = core::slice::from_ref(&delta);
+        self.push_row_deltas(deltas);
+        self.feed.deliver_after(|| {
+            self.mark_filtered_delta(&delta);
+            self.notify_views_delta(deltas);
+        });
         Some(removed)
     }
 
@@ -787,9 +769,13 @@ where
         let was_empty = self.inner.data.borrow().is_empty();
         if !was_empty {
             self.inner.clear();
-            self.mark_all_filtered_dirty();
-            self.notify_views_all();
-            self.emit_changes(&[CollectionChange::Clear]);
+            if self.feed.is_active() {
+                self.feed.push(Changes::One(CollectionChange::Clear));
+            }
+            self.feed.deliver_after(|| {
+                self.mark_all_filtered_dirty();
+                self.notify_views_all();
+            });
         }
     }
 
@@ -1112,6 +1098,10 @@ where
     Cmp: Fn(&T, &T) -> Ordering + 'static,
     Flt: ItemFilter<T> + 'static,
 {
+    fn tracks_origin(&self) -> bool {
+        true
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,
@@ -1147,22 +1137,25 @@ where
         listener: Rc<dyn Fn(&[zwire_protocol::CollectionWireDelta])>,
     ) -> CleanupFn {
         let inner = Rc::clone(&self.inner);
-        Self::subscribe_changes(self, move |changes| {
-            let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
-                .iter()
-                .map(|c| match c {
-                    CollectionChange::Upsert(item) => zwire_protocol::CollectionWireDelta::Upsert {
-                        id: inner.id_of(item).to_wire(),
-                        item: item.to_wire(),
-                    },
-                    CollectionChange::Delete(id) => {
-                        zwire_protocol::CollectionWireDelta::Delete(id.to_wire())
-                    }
-                    CollectionChange::Clear => zwire_protocol::CollectionWireDelta::Clear,
-                })
-                .collect();
-            listener(&wire_deltas);
-        })
+        self.feed
+            .subscribe(&self.scope, move |changes: &[CollectionChange<T, K>]| {
+                let wire_deltas: Vec<zwire_protocol::CollectionWireDelta> = changes
+                    .iter()
+                    .map(|c| match c {
+                        CollectionChange::Upsert(item) => {
+                            zwire_protocol::CollectionWireDelta::Upsert {
+                                id: inner.id_of(item).to_wire(),
+                                item: item.to_wire(),
+                            }
+                        }
+                        CollectionChange::Delete(id) => {
+                            zwire_protocol::CollectionWireDelta::Delete(id.to_wire())
+                        }
+                        CollectionChange::Clear => zwire_protocol::CollectionWireDelta::Clear,
+                    })
+                    .collect();
+                listener(&wire_deltas);
+            })
     }
 
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {

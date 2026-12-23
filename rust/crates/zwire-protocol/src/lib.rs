@@ -14,6 +14,7 @@ mod external;
 mod frame;
 mod inspector;
 mod session;
+mod session_state;
 mod ssr;
 mod sync_bridge;
 #[cfg(feature = "sync")]

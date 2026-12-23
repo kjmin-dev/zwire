@@ -14,6 +14,7 @@ pub use async_tx::run_optimistic;
 #[cfg(feature = "sync")]
 pub use async_tx::run_sync_optimistic;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -23,19 +24,22 @@ use core::fmt;
 use core::mem::DropGuard;
 
 use zwire_core::internal::{
-    AnyVal, DraftInterceptor, LayerIntentRecord, alloc_token, emit_captured_write,
-    eval_computed_for_draft, get_committed_val, get_committed_ver, get_effective_val_and_ver,
-    has_atom_ext, has_write_listeners, is_external_node, poll_external_if_needed,
-    pop_write_capture, push_layer_intent, push_write_capture, recompute_atom_effective_value,
-    restore_atom_snapshot, snapshot_and_strip_layer, strip_layer_intents, with_draft,
-    write_atom_base_raw,
+    AnyVal, CallbackPanics, DraftInterceptor, LayerIntentRecord, alloc_token, commit_draft_write,
+    emit_captured_write, eval_computed_for_draft, get_committed_val, get_committed_ver,
+    get_effective_val_and_ver, get_or_init_scope_ext, has_atom_ext, has_write_listeners,
+    is_capturing_writes, is_external_node, poll_external_if_needed, pop_write_capture,
+    push_layer_intent, push_write_capture, recompute_atom_effective_value, restore_atom_snapshot,
+    snapshot_and_strip_layer, strip_layer_intents, with_draft,
 };
 use zwire_core::{Atom, CoreError, NodeId, Scope, Signal};
 
 #[cfg(feature = "sync")]
 mod sync_transactions;
 #[cfg(feature = "sync")]
-pub use sync_transactions::{SyncDraft, SyncOptimisticGuard, SyncOptimisticLayer, SyncSettlement};
+pub use sync_transactions::{
+    SyncDraft, SyncOptimisticGuard, SyncOptimisticLayer, SyncSettlement, SyncStage,
+    SyncStagedWrite, SyncStages,
+};
 
 /// Base view mode for a speculative [`Draft`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -302,6 +306,40 @@ impl OptimisticLayer {
     }
 }
 
+type SettledHook = (u64, Box<dyn FnOnce()>);
+
+#[derive(Default)]
+struct SettledHooks(RefCell<Vec<SettledHook>>);
+
+/// Runs `hook` once no enclosing `settle`, `try_settle`, or draft commit can roll back anymore,
+/// right away if there is none. By then a failed one has restored its atoms.
+///
+/// Companions that keep state outside the arena derive that state from their atoms here. Hooks
+/// are deduplicated by `token`.
+pub fn on_settled(scope: &Scope, token: u64, hook: impl FnOnce() + 'static) {
+    if !is_capturing_writes(scope) {
+        hook();
+        return;
+    }
+    let hooks = get_or_init_scope_ext(scope, SettledHooks::default);
+    let known = hooks.0.borrow().iter().any(|(t, _)| *t == token);
+    if !known {
+        hooks.0.borrow_mut().push((token, Box::new(hook)));
+    }
+}
+
+fn run_settled_hooks(scope: &Scope) {
+    if is_capturing_writes(scope) {
+        return;
+    }
+    let hooks = get_or_init_scope_ext(scope, SettledHooks::default).0.take();
+    let mut panics = CallbackPanics::default();
+    for (_, hook) in hooks {
+        panics.run(hook);
+    }
+    panics.finish();
+}
+
 // Snapshot all known targets before applying writes. The capture also records writes
 // made re-entrantly and delays publication to inspectors and bridges until success.
 fn atomic_writes<R, E>(
@@ -392,6 +430,7 @@ fn atomic_writes<R, E>(
                     entry.eff_ver,
                 );
             }
+            run_settled_hooks(&s);
         });
 
         let result = write();
@@ -414,6 +453,7 @@ fn atomic_writes<R, E>(
                         }
                     }
                 }
+                run_settled_hooks(sc);
                 Ok(val)
             }
             Err(err) => {
@@ -879,7 +919,7 @@ impl Draft {
         with_draft(sc, None, || {
             atomic_writes(sc, &targets, None, || {
                 for (id, val) in writes {
-                    write_atom_base_raw(sc, id, val);
+                    commit_draft_write(sc, id, val);
                 }
                 // An equality or intent callback can dispose any target during a write.
                 for &id in &targets {

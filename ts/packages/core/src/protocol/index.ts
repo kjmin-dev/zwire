@@ -1,9 +1,10 @@
-import { TransactionHistory, remember } from './history.ts';
+import { TransactionHistory, isLocalWrite, remember } from './history.ts';
 import {
   applyRemoteStatePatch,
-  enqueueSetOrDelete,
-  enqueueStoreDiff,
+  findSignalKey,
+  markTombstone,
   materializePendingPatches,
+  trackLocalWrites,
   type PendingOp,
 } from './patch_ops.ts';
 import { registerInstrumentation } from '../core/instrumentation.ts';
@@ -14,15 +15,12 @@ import {
   ScopeImpl,
   emitAtom,
   endBatch,
-  isDraftStoreTarget,
-  isLiftedSignal,
   linkDep,
+  linkFailed,
   registerScopeCleanup,
-  resolveDepNode,
   resolveScope,
   runUntracked,
   scheduleFlushHook,
-  type LiftedWritableSignal,
   type ScopeInstrumentation,
 } from '../core/internal.ts';
 import type {
@@ -242,7 +240,12 @@ class ExternalSourceNode<TView> extends AtomNode<TView> {
     const sc = this._scope;
     if (sc._draft) return sc._draft.readAtom(this);
     if (!this._lv) {
-      this._sync(runUntracked(sc, () => this._src.getSnapshot()));
+      try {
+        this._sync(runUntracked(sc, () => this._src.getSnapshot()));
+      } catch (err) {
+        linkFailed(this);
+        throw err;
+      }
     }
     if (sc._sub) linkDep(this, sc._sub);
     return this._val;
@@ -271,17 +274,6 @@ export function fromExternalSource<TView>(
     ? undefined
     : (optionsOrScope as FromExternalSourceOptions<TView> | undefined)?.equals;
   return new ExternalSourceNode<TView>(sc, source, eq);
-}
-
-function findSignalKey(sc: ScopeImpl, target: object): string | undefined {
-  const keyed = sc._keyed;
-  if (!keyed) return undefined;
-  let reverse = keyed.reverse;
-  if (!reverse) {
-    reverse = keyed.reverse = new WeakMap();
-    for (const [key, signal] of keyed) reverse.set(signal, key);
-  }
-  return reverse.get(target);
 }
 
 export function attachInspector(scope: ReactiveScope, inspector: InspectorHook): Unsubscribe;
@@ -364,6 +356,7 @@ export function createSyncBridge(
   const opts = (hasScope ? maybeOptions : adapterOrOptions) as SyncBridgeOptions | undefined;
   const sc = resolveScope(hasScope ? scopeOrAdapter : opts?.scope);
   const filter = opts?.filter;
+  const isSynced = (key: string): boolean => filter === undefined || filter(key);
 
   let txSeq = 0;
   let peer: string | undefined;
@@ -374,31 +367,8 @@ export function createSyncBridge(
       return `${peer}:${++txSeq}`;
     });
 
-  let explicitByKey: Map<string, WritableSignal<any>> | undefined;
-  let explicitByTarget: Map<object, string> | undefined;
-  let derivedByRoot: Map<object, { key: string; sig: LiftedWritableSignal<any> }[]> | undefined;
-  if (opts?.atoms) {
-    explicitByKey = new Map();
-    explicitByTarget = new Map();
-    for (const [k, sig] of Object.entries(opts.atoms)) {
-      const dep = resolveDepNode(sig);
-      if (dep && dep._scope !== sc) throw new Error('different scope');
-      explicitByKey.set(k, sig);
-      if (sig instanceof AtomNode || isDraftStoreTarget(sig)) {
-        explicitByTarget.set(sig, k);
-      } else if (isLiftedSignal(sig)) {
-        const rootSig = sig._rootSignal();
-        let list = derivedByRoot?.get(rootSig);
-        if (!list) (derivedByRoot ??= new Map()).set(rootSig, (list = []));
-        list.push({ key: k, sig });
-      }
-    }
-  }
-
   const pending = new Map<string, PendingOp>();
-  const fieldDeltas = opts?.fieldDeltas === true;
   const history = new TransactionHistory(opts?.historySize);
-  let applyingRemote = false;
   let disposed = false;
 
   const reportPushError = (err: unknown, patches: readonly StatePatch[]): void => {
@@ -435,76 +405,29 @@ export function createSyncBridge(
     }
   };
 
-  const enqueueKey = (key: string, value: unknown): void => {
-    if (filter !== undefined && !filter(key)) return;
-    if (sc._tombstones !== undefined && value !== undefined) {
-      if (sc._tombstones.delete(key) && sc._tombstones.size === 0) sc._tombstones = undefined;
-    }
-    enqueueSetOrDelete(pending, key, value);
-    scheduleFlushHook(sc, flushPending);
-  };
-
-  const emitDerived = (root: object, prevBase: unknown, nextBase: unknown): void => {
-    const list = derivedByRoot?.get(root);
-    if (list) {
-      for (const e of list) {
-        const nv = e.sig._readFromRoot!(nextBase);
-        if (!Object.is(e.sig._readFromRoot!(prevBase), nv)) enqueueKey(e.key, nv);
-      }
-    }
-    if (sc._keyed) {
-      for (const [k, sig] of sc._keyed) {
-        if (sig instanceof AtomNode || isDraftStoreTarget(sig) || explicitByKey?.has(k)) continue;
-        if (isLiftedSignal(sig) && sig._rootSignal() === root) {
-          const nv = sig._readFromRoot(nextBase);
-          if (!Object.is(sig._readFromRoot(prevBase), nv)) enqueueKey(k, nv);
-        }
-      }
-    }
-  };
-
-  const onLocalWrite = (t: object, p: unknown, n: unknown): void => {
-    if (disposed || applyingRemote || sc._hydrating) return;
-    const key = explicitByTarget?.get(t) ?? findSignalKey(sc, t);
-    if (key !== undefined) enqueueKey(key, n);
-    emitDerived(t, p, n);
-  };
-  const onLocalStoreWrite = (t: object, p: unknown, n: unknown): void => {
-    if (disposed || applyingRemote || sc._hydrating) return;
-    const key = explicitByTarget?.get(t) ?? findSignalKey(sc, t);
-    if (key !== undefined) {
-      if (fieldDeltas) {
-        if (filter === undefined || filter(key)) {
-          if (sc._tombstones !== undefined) {
-            if (sc._tombstones.delete(key) && sc._tombstones.size === 0) sc._tombstones = undefined;
-          }
-          if (enqueueStoreDiff(pending, key, p, n)) {
-            scheduleFlushHook(sc, flushPending);
-          }
-        }
-      } else {
-        enqueueKey(key, n);
-      }
-    }
-    emitDerived(t, p, n);
-  };
-  const unsubInst = registerInstrumentation(sc, {
-    onWrite: onLocalWrite,
-    onStoreWrite: onLocalStoreWrite,
-  });
+  const local = trackLocalWrites(
+    sc,
+    opts?.atoms,
+    pending,
+    isSynced,
+    () => opts?.fieldDeltas === true,
+    () => !disposed && isLocalWrite(sc, history),
+    () => scheduleFlushHook(sc, flushPending),
+  );
+  const unsubInst = local.stop;
 
   function applyRemote(patches: readonly StatePatch[]): void {
+    const prevOrigin = sc._origin;
     sc._batchDepth++;
-    applyingRemote = true;
+    sc._origin = history;
     try {
       for (const patch of patches) {
         const key = patch.key;
-        if (filter && !filter(key)) continue;
-        const target = explicitByKey?.get(key) ?? sc._keyed?.get(key);
-        applyRemoteStatePatch(sc, patch, target, opts?.onDelete);
+        if (!isSynced(key)) continue;
+        applyRemoteStatePatch(sc, patch, local.resolve(key), opts?.onDelete);
       }
     } finally {
-      applyingRemote = false;
+      sc._origin = prevOrigin;
       endBatch(sc);
     }
   }
@@ -561,10 +484,8 @@ export function createSyncBridge(
     },
     deleteKey(key: string): void {
       if (disposed) return;
-      if (filter !== undefined && !filter(key)) return;
-      const hyd = sc._hydrated;
-      if (hyd !== undefined && hyd.delete(key) && hyd.size === 0) sc._hydrated = undefined;
-      (sc._tombstones ??= new Set()).add(key);
+      if (!isSynced(key)) return;
+      markTombstone(sc, key);
       pending.set(key, { kind: 'delete' });
       scheduleFlushHook(sc, flushPending);
     },

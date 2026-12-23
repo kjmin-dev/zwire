@@ -107,9 +107,9 @@ export function hydrate(
   const data = isScope ? maybeData : (scopeOrData as HydratedState);
   if (data == null) return;
   const prevD = sc._draft;
-  const prevHyd = sc._hydrating;
+  const prevOrigin = sc._origin;
   sc._draft = undefined;
-  sc._hydrating = true;
+  sc._origin = true;
   sc._batchDepth++;
   try {
     const keys = Object.keys(data);
@@ -136,7 +136,7 @@ export function hydrate(
       }
     }
   } finally {
-    sc._hydrating = prevHyd;
+    sc._origin = prevOrigin;
     sc._draft = prevD;
     endBatch(sc);
   }

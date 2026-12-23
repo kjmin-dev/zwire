@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { testCollectionQueries } from './collection_queries.test.ts';
 import {
+  testChangeFeedFuzz,
+  testChangeFeedOrder,
+  testDraftStoreFuzz,
+  testDraftStoreKeys,
+  testSelectorHandles,
+  testSettleRollback,
+} from './store_tx_collections.test.ts';
+import {
   createChildScope,
   createRoot,
   createScope,
@@ -2260,6 +2268,12 @@ export function test19OpticsCollectionsObjectCompatEdgeCases(): void {
   testOpticsEdgeCasesAndTypes();
   testCollectionsEdgeCases();
   testCollectionQueries();
+  testDraftStoreKeys();
+  testDraftStoreFuzz();
+  testSettleRollback();
+  testSelectorHandles();
+  testChangeFeedOrder();
+  testChangeFeedFuzz();
   testObjectAndCompatEdgeCases();
   testScopedStoreInteropDraftAndHydratable();
   testThrowingErrorReporterIsolation();
