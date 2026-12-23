@@ -12,7 +12,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::mem::DropGuard;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
 use std::thread::{self, ThreadId};
 
@@ -35,6 +35,9 @@ pub type SyncVal = Arc<dyn Any + Send + Sync>;
 /// Upper bound on concurrent recomputation retries before bailing out of a write storm or
 /// self-mutating computed.
 const MAX_COMPUTE_RETRIES: usize = 128;
+#[path = "sync_eval.rs"]
+mod eval;
+use eval::{ById, EvalSnapshot, Recorded};
 #[path = "sync_extensions.rs"]
 mod extensions;
 use extensions::{BaseObserver, SyncOverlay};
@@ -84,20 +87,23 @@ impl SyncValSlot {
     #[inline]
     pub(super) fn from_sync_val(val: SyncVal) -> Self {
         if let Some(&v) = val.downcast_ref::<i64>() {
-            Self::I64(v)
-        } else if let Some(&v) = val.downcast_ref::<u64>() {
-            Self::U64(v)
-        } else if let Some(&v) = val.downcast_ref::<f64>() {
-            Self::F64(v)
-        } else if let Some(&v) = val.downcast_ref::<i32>() {
-            Self::I32(v)
-        } else if let Some(&v) = val.downcast_ref::<u32>() {
-            Self::U32(v)
-        } else if let Some(&v) = val.downcast_ref::<usize>() {
-            Self::Usize(v)
-        } else if let Some(&v) = val.downcast_ref::<bool>() {
-            Self::Bool(v)
-        } else if val.is::<()>() {
+            return Self::I64(v);
+        }
+        // Each downcast is a virtual call, so ask only once for the other types.
+        let tid = (*val).type_id();
+        if tid == TypeId::of::<u64>() {
+            Self::U64(*val.downcast_ref::<u64>().expect("u64"))
+        } else if tid == TypeId::of::<f64>() {
+            Self::F64(*val.downcast_ref::<f64>().expect("f64"))
+        } else if tid == TypeId::of::<i32>() {
+            Self::I32(*val.downcast_ref::<i32>().expect("i32"))
+        } else if tid == TypeId::of::<u32>() {
+            Self::U32(*val.downcast_ref::<u32>().expect("u32"))
+        } else if tid == TypeId::of::<usize>() {
+            Self::Usize(*val.downcast_ref::<usize>().expect("usize"))
+        } else if tid == TypeId::of::<bool>() {
+            Self::Bool(*val.downcast_ref::<bool>().expect("bool"))
+        } else if tid == TypeId::of::<()>() {
             Self::Unit
         } else {
             Self::Boxed(val)
@@ -652,6 +658,8 @@ struct SyncComputedData {
     eq: SyncEqFn,
     compute_fn: SyncComputeFn,
     deps: Option<u32>,
+    /// Value of `SyncScopeInner::write_epoch` for which `val` was last found current.
+    epoch: u64,
 }
 
 struct SyncEffectData {
@@ -675,6 +683,13 @@ struct SyncNode {
     kind: SyncNodeKind,
 }
 
+impl SyncNode {
+    #[inline]
+    const fn is_unwatched_computed(&self) -> bool {
+        (self.flags & (F_IS_COMPUTED | F_UNWATCHED)) == (F_IS_COMPUTED | F_UNWATCHED)
+    }
+}
+
 struct SyncNodeSlot {
     generation: u32,
     node: Option<SyncNode>,
@@ -689,7 +704,7 @@ struct SyncHookEntry {
 struct ThreadBatch {
     depth: u32,
     effects: Vec<NodeId>,
-    seen: BTreeSet<NodeId>,
+    seen: HashSet<NodeId, ById>,
     after_batch: BTreeMap<u64, Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -712,8 +727,9 @@ impl Teardown {
 }
 
 struct SyncOwnerNode {
-    parent: Option<OwnerId>,
-    children: Vec<OwnerId>,
+    /// Parent owner and the key of this owner in its `children`.
+    parent: Option<(OwnerId, u32)>,
+    children: Teardowns<OwnerId>,
     nodes: Vec<NodeId>,
     subs: Vec<SyncSubscription>,
     cleanups: Vec<SyncCleanupFn>,
@@ -731,6 +747,10 @@ struct SyncScopeInner {
     disposed: bool,
     flushing: bool,
     cycle: u64,
+    /// Counts the changes made to atoms and the disposals in this scope, so that an unwatched
+    /// computed can be found current with one comparison. No atom's `version` moves without it. A
+    /// computed that reaches an external atom never relies on it: those change without telling the
+    /// scope.
     write_epoch: u64,
     next_token: u64,
     nodes: Vec<SyncNodeSlot>,
@@ -742,7 +762,7 @@ struct SyncScopeInner {
     stk: Vec<u32>,
     qh: Option<NodeId>,
     qt: Option<NodeId>,
-    thread_batches: HashMap<ThreadId, ThreadBatch>,
+    thread_batches: HashMap<ThreadId, ThreadBatch, ById>,
     hooks: BTreeMap<NodeId, SyncHookEntry>,
     error_hooks: Vec<(u64, SyncErrorCallback)>,
     extensions: BTreeMap<TypeId, SyncVal>,
@@ -750,6 +770,8 @@ struct SyncScopeInner {
     compute_observers: BTreeMap<u64, extensions::ComputeObserver>,
     flush_observers: BTreeMap<u64, extensions::FlushObserver>,
     keys: BTreeMap<String, NodeId>,
+    /// Inverse of `keys`.
+    key_of: BTreeMap<NodeId, String>,
     labels: BTreeMap<NodeId, String>,
     pollers: BTreeMap<NodeId, Arc<dyn Fn() + Send + Sync>>,
     teardowns: Teardowns<Teardown>,
@@ -767,7 +789,7 @@ impl SyncScopeInner {
             disposed: false,
             flushing: false,
             cycle: 0,
-            write_epoch: 0,
+            write_epoch: 1,
             next_token: 0,
             nodes: Vec::new(),
             free_nodes: Vec::new(),
@@ -778,7 +800,7 @@ impl SyncScopeInner {
             stk: Vec::new(),
             qh: None,
             qt: None,
-            thread_batches: HashMap::new(),
+            thread_batches: HashMap::default(),
             hooks: BTreeMap::new(),
             error_hooks: Vec::new(),
             extensions: BTreeMap::new(),
@@ -786,6 +808,7 @@ impl SyncScopeInner {
             compute_observers: BTreeMap::new(),
             flush_observers: BTreeMap::new(),
             keys: BTreeMap::new(),
+            key_of: BTreeMap::new(),
             labels: BTreeMap::new(),
             pollers: BTreeMap::new(),
             teardowns: Teardowns::default(),
@@ -847,6 +870,43 @@ impl SyncScopeInner {
         }
     }
 
+    /// Makes `key` the only key of `id`, taking it from the atom that holds it.
+    fn assign_key(&mut self, id: NodeId, key: String) {
+        self.release_key(id);
+        if let Some(previous) = self.keys.insert(key.clone(), id) {
+            self.key_of.remove(&previous);
+        }
+        self.key_of.insert(id, key);
+    }
+
+    fn release_key(&mut self, id: NodeId) {
+        if let Some(key) = self.key_of.remove(&id) {
+            self.keys.remove(&key);
+        }
+    }
+
+    /// Whether the cached value is current, without looking at any dependency.
+    ///
+    /// Only for a read that stands alone. A read within an evaluation has to walk down to the
+    /// atoms, so that the snapshot holds them: if another thread writes one before the next read,
+    /// that read would otherwise see the new value next to this one.
+    #[inline]
+    const fn is_current(&self, node: &SyncNode, c: &SyncComputedData) -> bool {
+        (node.flags & F_CHECK_MASK) == 0
+            || ((node.flags & (F_DIRTY | F_PENDING)) == 0 && c.epoch == self.write_epoch)
+    }
+
+    /// The epoch to remember for a value that was just found current, if it can be relied on. An
+    /// effect must run whenever it is asked to.
+    #[inline]
+    const fn proof(&self, flags: u16) -> u64 {
+        if (flags & (F_EXTERNAL | F_USER_EFFECT)) == 0 {
+            self.write_epoch
+        } else {
+            0
+        }
+    }
+
     const fn alloc_token(&mut self) -> u64 {
         self.next_token += 1;
         self.next_token
@@ -890,61 +950,82 @@ impl SyncScopeInner {
         }
     }
 
-    fn all_deps_transitively_valid(
+    /// The flags of all `deps` together, if each one is clean and still at the version that was
+    /// read. With `check_unwatched`, so is everything below them that nobody watches.
+    fn deps_valid(
         &mut self,
-        deps: &[(NodeId, u64)],
+        deps: impl Iterator<Item = (NodeId, u64)>,
         check_unwatched: bool,
-    ) -> bool {
-        let mut check_stack: Vec<NodeId> = Vec::new();
-        for &(dep, ver) in deps {
-            let Some(dn) = self.node(dep) else {
-                return false;
-            };
-            if dn.version != ver || (dn.flags & (F_DIRTY | F_PENDING)) != 0 {
-                return false;
-            }
-            if check_unwatched && (dn.flags & F_IS_COMPUTED) != 0 && (dn.flags & F_UNWATCHED) != 0 {
-                check_stack.push(dep);
+    ) -> Option<u16> {
+        let mut unwatched = Vec::new();
+        let mut flags = 0;
+        for (dep, ver) in deps {
+            let dn = self.unchanged_dep(dep, ver)?;
+            flags |= dn.flags;
+            if check_unwatched && dn.is_unwatched_computed() {
+                unwatched.push(dep);
             }
         }
-        if check_stack.is_empty() {
+        self.unwatched_valid(unwatched).then_some(flags)
+    }
+
+    /// Like [`Self::deps_valid`], for a list of links.
+    fn links_valid(&mut self, head: Option<u32>, check_unwatched: bool) -> Option<u16> {
+        let mut unwatched = Vec::new();
+        let flags = self.direct_links_valid(head, check_unwatched.then_some(&mut unwatched))?;
+        self.unwatched_valid(unwatched).then_some(flags)
+    }
+
+    #[inline]
+    fn unchanged_dep(&self, dep: NodeId, ver: u64) -> Option<&SyncNode> {
+        self.node(dep)
+            .filter(|dn| dn.version == ver && (dn.flags & (F_DIRTY | F_PENDING)) == 0)
+    }
+
+    fn direct_links_valid(
+        &self,
+        mut cur: Option<u32>,
+        mut unwatched: Option<&mut Vec<NodeId>>,
+    ) -> Option<u16> {
+        let mut flags = 0;
+        while let Some(l_idx) = cur {
+            let l = self.link(l_idx);
+            let dn = self.unchanged_dep(l.dep, l.ver)?;
+            flags |= dn.flags;
+            if let Some(unwatched) = &mut unwatched
+                && dn.is_unwatched_computed()
+            {
+                unwatched.push(l.dep);
+            }
+            cur = l.next_dep;
+        }
+        Some(flags)
+    }
+
+    /// Whether everything below these unwatched computeds is still what they saw.
+    fn unwatched_valid(&mut self, mut unwatched: Vec<NodeId>) -> bool {
+        if unwatched.is_empty() {
             return true;
         }
         self.cycle += 1;
         let stamp = self.cycle;
-        while let Some(cid) = check_stack.pop() {
-            let deps_head = {
-                let Some(cn) = self.node_mut(cid) else {
-                    return false;
-                };
-                if cn.mark == stamp {
-                    continue;
-                }
-                cn.mark = stamp;
-                match &cn.kind {
-                    SyncNodeKind::Computed(c) => c.deps,
-                    _ => None,
-                }
+        while let Some(id) = unwatched.pop() {
+            let Some(n) = self.node_mut(id) else {
+                return false;
             };
-            let mut cur = deps_head;
-            while let Some(l_idx) = cur {
-                let (ldep, lver, nx) = {
-                    let l = self.link(l_idx);
-                    (l.dep, l.ver, l.next_dep)
-                };
-                let Some(ldn) = self.node(ldep) else {
-                    return false;
-                };
-                if ldn.version != lver || (ldn.flags & (F_DIRTY | F_PENDING)) != 0 {
-                    return false;
-                }
-                if (ldn.flags & F_IS_COMPUTED) != 0
-                    && (ldn.flags & F_UNWATCHED) != 0
-                    && ldn.mark != stamp
-                {
-                    check_stack.push(ldep);
-                }
-                cur = nx;
+            if n.mark == stamp {
+                continue;
+            }
+            n.mark = stamp;
+            let deps = match &n.kind {
+                SyncNodeKind::Computed(c) => c.deps,
+                _ => None,
+            };
+            if self
+                .direct_links_valid(deps, Some(&mut unwatched))
+                .is_none()
+            {
+                return false;
             }
         }
         true
@@ -1172,7 +1253,7 @@ impl SyncScopeInner {
     fn replace_computed_deps(
         &mut self,
         comp_id: NodeId,
-        recorded: &[(NodeId, u64)],
+        recorded: &Recorded,
         pending: &mut Vec<(NodeId, bool)>,
     ) {
         let Some(flags) = self.node(comp_id).map(|n| n.flags) else {
@@ -1187,7 +1268,7 @@ impl SyncScopeInner {
                 _ => return,
             };
             let mut same_shape = true;
-            for &(dep, _) in recorded {
+            for (dep, _) in recorded.iter() {
                 if let Some(l_idx) = cur {
                     let l = self.link(l_idx);
                     if l.dep != dep {
@@ -1205,7 +1286,7 @@ impl SyncScopeInner {
                     Some(SyncNodeKind::Computed(c)) => c.deps,
                     _ => return,
                 };
-                for &(_, ver) in recorded {
+                for (_, ver) in recorded.iter() {
                     let l_idx = cur.expect("verified same length");
                     let l = self.link_mut(l_idx);
                     l.ver = ver;
@@ -1227,7 +1308,7 @@ impl SyncScopeInner {
         // zero subscribers and flicker `on_unwatched` / `on_watched`.
         let mut head: Option<u32> = None;
         let mut tail: Option<u32> = None;
-        for &(dep, ver) in recorded {
+        for (dep, ver) in recorded.iter() {
             let idx = self.alloc_link(SyncLink {
                 dep,
                 sub: comp_id,
@@ -1407,75 +1488,6 @@ impl Drop for SyncScopeInner {
     }
 }
 
-enum EvalSnapshotStore {
-    Small(Vec<(NodeId, SyncValSlot, u64)>),
-    Map(HashMap<NodeId, (SyncValSlot, u64)>),
-}
-
-struct EvalSnapshot {
-    epoch: Cell<u64>,
-    values: RefCell<EvalSnapshotStore>,
-}
-
-impl EvalSnapshot {
-    const INLINE_LIMIT: usize = 8;
-
-    const fn new(epoch: u64) -> Self {
-        Self {
-            epoch: Cell::new(epoch),
-            values: RefCell::new(EvalSnapshotStore::Small(Vec::new())),
-        }
-    }
-
-    const fn epoch(&self) -> u64 {
-        self.epoch.get()
-    }
-
-    fn reset(&self, next_epoch: u64) {
-        self.epoch.set(next_epoch);
-        match &mut *self.values.borrow_mut() {
-            EvalSnapshotStore::Small(v) => v.clear(),
-            EvalSnapshotStore::Map(m) => m.clear(),
-        }
-    }
-
-    fn get(&self, id: NodeId) -> Option<(SyncValSlot, u64)> {
-        match &*self.values.borrow() {
-            EvalSnapshotStore::Small(v) => v
-                .iter()
-                .find(|(k, _, _)| *k == id)
-                .map(|(_, val, ver)| (val.clone(), *ver)),
-            EvalSnapshotStore::Map(m) => m.get(&id).map(|(v, ver)| (v.clone(), *ver)),
-        }
-    }
-
-    fn insert(&self, id: NodeId, val: SyncValSlot, ver: u64) {
-        let mut store = self.values.borrow_mut();
-        match &mut *store {
-            EvalSnapshotStore::Small(v) => {
-                if let Some(entry) = v.iter_mut().find(|(k, _, _)| *k == id) {
-                    entry.1 = val;
-                    entry.2 = ver;
-                    return;
-                }
-                if v.len() < Self::INLINE_LIMIT {
-                    v.push((id, val, ver));
-                    return;
-                }
-                let mut map = HashMap::with_capacity(v.len() + 1);
-                for (k, existing_val, existing_ver) in v.drain(..) {
-                    map.insert(k, (existing_val, existing_ver));
-                }
-                map.insert(id, (val, ver));
-                *store = EvalSnapshotStore::Map(map);
-            }
-            EvalSnapshotStore::Map(m) => {
-                m.insert(id, (val, ver));
-            }
-        }
-    }
-}
-
 struct EvalFrame<'a> {
     node: NodeId,
     parent: Option<&'a Self>,
@@ -1503,7 +1515,7 @@ pub struct SyncEvalContext<'a> {
     scope: &'a SyncScope,
     frame: Option<&'a EvalFrame<'a>>,
     overlay: Option<&'a dyn Fn(NodeId) -> Result<SyncVal, CoreError>>,
-    recorded: Option<&'a RefCell<Vec<(NodeId, u64)>>>,
+    recorded: Option<&'a RefCell<Recorded>>,
     /// Verdict of a projection, which overrides the equality check.
     publish: Cell<Option<bool>>,
 }
@@ -1530,10 +1542,7 @@ impl SyncEvalContext<'_> {
         }
         let (val, ver) = self.scope.read_raw_with_frame(id, self.frame)?;
         if let Some(rec) = self.recorded {
-            let mut deps = rec.borrow_mut();
-            if !deps.iter().any(|(d, _)| *d == id) {
-                deps.push((id, ver));
-            }
+            rec.borrow_mut().record(id, ver);
         }
         Ok(val)
     }
@@ -2053,7 +2062,7 @@ impl SyncScope {
             drop(inner.add_hook_entry(id, tok, on_watched, on_unwatched));
         }
         if let Some(key) = key {
-            inner.keys.insert(key, id);
+            inner.assign_key(id, key);
         }
         if let Some(label) = label {
             inner.labels.insert(id, label);
@@ -2138,6 +2147,7 @@ impl SyncScope {
                 eq,
                 compute_fn,
                 deps: None,
+                epoch: 0,
             }),
         });
         if on_watched.is_some() || on_unwatched.is_some() {
@@ -2252,7 +2262,7 @@ impl SyncScope {
                     return Ok((a.val.clone(), node.version));
                 }
                 SyncNodeKind::Computed(c) => {
-                    if (node.flags & F_CHECK_MASK) == 0
+                    if inner.is_current(node, c)
                         && let Some(val) = &c.val
                     {
                         return Ok((val.clone(), node.version));
@@ -2400,7 +2410,7 @@ impl SyncScope {
                 ThreadBatch {
                     depth: 0,
                     effects: Vec::new(),
-                    seen: BTreeSet::new(),
+                    seen: HashSet::default(),
                     after_batch: BTreeMap::new(),
                 }
             });
@@ -3165,7 +3175,7 @@ impl SyncScope {
             }
             inner.write_epoch += 1;
             let disposed = inner.retire_node(id);
-            inner.keys.retain(|_, registered| *registered != id);
+            inner.release_key(id);
             inner.labels.remove(&id);
             disposed
         };
@@ -3405,6 +3415,7 @@ impl SyncScope {
             let compute_observers = core::mem::take(&mut inner.compute_observers);
             let flush_observers = core::mem::take(&mut inner.flush_observers);
             inner.keys.clear();
+            inner.key_of.clear();
             inner.labels.clear();
             let pollers = core::mem::take(&mut inner.pollers);
             let extensions = core::mem::take(&mut inner.extensions);
@@ -3457,17 +3468,18 @@ impl SyncScope {
             };
         }
         let oid = inner.alloc_owner_node(SyncOwnerNode {
-            parent,
-            children: Vec::new(),
+            parent: None,
+            children: Teardowns::default(),
             nodes: Vec::new(),
             subs: Vec::new(),
             cleanups: Vec::new(),
             disposed: false,
         });
         if let Some(pid) = parent
-            && let Some(p) = inner.owner_mut(pid)
+            && let Some(key) = inner.owner_mut(pid).map(|p| p.children.push(oid))
+            && let Some(o) = inner.owner_mut(oid)
         {
-            p.children.push(oid);
+            o.parent = Some((pid, key));
         }
         oid
     }
@@ -3562,10 +3574,10 @@ impl SyncScope {
                 o.disposed = true;
                 o.parent.take()
             };
-            if let Some(pid) = parent
+            if let Some((pid, key)) = parent
                 && let Some(p) = inner.owner_mut(pid)
             {
-                p.children.retain(|&c| c != owner);
+                let _ = p.children.remove(key);
             }
             match inner.owner_mut(owner) {
                 Some(o) => core::mem::take(&mut o.children),
@@ -3707,6 +3719,7 @@ impl SyncScope {
         &self,
         id: NodeId,
         parent_frame: Option<&EvalFrame<'_>>,
+        walked: &EvalSnapshot,
     ) -> Result<(SyncValSlot, u64), CoreError> {
         /// Version reported for a nested result that was computed but not committed.
         const UNCOMMITTED_VERSION: u64 = u64::MAX;
@@ -3747,22 +3760,20 @@ impl SyncScope {
             };
 
             // Nested evaluations share the enclosing root's snapshot so diamonds never observe
-            // torn reads across concurrent atom writes. Top-level evaluations allocate a fresh
-            // snapshot on every retry attempt.
-            let owned_snap;
-            let snap: &EvalSnapshot = if let Some(pf) = parent_frame {
-                pf.snapshot
-            } else {
-                owned_snap = EvalSnapshot::new(start_epoch);
-                &owned_snap
-            };
+            // torn reads across concurrent atom writes. A top-level evaluation continues with what
+            // the walk that led to it has read, down to the atoms, unless something was written
+            // since: looking at all of it again for every level would be quadratic.
+            let snap = parent_frame.map_or(walked, |pf| pf.snapshot);
+            if parent_frame.is_none() && (retries > 0 || snap.epoch() != start_epoch) {
+                snap.reset(start_epoch);
+            }
 
             let this_frame = EvalFrame {
                 node: id,
                 parent: parent_frame,
                 snapshot: snap,
             };
-            let recorded = RefCell::new(Vec::new());
+            let recorded = RefCell::new(Recorded::default());
             let cx = SyncEvalContext {
                 scope: self,
                 frame: Some(&this_frame),
@@ -3818,10 +3829,8 @@ impl SyncScope {
                         _ => return Err(CoreError::Disposed),
                     };
                 let epoch_changed = inner.write_epoch != snap.epoch();
-                let stale = current_ver != start_ver
-                    || draft_replaced
-                    || !inner.all_deps_transitively_valid(&deps, epoch_changed);
-                if stale {
+                let superseded = current_ver != start_ver || draft_replaced;
+                if superseded || inner.deps_valid(deps.iter(), epoch_changed).is_none() {
                     if parent_frame.is_some() {
                         // Stay consistent with the parent's snapshot without committing stale data
                         // to the shared arena. The value is reported under a version no node can
@@ -3845,22 +3854,20 @@ impl SyncScope {
 
                     // Promoting a previously-unwatched dynamic dependency via `link_sub_collect`
                     // can discover that its upstream already changed and mark it dirty/pending.
-                    let invalidated_on_link = !inner.all_deps_transitively_valid(&deps, false);
-                    if invalidated_on_link {
-                        if let Some(n) = inner.node_mut(id) {
-                            n.flags |= F_PENDING;
-                        }
-                        if parent_frame.is_some() {
-                            Some((next_val, UNCOMMITTED_VERSION))
-                        } else if retries + 1 >= MAX_COMPUTE_RETRIES {
-                            Some((next_val, current_ver))
+                    if let Some(dep_flags) = inner.deps_valid(deps.iter(), false) {
+                        let external = dep_flags & F_EXTERNAL;
+                        let proof = if epoch_changed {
+                            0
                         } else {
-                            None
-                        }
-                    } else {
+                            inner.proof((pf_flags & F_USER_EFFECT) | external)
+                        };
                         let (result_val, result_ver, subs_head) = match inner.node_mut(id) {
                             Some(n) => {
-                                n.flags &= !(F_DIRTY | F_PENDING | F_ERROR);
+                                n.flags &= !(F_DIRTY | F_PENDING | F_ERROR | F_EXTERNAL);
+                                n.flags |= external;
+                                if let SyncNodeKind::Computed(c) = &mut n.kind {
+                                    c.epoch = proof;
+                                }
                                 if changed {
                                     n.flags |= F_HAS_VALUE;
                                     n.version += 1;
@@ -3919,6 +3926,20 @@ impl SyncScope {
                             observers.extend(inner.compute_observers.values().cloned());
                         }
                         Some((result_val, result_ver))
+                    } else {
+                        if let Some(n) = inner.node_mut(id) {
+                            n.flags |= F_PENDING;
+                            if let SyncNodeKind::Computed(c) = &mut n.kind {
+                                c.epoch = 0;
+                            }
+                        }
+                        if parent_frame.is_some() {
+                            Some((next_val, UNCOMMITTED_VERSION))
+                        } else if retries + 1 >= MAX_COMPUTE_RETRIES {
+                            Some((next_val, current_ver))
+                        } else {
+                            None
+                        }
                     }
                 }
             };
@@ -4032,7 +4053,7 @@ impl SyncScope {
 
             // Writers can invalidate every validation pass, so fall back to the bounded recompute.
             if is_dirty || attempts >= MAX_COMPUTE_RETRIES {
-                let res = self.update_computed(root, frame)?;
+                let res = self.update_computed(root, frame, snapshot)?;
                 snapshot.insert(root, res.0.clone(), res.1);
                 return Ok(res);
             }
@@ -4120,7 +4141,7 @@ impl SyncScope {
             }
 
             if any_changed {
-                let res = self.update_computed(root, frame)?;
+                let res = self.update_computed(root, frame, snapshot)?;
                 snapshot.insert(root, res.0.clone(), res.1);
                 return Ok(res);
             }
@@ -4138,14 +4159,7 @@ impl SyncScope {
                     let node = inner.node(root).ok_or(CoreError::Disposed)?;
                     match &node.kind {
                         SyncNodeKind::Computed(c) => {
-                            let mut list = Vec::new();
-                            let mut cur = c.deps;
-                            while let Some(l_idx) = cur {
-                                let l = inner.link(l_idx);
-                                list.push((l.dep, l.ver));
-                                cur = l.next_dep;
-                            }
-                            (node.flags, list, c.val.clone(), node.version)
+                            (node.flags, c.deps, c.val.clone(), node.version)
                         }
                         _ => return Err(CoreError::Disposed),
                     }
@@ -4154,7 +4168,7 @@ impl SyncScope {
                 if (root_flags & F_DIRTY) != 0 {
                     if frame.is_some() {
                         drop(inner);
-                        let res = self.update_computed(root, frame)?;
+                        let res = self.update_computed(root, frame, snapshot)?;
                         snapshot.insert(root, res.0.clone(), res.1);
                         return Ok(res);
                     }
@@ -4165,12 +4179,18 @@ impl SyncScope {
                 }
 
                 let epoch_changed = inner.write_epoch != start_epoch;
-                let all_valid = cur_val.is_some()
-                    && inner.all_deps_transitively_valid(&cur_deps, epoch_changed);
-
-                if all_valid {
+                if cur_val.is_some()
+                    && let Some(dep_flags) = inner.links_valid(cur_deps, epoch_changed)
+                {
+                    // It did not run again, but may reach an external atom by now.
+                    let external = dep_flags & F_EXTERNAL;
+                    let same_epoch = !epoch_changed && start_epoch == snapshot.epoch();
+                    let proof = same_epoch.then(|| inner.proof(root_flags | external));
                     if let Some(n) = inner.node_mut(root) {
-                        n.flags &= !F_PENDING;
+                        n.flags = (n.flags & !F_PENDING) | external;
+                        if let (Some(proof), SyncNodeKind::Computed(c)) = (proof, &mut n.kind) {
+                            c.epoch = proof;
+                        }
                     }
                     if let Some(val) = cur_val {
                         drop(inner);

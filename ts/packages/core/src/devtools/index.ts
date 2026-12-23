@@ -313,6 +313,7 @@ function attachDevtoolsInternal(
         });
       }
     },
+    needsSnapshot: () => includeValues,
     onStoreWrite(store, prevBase, nextBase) {
       const dep = store instanceof AtomNode || store instanceof ComputedNode ? store : undefined;
       const nodeId = dep ? trackDep(dep, labels.get(dep)) : undefined;
@@ -535,6 +536,7 @@ export function mountDevtools(
     onCreate: schedule,
     onWrite: schedule,
     onStoreWrite: schedule,
+    needsSnapshot: () => false,
     onCompute: schedule,
     onOptimisticLayer: schedule,
     onFlush: schedule,

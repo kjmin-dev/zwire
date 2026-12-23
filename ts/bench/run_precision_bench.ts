@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { rolldown } from 'rolldown';
 
-import { createCollection } from '../packages/core/src/collections/index.ts';
+import {
+  createCollection,
+  createQueryCollection,
+  createTransactionalCollection,
+} from '../packages/core/src/collections/index.ts';
 import {
   atom as zwireAtom,
   batch as zwireBatch,
@@ -21,7 +25,10 @@ import {
   focus as zwireFocus,
 } from '../packages/core/src/optics/index.ts';
 import {
+  createSyncBridge,
   dehydrate as zwireDehydrate,
+  encodeFrame,
+  hydratable,
   hydrate as zwireHydrate,
 } from '../packages/core/src/protocol/index.ts';
 import {
@@ -1858,6 +1865,39 @@ function benchB3cUnwatchedUnrelated50k(cand: PrecisionCandidateModule): Precisio
   }
 }
 
+/** Repeated reads of a computed nobody watches, as in server rendering, over many atoms. */
+function benchB3dUnwatchedWide(
+  cand: PrecisionCandidateModule,
+  unrelatedWrites: boolean,
+): PrecisionTimingResult {
+  const OPS = 50_000;
+  const ATOMS = 16;
+  const scope = cand.createScope();
+  const atoms: WritableSignal<number>[] = new Array(ATOMS);
+  for (let i = 0; i < ATOMS; i++) atoms[i] = scope.atom(i);
+  const unrelated = scope.atom(0);
+  let evals = 0;
+  const sum = scope.computed(() => {
+    evals++;
+    let acc = 0;
+    for (let i = 0; i < ATOMS; i++) acc += atoms[i]!.get();
+    return acc;
+  });
+  GLOBAL_SINK = (GLOBAL_SINK + sum.get()) | 0;
+
+  let seq = 0;
+  const timing = measurePrecision(OPS, () => {
+    let acc = 0;
+    for (let i = 0; i < OPS; i++) {
+      if (unrelatedWrites) unrelated.set(++seq);
+      acc = (acc + sum.get()) | 0;
+    }
+    return acc;
+  });
+  if (evals !== 1) throw new Error(`B3d recomputed for ${cand.id}: evals=${evals}`);
+  return timing;
+}
+
 function benchB4(cand: PrecisionCandidateModule): PrecisionTimingResult {
   const OPS = 50_000;
   const scope = cand.createScope();
@@ -2475,6 +2515,116 @@ function benchB9bRand50k(cand: PrecisionCandidateModule) {
   }
 }
 
+interface ScalingResult {
+  id: string;
+  label: string;
+  sizes: [number, number];
+  /** Best of five fresh runs, per operation, at each size. */
+  nsPerOp: [number, number];
+  /** 1 when the cost of an operation does not depend on the size. */
+  growth: number;
+}
+
+/** Costs that must not grow with the amount of state around an operation. */
+function benchScaling(): ScalingResult[] {
+  const ROW_OPS = 200;
+  const collection = {
+    getId: (r: RowRecord) => r.id,
+    compare: (a: RowRecord, b: RowRecord) => a.score - b.score,
+  };
+  const row = (id: number, score = id): RowRecord => ({ id, score, active: true });
+  const rows = (n: number): RowRecord[] => Array.from({ length: n }, (_, i) => row(i));
+  // [id, label, small, large, operations per run (0: the size), setup]
+  const cases: [string, string, number, number, number, (n: number) => () => void][] = [
+    ['S1_row_mount', 'Mount n rows with getSignal()', 1_000, 8_000, 0, (n) => {
+      const scope = createZwireScope();
+      const col = createQueryCollection({ ...collection, scope, initial: rows(n) });
+      return () => {
+        for (let i = 0; i < n; i++) col.getSignal(i).subscribe(() => {});
+      };
+    }],
+    ['S2_layer_updates', 'n updates of one atom in a layer', 500, 4_000, 0, (n) => {
+      const scope = createZwireScope();
+      const a = zwireAtom(0, { scope });
+      const layer = createZwireOptimisticLayer(scope);
+      return () => {
+        for (let i = 0; i < n; i++) layer.update(a, (v) => v + 1);
+      };
+    }],
+    ['S3_settle_set_key', 'n setKey() in settle()', 500, 4_000, 0, (n) => {
+      const scope = createZwireScope();
+      const keys = Array.from({ length: n }, (_, i) => `k${i}`);
+      const initial = Object.fromEntries(keys.map((k) => [k, 0]));
+      const store = createZwireObjectStore<Record<string, number>>(scope, initial);
+      const layer = createZwireOptimisticLayer(scope);
+      return () => {
+        layer.settle(() => {
+          for (let i = 0; i < n; i++) store.setKey(keys[i]!, 1);
+        });
+      };
+    }],
+    ['S4_upsert_mounted', 'Upsert with n rows mounted', 1_000, 8_000, ROW_OPS, (n) => {
+      const scope = createZwireScope();
+      const col = createTransactionalCollection({ ...collection, scope, initial: rows(n) });
+      for (let i = 0; i < n; i++) col.getSignal(i).subscribe(() => {});
+      return () => {
+        for (let i = 0; i < ROW_OPS; i++) col.upsert(row(1, i + 0.5));
+      };
+    }],
+    ['S5_bridged_write', 'Atom write with a sync bridge, n keys', 1_000, 8_000, ROW_OPS, (n) => {
+      const scope = createZwireScope();
+      const atoms = Array.from({ length: n }, (_, i) => hydratable(`k${i}`, 0, { scope }));
+      createSyncBridge(scope, { push() {}, subscribe: () => () => {} });
+      let v = 0;
+      // Builds the key index.
+      atoms[0]!.set(++v);
+      return () => {
+        for (let i = 0; i < ROW_OPS; i++) atoms[i & 7]!.set(++v);
+      };
+    }],
+    ['S6_encode_frame', 'encodeFrame() with n rows', 200, 1_600, 0, (n) => {
+      const frame = {
+        v: 5,
+        type: 'patch',
+        txId: 't',
+        seq: 1,
+        collections: Array.from({ length: n }, (_, i) => ({
+          collection: 'o',
+          op: 'upsert',
+          item: { id: i, price: i * 1.5, qty: 3, side: 'buy', user: { name: 'a', tier: 2 } },
+          origin: 'local',
+          txId: 't',
+        })),
+      } as unknown as Parameters<typeof encodeFrame>[0];
+      return () => {
+        encodeFrame(frame);
+      };
+    }],
+  ];
+  return cases.map(([id, label, small, large, ops, setup]) => {
+    const best = (n: number): number => {
+      let ns = Infinity;
+      for (let i = 0; i < 6; i++) {
+        const run = setup(n);
+        const t0 = process.hrtime.bigint();
+        run();
+        // The first run only warms up.
+        if (i > 0) ns = Math.min(ns, Number(process.hrtime.bigint() - t0) / (ops || n));
+      }
+      return ns;
+    };
+    best(small);
+    const [a, b] = [best(small), best(large)];
+    return {
+      id,
+      label,
+      sizes: [small, large],
+      nsPerOp: [round(a, 1), round(b, 1)],
+      growth: round(b / a, 2),
+    };
+  });
+}
+
 function runBenchSuiteForTarget(cand: PrecisionCandidateModule) {
   // Brief CPU frequency spin-up inside fresh worker process
   {
@@ -2514,6 +2664,12 @@ function runBenchSuiteForTarget(cand: PrecisionCandidateModule) {
   const B8 = benchB8(cand);
   forceGC();
 
+  const B3d_unwatched_16_atoms = benchB3dUnwatchedWide(cand, false);
+  forceGC();
+
+  const B3d_unwatched_16_atoms_unrelated = benchB3dUnwatchedWide(cand, true);
+  forceGC();
+
   const B2c_atom_map_rot = benchB2cAtomMapRot(cand);
   forceGC();
 
@@ -2529,6 +2685,8 @@ function runBenchSuiteForTarget(cand: PrecisionCandidateModule) {
   const B9b_rand_50k = benchB9bRand50k(cand);
   forceGC();
 
+  const scaling = cand.id === 'zwire' ? benchScaling() : undefined;
+
   return {
     checksumSink: GLOBAL_SINK,
     benchmarks: {
@@ -2541,6 +2699,8 @@ function runBenchSuiteForTarget(cand: PrecisionCandidateModule) {
       B3a,
       B3b,
       B3c_unwatched_unrelated_50k,
+      B3d_unwatched_16_atoms,
+      B3d_unwatched_16_atoms_unrelated,
       B4,
       B5,
       B6,
@@ -2548,6 +2708,7 @@ function runBenchSuiteForTarget(cand: PrecisionCandidateModule) {
       B8,
       B9a_build,
       B9b_rand_50k,
+      scaling,
     },
   };
 }
@@ -2669,9 +2830,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'zwire_core_minimal',
     label: '@zwire/core { atom, computed, subscribe, batch }',
     standalone: zwireMin,
-    budgetGzipBytes: 4600,
+    budgetGzipBytes: 4750,
     budgetKind: 'standalone',
-    budgetPass: zwireMin.gzippedBytes <= 4600,
+    budgetPass: zwireMin.gzippedBytes <= 4750,
   });
 
   const zwireFull = await bundleVirtual(`export * from './packages/core/src/index.ts';`);
@@ -2679,9 +2840,9 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
     id: 'zwire_core_full',
     label: '@zwire/core (export *)',
     standalone: zwireFull,
-    budgetGzipBytes: 6800,
+    budgetGzipBytes: 6950,
     budgetKind: 'standalone',
-    budgetPass: zwireFull.gzippedBytes <= 6800,
+    budgetPass: zwireFull.gzippedBytes <= 6950,
   });
 
   // Every @zwire/core subpath (including tree-shaken slices) + @zwire/* framework adapter:
@@ -2734,7 +2895,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       id: 'zwire_protocol',
       label: '@zwire/core/protocol (export *)',
       exportExpr: `export * from './packages/core/src/protocol/index.ts';`,
-      budgetGzipBytes: 10500,
+      budgetGzipBytes: 10750,
       budgetKind: 'delta',
     },
     {
@@ -2897,6 +3058,25 @@ function resolveOutPath(): string {
   return path.join(BENCH_DIR, IS_BUN ? 'results_jsc.json' : 'results_v8.json');
 }
 
+/** Replaces the bundle table in docs/BENCHMARKS.md with the one just measured. */
+function writeBundleDocs(entries: SubpathBundleEntry[]): void {
+  const docPath = path.resolve(ROOT_DIR, '..', 'docs', 'BENCHMARKS.md');
+  const n = (bytes: number): string => bytes.toLocaleString('en-US');
+  const rows = entries.map((e) => {
+    const combined = e.combinedWithCore ? n(e.combinedWithCore.gzippedBytes) : '—';
+    const delta =
+      e.incrementalDeltaGzipBytes !== undefined ? `+${n(e.incrementalDeltaGzipBytes)}` : '—';
+    const budget =
+      e.budgetGzipBytes !== undefined ? `${n(e.budgetGzipBytes)} ${e.budgetKind}` : '—';
+    return `| \`${e.label}\` | ${n(e.standalone.minifiedBytes)} | ${n(e.standalone.gzippedBytes)} | ${combined} | ${delta} | ${budget} |`;
+  });
+  const doc = readFileSync(docPath, 'utf8');
+  const table = /(\| Entrypoint \| Minified \(B\) .*\n\|[ :|-]+\|\n)(?:\|.*\n)+/;
+  if (!table.test(doc)) throw new Error(`No bundle table in ${docPath}`);
+  writeFileSync(docPath, doc.replace(table, (_, head: string) => `${head}${rows.join('\n')}\n`));
+  console.log(`\nUpdated the bundle table in ${docPath}`);
+}
+
 // ============================================================================
 // Main Entrypoint
 // ============================================================================
@@ -2966,6 +3146,7 @@ async function main(): Promise<void> {
       ]),
       new Set([1, 2, 3, 4]),
     );
+    if (process.argv.includes('--write-docs')) writeBundleDocs(bundleMatrix.entries);
     const failed = bundleMatrix.entries.filter((e) => e.budgetPass === false);
     if (failed.length > 0) {
       console.error(
@@ -3102,6 +3283,8 @@ async function main(): Promise<void> {
       B3a: b.B3a,
       B3b: b.B3b,
       B3c_unwatched_unrelated_50k: b.B3c_unwatched_unrelated_50k,
+      B3d_unwatched_16_atoms: b.B3d_unwatched_16_atoms,
+      B3d_unwatched_16_atoms_unrelated: b.B3d_unwatched_16_atoms_unrelated,
       B4: {
         ...b.B4,
         heapDeltaBytes: mem.B4_dep_flip_heap_delta.retainedHeapBytes,
@@ -3120,6 +3303,7 @@ async function main(): Promise<void> {
         heap: mem.B9a_collection_50k_heap,
       },
       B9b_rand_50k: b.B9b_rand_50k,
+      scaling: b.scaling,
       B10_bundles_and_popped_heap: {
         mem_10k_atoms_subs: mem.B10_mem_10k_atoms_subs,
         sparse_object_store_heap: mem.B15_sparse_object_store_heap,
@@ -3152,7 +3336,17 @@ async function main(): Promise<void> {
 
   printTable(
     `CORE & GRAPH BENCHMARKS (${engine}, 15 RUNS, LOWER = BETTER)`,
-    ['Target', 'B1 (ns)', 'B3a (us)', 'B3b (ns)', 'B3c unw (ns)', 'B4 flip (ns)', 'B5 10k (ns)'],
+    [
+      'Target',
+      'B1 (ns)',
+      'B3a (us)',
+      'B3b (ns)',
+      'B3c unw (ns)',
+      'B3d unw16 (ns)',
+      'B3d +write (ns)',
+      'B4 flip (ns)',
+      'B5 10k (ns)',
+    ],
     targetMetaList.map((tm) => {
       const b = benchByTarget[tm.id]!;
       return [
@@ -3161,11 +3355,13 @@ async function main(): Promise<void> {
         fmtUs(b.B3a),
         fmtNs(b.B3b),
         fmtNs(b.B3c_unwatched_unrelated_50k),
+        fmtNs(b.B3d_unwatched_16_atoms),
+        fmtNs(b.B3d_unwatched_16_atoms_unrelated),
         fmtNs(b.B4),
         fmtNs(b.B5),
       ];
     }),
-    new Set([1, 2, 3, 4, 5, 6]),
+    new Set([1, 2, 3, 4, 5, 6, 7, 8]),
   );
 
   printTable(
@@ -3205,6 +3401,23 @@ async function main(): Promise<void> {
       ];
     }),
     new Set([1, 2, 3, 4, 5, 6]),
+  );
+
+  const scaling = targetMetaList.flatMap(
+    (tm) => (benchByTarget[tm.id]!.scaling as ScalingResult[] | undefined) ?? [],
+  );
+  printTable(
+    `SCALING: COST OF ONE OPERATION AS THE STATE AROUND IT GROWS (${engine})`,
+    ['Case', 'n', 'ns/op', 'n (large)', 'ns/op (large)', 'Growth'],
+    scaling.map((c) => [
+      c.label,
+      `${c.sizes[0]}`,
+      `${c.nsPerOp[0]}`,
+      `${c.sizes[1]}`,
+      `${c.nsPerOp[1]}`,
+      `${c.growth}x`,
+    ]),
+    new Set([1, 2, 3, 4, 5]),
   );
 
   printTable(

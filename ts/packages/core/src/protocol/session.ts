@@ -1,4 +1,4 @@
-import { TransactionHistory, isLocalChange, isLocalWrite, remember } from './history.ts';
+import { RecentIds, TransactionHistory, isLocalChange, isLocalWrite, remember } from './history.ts';
 import {
   applyCollectionPatchToBinding,
   materializeCollectionDeltas,
@@ -28,6 +28,7 @@ import type { ReactiveScope, Unsubscribe, WritableSignal } from '../core/types.t
 import {
   WIRE_PROTOCOL_VERSION,
   WireNackError,
+  frameOf,
   negotiateCapabilities,
   type AckFrame,
   type ErrorFrame,
@@ -146,12 +147,9 @@ export class ReplayLog {
     if (target > this._headSeq || oldest === undefined || target + 1n < oldest) {
       return { kind: 'expired', headSeq: toWireSeq(this._headSeq) };
     }
-    const out: PatchFrame[] = [];
-    for (let i = 0; i < this._entries.length; i++) {
-      const entry = this._entries[i]!;
-      if (entry.seq > target) out.push(entry.frame);
-    }
-    return { kind: 'patches', frames: out };
+    // Entries are numbered without gaps.
+    const frames = this._entries.slice(Number(target + 1n - oldest)).map((e) => e.frame);
+    return { kind: 'patches', frames };
   }
 }
 
@@ -359,11 +357,11 @@ export function createWireSession(
     opts?.fieldDeltas !== undefined ? opts.fieldDeltas : negotiated.includes('fields');
   const history = new TransactionHistory(opts?.historySize);
   /** Received transactions that came in an ack or nack. */
-  const answered = new Set<string>();
+  const answered = new RecentIds();
   /** Transactions completed without their answer. */
-  const completed = new Set<string>();
+  const completed = new RecentIds();
   /** Own transactions whose sequenced broadcast was not applied, being an echo. */
-  const echoed = new Set<string>();
+  const echoed = new RecentIds();
   const gapBuffer = new Map<bigint, PatchFrame>();
   const pendingOptimistic = new Map<string, PendingOptimisticEntry>();
 
@@ -402,9 +400,7 @@ export function createWireSession(
 
   /** Sends a v5 frame made of the defined entries of `body`. */
   const post = (body: Record<string, unknown> & { readonly type: WireFrame['type'] }): void => {
-    const frame: Record<string, unknown> = { v: WIRE_PROTOCOL_VERSION };
-    for (const k in body) if (body[k] !== undefined) frame[k] = body[k];
-    sendFrame(frame as unknown as WireFrame);
+    sendFrame(frameOf({ v: WIRE_PROTOCOL_VERSION, ...body }));
   };
 
   const clearHeartbeatTimers = (): void => {
@@ -918,11 +914,11 @@ export function createWireSession(
             if (!isSynced(name)) continue;
             const binding = collectionBindings.get(name);
             if (!binding) continue;
-            binding.collection.clear();
-            for (let i = 0; i < rows.length; i++) {
-              const item = binding.decodeItem ? binding.decodeItem(rows[i]) : rows[i];
-              binding.collection.upsert(item);
-            }
+            const { collection } = binding;
+            const items = binding.decodeItem ? rows.map((row) => binding.decodeItem!(row)) : rows;
+            collection.clear();
+            if (collection.upsertMany) collection.upsertMany(items);
+            else for (const item of items) collection.upsert(item);
           }
           continueFrom(seq);
           supersede(

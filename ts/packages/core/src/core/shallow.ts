@@ -1,4 +1,4 @@
-const hasOwn = Object.hasOwn;
+const hasOwn = (o: object, k: PropertyKey): boolean => Object.hasOwn(o, k);
 
 interface EqualsProtocol {
   equals(other: unknown): unknown;

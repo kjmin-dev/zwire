@@ -3,6 +3,7 @@ import {
   AtomNode,
   ComputedNode,
   ScopeImpl,
+  bump,
   SharedAtomExt,
   applyAtomEffectiveValue,
   defineProp,
@@ -14,6 +15,8 @@ import {
   getCommittedValue,
   getCommittedVersion,
   isDraftStoreTarget,
+  needsSnapshot,
+  patchKeys,
   popWriteCapture,
   propagate,
   pushWriteCapture,
@@ -30,6 +33,7 @@ import {
   type DraftStoreTarget,
   type LayerIntentRecord,
   type LiftedWritableSignal,
+  type StoreKeyWrite,
   type WriteCaptureFn,
   type WriteCaptureHandle,
 } from '../core/internal.ts';
@@ -90,12 +94,25 @@ export class StmConflictError extends Error {
 type TransactionScope = ScopeImpl & { _layerSequence?: number };
 const NO_ERR = {};
 
+/** The last record of an atom remembers what the whole fold gave, and for which base version. */
+interface IntentTip extends LayerIntentRecord<any> {
+  ver: number;
+  val: unknown;
+}
+
+/** Drops what the fold gave: the records before `tip`, or itself, have changed. */
+function resetTip(tip: IntentTip): void {
+  tip.ver = -1;
+  tip.val = undefined;
+}
+
 type UndoEntry = [prevBase: unknown, prevBaseVer: number, prevEff: unknown, prevEffVer: number];
 type WriteRecord = [
   target: AtomNode<any> | DraftStoreTarget<any>,
   prevBase: unknown,
   nextBase: unknown,
   prevBaseVer: number,
+  key?: StoreKeyWrite,
 ];
 
 function resolveTarget<T>(
@@ -122,15 +139,19 @@ function stripLayerIntents(
     const rec = intents[i]!;
     if (rec.layer !== layer) intents[w++] = rec;
   }
-  intents.length = w;
+  if (w < intents.length) {
+    intents.length = w;
+    if (w > 0) resetTip(intents[w - 1] as IntentTip);
+  }
   if (w === 0 && !keepEmpty) ext.intents = undefined;
 }
 
 function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
-  const [prevBase, prevBaseVer, prevEff, prevEffVer] = entry;
+  const [prevBase, , prevEff, prevEffVer] = entry;
   const ext = atom._ext as SharedAtomExt<any> | undefined;
   if (ext === undefined) {
-    restoreAtomBase(atom, prevBase, prevBaseVer);
+    // Effects that saw another value, such as the one of a layer that is gone, must run.
+    restoreAtomBase(atom, prevBase, valuesEqual(atom._eq, prevEff, prevBase) ? prevEffVer : -1);
     return;
   }
   if (ext.intents?.length === 0) ext.intents = undefined;
@@ -145,7 +166,7 @@ function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
   if (valuesEqual(eq, prevEff, nextEff)) {
     if (!valuesEqual(eq, atom._val, nextEff)) {
       atom._val = nextEff;
-      atom._version++;
+      bump(atom);
       if (atom._subs) propagate(atom, atom._subs, atom._scope);
       ext.onValueChange?.(atom, nextEff);
     }
@@ -153,7 +174,7 @@ function rollbackAtom(atom: AtomNode<any>, entry: UndoEntry): void {
     if (!baseSame) ext.onBaseChange?.(atom, oldBase, prevBase);
     return;
   }
-  restoreAtomBase(atom, prevBase, prevEffVer);
+  restoreAtomBase(atom, prevBase, -1);
   if (!baseSame) ext.onBaseChange?.(atom, oldBase, prevBase);
 }
 
@@ -193,10 +214,19 @@ function runAtomic(
 ): void {
   let bw: WriteRecord[] | undefined;
   let storeUndo: Map<DraftStoreTarget<any>, unknown> | undefined;
+  /** Stores whose writes are passed on, the first of them with snapshots. */
+  let sent: Set<unknown> | undefined;
   let mux!: WriteCaptureHandle;
   let rollingBack = false;
-  const capture: WriteCaptureFn = (target, prevBase, nextBase, prevBaseVer) => {
-    if (rollingBack) return;
+  const capture: WriteCaptureFn = (target, prevBase, nextBase, prevBaseVer, key) => {
+    if (rollingBack) return undefined;
+    if (prevBaseVer < -1) {
+      // Undoing a store takes the snapshot from before its first write only.
+      return (
+        !storeUndo?.has(target as DraftStoreTarget<any>) ||
+        (!sent?.has(target) && shouldForwardCapturedWrite(mux, -1))
+      );
+    }
     if (prevBaseVer < 0) {
       const su = (storeUndo ??= new Map());
       const s = target as DraftStoreTarget<any>;
@@ -215,8 +245,15 @@ function runAtomic(
       }
     }
     if (shouldForwardCapturedWrite(mux, prevBaseVer)) {
-      (bw ??= []).push([target, prevBase, nextBase, prevBaseVer]);
+      if (key !== undefined && nextBase === undefined && !sent?.has(target)) {
+        // The first observer attached during this write.
+        nextBase = (target as DraftStoreTarget<any>)._draftRead('committed');
+        prevBase = patchKeys(nextBase as object, [key], true);
+      }
+      (bw ??= []).push([target, prevBase, nextBase, prevBaseVer, key]);
+      if (prevBaseVer < 0) (sent ??= new Set()).add(target);
     }
+    return undefined;
   };
   mux = pushWriteCapture(sc, capture);
   try {
@@ -233,7 +270,21 @@ function runAtomic(
     throw err;
   }
   popWriteCapture(sc, mux, capture);
-  if (bw) for (const r of bw) emitCapturedWrite(mux, ...r);
+  if (bw === undefined) return;
+  const known = new Map<unknown, { d: any; w: StoreKeyWrite[] }>();
+  for (const r of bw) {
+    const [target, , next, ver, key] = r;
+    const at = known.get(target);
+    if (key !== undefined && next === undefined && at !== undefined) {
+      // Its snapshots were skipped, but an observer may have attached since.
+      if (sc._inst && needsSnapshot(sc._inst, target as DraftStoreTarget<any>)) {
+        r[1] = at.w.length ? patchKeys(at.d, at.w) : at.d;
+        r[2] = at.d = patchKeys(r[1] as object, [key]);
+        at.w = [];
+      } else at.w.push(key);
+    } else if (ver < 0) known.set(target, { d: next, w: [] });
+    emitCapturedWrite(mux, ...r);
+  }
 }
 
 function finishSettleAtom(atom: AtomNode<any>): void {
@@ -269,21 +320,38 @@ class OptimisticLayerImpl implements OptimisticLayer {
     const { atom, updater: lifted } = resolveTarget(sig, updater);
     assertScope(atom._scope, this._sc);
     const ext = ensureAtomExt(atom);
-    const rec: LayerIntentRecord<any> = { layer: this, updater: lifted };
+    const rec: IntentTip = { layer: this, updater: lifted, ver: -1, val: undefined };
     const intents = (ext.intents ??= []);
     let idx = intents.length;
+    const tip = idx > 0 ? (intents[idx - 1] as IntentTip) : undefined;
+    const ver = ext.baseVer;
     while (idx > 0 && intents[idx - 1]!.layer._seq > this._seq) idx--;
     if (idx === intents.length) intents.push(rec);
     else intents.splice(idx, 0, rec);
     let nextEff: unknown;
     try {
-      nextEff = foldAtomIntents(ext);
+      const known = tip !== undefined && tip.ver === ver && intents[intents.length - 1] === rec;
+      if (known) nextEff = lifted(tip.val);
+      // An updater may write to this atom itself, or have changed the value it got in place.
+      if (
+        !known ||
+        Object(nextEff) === tip.val ||
+        intents[intents.length - 1] !== rec ||
+        ext.baseVer !== ver
+      ) {
+        nextEff = foldAtomIntents(ext);
+      }
     } catch (err) {
       const rm = intents.indexOf(rec);
       if (rm >= 0) intents.splice(rm, 1);
       if (intents.length === 0) ext.intents = undefined;
+      else resetTip(intents[intents.length - 1] as IntentTip);
       throw err;
     }
+    if (tip !== undefined) resetTip(tip);
+    const last = intents[intents.length - 1] as IntentTip;
+    last.ver = ver;
+    last.val = nextEff;
     const t0 = this._t0;
     if (t0 === undefined) {
       this._t0 = atom;

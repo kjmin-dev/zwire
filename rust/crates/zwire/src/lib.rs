@@ -40,6 +40,8 @@ pub use zwire_protocol as protocol;
 pub use zwire_tx as tx;
 
 #[cfg(all(feature = "core", feature = "collections"))]
+mod key_revisions;
+#[cfg(all(feature = "core", feature = "collections"))]
 mod pure_reactive_collection;
 #[cfg(all(feature = "core", feature = "collections"))]
 pub use pure_reactive_collection::PureReactiveCollection;

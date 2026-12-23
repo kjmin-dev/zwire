@@ -34,6 +34,8 @@ hold.settle(() => balance.set(1350));
 console.log(display.get()); // "$1350"
 ```
 
+Updaters must be pure: compute the result from the argument alone and return a new value instead of changing the argument in place. `zwire` decides when they run. A new update may be applied on top of the current result without re-running the earlier ones, while a rebase or a revert replays every remaining one. An updater that reads another signal therefore picks up its latest value only at the next replay; pass such a value in from outside (`const r = rate.get(); layer.update(price, (p) => p * r)`).
+
 In Rust (`zwire-tx` / `zwire::tx`), the semantics are identical:
 
 ```rust

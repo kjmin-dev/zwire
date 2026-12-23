@@ -19,6 +19,9 @@ use zwire_collections::Collection;
 use crate::CollectionChange;
 use crate::change_feed::Changes;
 
+/// Rows a commit displaced, usually none or one, to be dropped outside of locks.
+pub(crate) type Removed<T> = Changes<T>;
+
 /// User callbacks that define a collection's keys and order.
 pub(crate) struct Policy<'a, T, K> {
     pub(crate) get_id: &'a dyn Fn(&T) -> K,
@@ -291,7 +294,7 @@ where
         rev: u64,
         source: S,
         rows: Rows<T, K>,
-        removed: &mut Vec<T>,
+        removed: &mut Removed<T>,
     ) {
         self.truncate(base, removed);
         if rows.cleared {
@@ -315,7 +318,7 @@ where
         });
     }
 
-    fn truncate(&mut self, base: u64, removed: &mut Vec<T>) {
+    fn truncate(&mut self, base: u64, removed: &mut Removed<T>) {
         if self.last_rev() <= base {
             return;
         }
@@ -398,7 +401,7 @@ where
         &mut self,
         rev: u64,
         create: impl FnOnce() -> Collection<T, K, Id, Cmp, Flt>,
-        removed: &mut Vec<T>,
+        removed: &mut Removed<T>,
     ) {
         if self.sorted.is_none() {
             self.sorted = Some((0, create()));
@@ -407,7 +410,7 @@ where
     }
 
     /// Moves the sorted rows forward or back to `rev`.
-    fn sort_at(&mut self, rev: u64, removed: &mut Vec<T>) {
+    fn sort_at(&mut self, rev: u64, removed: &mut Removed<T>) {
         let Some((from, mut col)) = self.sorted.take() else {
             return;
         };
@@ -531,7 +534,7 @@ where
         rev: u64,
         rows: Rows<T, K>,
         track: bool,
-        removed: &mut Vec<T>,
+        removed: &mut Removed<T>,
     ) -> Changes<CollectionChange<T, K>>
     where
         T: PartialEq,

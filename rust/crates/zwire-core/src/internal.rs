@@ -88,6 +88,11 @@ pub trait DraftInterceptor {
     ) -> Result<(), CoreError>;
     /// Intercepts a computed read during a draft.
     fn read_computed(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, CoreError>;
+    /// Hands over the value staged for `id`, if any. The caller stages the next one.
+    fn take_staged(&self, id: NodeId) -> Option<AnyVal> {
+        let _ = id;
+        None
+    }
     /// Keeps `guard`, which owns atoms that a read of `id` depends on, until the draft is closed.
     fn retain(&self, id: NodeId, guard: &dyn Fn() -> Rc<dyn Any>) {
         let _ = (id, guard);
@@ -182,11 +187,11 @@ pub fn restore_atom_snapshot(
     scope: &Scope,
     id: NodeId,
     prev_base: AnyVal,
-    prev_base_ver: u64,
+    _prev_base_ver: u64,
     prev_eff: &AnyVal,
     prev_eff_ver: u64,
 ) {
-    scope.restore_atom_snapshot_impl(id, prev_base, prev_base_ver, prev_eff, prev_eff_ver);
+    scope.restore_atom_snapshot_impl(id, prev_base, prev_eff, prev_eff_ver);
 }
 
 /// Returns `true` while a `Draft` interceptor is currently active on `scope`.
@@ -201,6 +206,37 @@ pub fn retain_in_draft(scope: &Scope, id: NodeId, guard: impl Fn() -> Rc<dyn Any
     if let Some(draft) = scope.active_draft_impl() {
         draft.retain(id, &guard);
     }
+}
+
+/// Changes the value of atom `id` in the active draft. Copies it only if the draft has not staged
+/// one yet or somebody else holds it.
+///
+/// `change` must not read the atom.
+pub fn change_in_draft<T: Clone + 'static, R>(
+    scope: &Scope,
+    id: NodeId,
+    change: impl FnOnce(&mut T) -> R,
+) -> Result<R, CoreError> {
+    let draft = scope.active_draft_impl().ok_or(CoreError::Disposed)?;
+    let staged = draft.take_staged(id);
+    let was_staged = staged.is_some();
+    let value = staged.map_or_else(|| draft.read_atom(scope, id), Ok)?;
+    // Whatever happens, a value that was staged stays staged.
+    let mut value = DropGuard::new(value, |value| {
+        if was_staged {
+            let _ = draft.write_atom(scope, id, value);
+        }
+    });
+    if Rc::get_mut(&mut value).is_none() {
+        let copy = value.downcast_ref::<T>().cloned();
+        *value = Rc::new(copy.ok_or(CoreError::TypeMismatch)?);
+    }
+    let result = Rc::get_mut(&mut value)
+        .and_then(|value| value.downcast_mut::<T>())
+        .map(change)
+        .ok_or(CoreError::TypeMismatch)?;
+    draft.write_atom(scope, id, DropGuard::dismiss(value))?;
+    Ok(result)
 }
 
 /// Temporarily installs or clears the active [`DraftInterceptor`] on `scope`, restoring the

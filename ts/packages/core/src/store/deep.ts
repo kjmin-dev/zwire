@@ -3,14 +3,19 @@ import {
   AtomNode,
   ComputedNode,
   ScopeImpl,
+  bump,
   createAtom,
   defineProp,
   emitAtom,
+  needsSnapshot,
+  patchKeys,
   resolveScope,
   runBatch,
   runUntracked,
+  skipsSnapshot,
   subscribe,
   type DraftStoreTarget,
+  type StoreKeyWrite,
 } from '../core/internal.ts';
 import type {
   Atom,
@@ -162,7 +167,7 @@ function pruneTrie(node: PathTrieNode): void {
   if (ch === undefined || live(ch.get(node._k!)) !== node) return;
   ch.delete(node._k!);
   node._tr.n--;
-  node._sig._version++;
+  bump(node._sig);
   if (ch.size === 0) {
     pa._ch = undefined;
     pruneTrie(pa);
@@ -427,7 +432,7 @@ function bumpSig(sig: AtomNode<number>): void {
     emitAtom(sig, sig._val + 1);
   } else {
     sig._val++;
-    sig._version++;
+    bump(sig);
   }
 }
 
@@ -485,13 +490,29 @@ function applyDeepSet<T extends Record<string, any>>(s: DeepStoreImpl<T>, next: 
   const onSW = s._sc._inst?.onStoreWrite;
   if (rt._ch === undefined && rt._sig._subs === undefined && onSW === undefined) {
     rt._sig._val++;
-    rt._sig._version++;
+    bump(rt._sig);
     return;
   }
   runBatch(s._sc, () => {
     diffTrie(rt, prev, next, false);
     if (onSW !== undefined) onSW(s, prev, next);
   });
+}
+
+function reportKeyWrite<T extends Record<string, any>>(
+  s: DeepStoreImpl<T>,
+  prev: T,
+  kw: StoreKeyWrite | undefined,
+): void {
+  const inst = s._sc._inst;
+  if (inst?.onStoreWrite === undefined) return;
+  // An observer may have attached during the write.
+  if (kw !== undefined && (kw.on === inst.onStoreWrite || !needsSnapshot(inst, s))) {
+    inst.onStoreWrite(s, undefined, undefined, kw);
+    return;
+  }
+  s._sh = true;
+  inst.onStoreWrite(s, kw === undefined ? prev : patchKeys(s._d, [kw], true), s._d, kw);
 }
 
 class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, DraftStoreTarget<T> {
@@ -573,11 +594,17 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     const hadKey = Object.hasOwn(prev, k);
     if (hadKey && Object.is(prevVal, value)) return;
 
-    const onSW = this._sc._inst?.onStoreWrite;
+    const inst = this._sc._inst;
+    const observed = inst?.onStoreWrite !== undefined;
+    const kw: StoreKeyWrite | undefined =
+      observed && skipsSnapshot(inst, this, prev)
+        ? { k, had: hadKey, prev: prevVal, has: true, next: value, on: inst.onStoreWrite }
+        : undefined;
+    const snaps = observed && kw === undefined;
     let next: Record<PropertyKey, unknown>;
-    if (this._sh || onSW !== undefined) {
+    if (this._sh || snaps) {
       next = Object.assign(Object.getPrototypeOf(prev) === null ? Object.create(null) : {}, prev);
-      this._sh = onSW !== undefined;
+      this._sh = snaps;
     } else {
       next = prev;
     }
@@ -586,9 +613,9 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
 
     const rt = this._rt;
     const child = live(rt._ch?.get(k));
-    if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
+    if (child === undefined && rt._sig._subs === undefined && !observed) {
       rt._sig._val++;
-      rt._sig._version++;
+      bump(rt._sig);
       return;
     }
 
@@ -597,7 +624,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
       if (child !== undefined) {
         diffTrie(child, prevVal, value, !hadKey);
       }
-      if (onSW !== undefined) onSW(this, prev, next);
+      if (observed) reportKeyWrite(this, prev, kw);
     });
   }
 
@@ -611,11 +638,17 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     const prev = this._d;
     if (!Object.hasOwn(prev, k)) return;
     const prevVal = (prev as any)[k];
-    const onSW = this._sc._inst?.onStoreWrite;
+    const inst = this._sc._inst;
+    const observed = inst?.onStoreWrite !== undefined;
+    const kw: StoreKeyWrite | undefined =
+      observed && skipsSnapshot(inst, this, prev)
+        ? { k, had: true, prev: prevVal, has: false, next: undefined, on: inst.onStoreWrite }
+        : undefined;
+    const snaps = observed && kw === undefined;
     let next: Record<PropertyKey, unknown>;
-    if (this._sh || onSW !== undefined) {
+    if (this._sh || snaps) {
       next = Object.assign(Object.getPrototypeOf(prev) === null ? Object.create(null) : {}, prev);
-      this._sh = onSW !== undefined;
+      this._sh = snaps;
     } else {
       next = prev;
     }
@@ -624,9 +657,9 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
 
     const rt = this._rt;
     const child = live(rt._ch?.get(k));
-    if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
+    if (child === undefined && rt._sig._subs === undefined && !observed) {
       rt._sig._val++;
-      rt._sig._version++;
+      bump(rt._sig);
       return;
     }
 
@@ -635,7 +668,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
       if (child !== undefined) {
         diffTrie(child, prevVal, undefined, true);
       }
-      if (onSW !== undefined) onSW(this, prev, next);
+      if (observed) reportKeyWrite(this, prev, kw);
     });
   }
 

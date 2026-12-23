@@ -85,6 +85,18 @@ export interface DraftInterceptor {
   writeKey(store: DraftStoreTarget, key: string | symbol, val: unknown, isDel?: boolean): void;
 }
 
+/** A committed write to one key of a store that holds a plain record. */
+export interface StoreKeyWrite {
+  readonly k: string | symbol;
+  readonly had: boolean;
+  readonly prev: unknown;
+  /** False if the key was deleted. */
+  readonly has: boolean;
+  readonly next: unknown;
+  /** The hook that needed no snapshots before the write. A new observer replaces it. */
+  readonly on: ScopeInstrumentation['onStoreWrite'];
+}
+
 export interface ScopeInstrumentation {
   onCreate?: (node: DepNode, label?: string) => void;
   onWrite?: (
@@ -98,7 +110,15 @@ export interface ScopeInstrumentation {
     layerId: number,
     target?: AtomNode<any>,
   ) => void;
-  onStoreWrite?: (store: DraftStoreTarget<any>, prevBase: unknown, nextBase: unknown) => void;
+  /** Gets snapshots of the store, or the `key` that was written if no observer needs them. */
+  onStoreWrite?: (
+    store: DraftStoreTarget<any>,
+    prevBase: unknown,
+    nextBase: unknown,
+    key?: StoreKeyWrite,
+  ) => void;
+  /** Asked before a write to one key, as a snapshot costs a copy of the store. Default: true. */
+  needsSnapshot?: (store: DraftStoreTarget<any>) => boolean;
   onCompute?: (comp: ComputedNode<any>, changed: boolean, durationMs: number) => void;
   onFlush?: (effectCount: number) => void;
   onError?: (err: unknown, source: 'compute' | 'effect' | 'flushHook') => void;
@@ -112,7 +132,7 @@ const F_PULL_MASK = F_DIRTY | F_PENDING | F_ERROR;
 export const noop: () => void = (): void => {};
 export const NO_ERR: Record<string, never> = {};
 
-let _syncEvalScope: ScopeImpl | undefined;
+export let syncEvalScope: ScopeImpl | undefined;
 let _makeFallbackComputed: ((scope: ScopeImpl, fn: () => any) => DepNode) | undefined;
 
 export function registerComputedFallback(
@@ -121,12 +141,8 @@ export function registerComputedFallback(
   _makeFallbackComputed = factory;
 }
 
-export function getSyncEvalScope(): ScopeImpl | undefined {
-  return _syncEvalScope;
-}
-
 export function setSyncEvalScope(scope: ScopeImpl | undefined): void {
-  _syncEvalScope = scope;
+  syncEvalScope = scope;
 }
 
 export function mkLink(d: DepNode, s: SubNode, v: number, p?: Link, n?: Link): Link {
@@ -228,6 +244,7 @@ export function unlinkSub(link: Link, rollingBack = false): void {
 function unwatch(dep: DepNode, rollingBack: boolean): void {
   const df = dep.flags;
   let firstErr: unknown = NO_ERR;
+  dep.flags = df & ~F_WATCHING;
   if (df & F_IS_COMPUTED) {
     const comp = dep as ComputedNode<any>;
     dep.flags = (df & ~(F_WATCHING | F_PENDING)) | F_UNWATCHED;
@@ -239,8 +256,6 @@ function unwatch(dep: DepNode, rollingBack: boolean): void {
         if (firstErr === NO_ERR) firstErr = err;
       }
     }
-  } else {
-    dep.flags = df & ~F_WATCHING;
   }
   if (df & F_HAS_HOOKS) {
     const e = fireHooks(dep, 1);
@@ -350,11 +365,11 @@ function drainHooks(scope: ScopeImpl, hooks: Set<() => void>): void {
       hooks.delete(fn);
       fn();
     }
-    if (hooks.size === 0 && scope._flushHooks === hooks) scope._flushHooks = undefined;
   } catch (err) {
-    if (hooks.size === 0 && scope._flushHooks === hooks) scope._flushHooks = undefined;
     scope._lastHookErr = err;
     throw err;
+  } finally {
+    if (hooks.size === 0 && scope._flushHooks === hooks) scope._flushHooks = undefined;
   }
 }
 
@@ -364,17 +379,13 @@ function _drain(scope: ScopeImpl): number {
   for (;;) {
     const hooks = scope._flushHooks;
     if (hooks !== undefined) {
-      if (hooks.size > 0) {
-        drainHooks(scope, hooks);
-        continue;
-      }
-      scope._flushHooks = undefined;
+      drainHooks(scope, hooks);
+      continue;
     }
     const eff = scope._qh;
     if (eff === undefined) return count;
-    const next = eff._q;
+    if ((scope._qh = eff._q) === undefined) scope._qt = undefined;
     eff._q = undefined;
-    if ((scope._qh = next) === undefined) scope._qt = undefined;
     if (((eff.flags &= ~F_QUEUED) & F_DISPOSED) === 0) {
       const link = eff._d;
       const tgt = link.d;
@@ -433,16 +444,15 @@ function reportDrainErr(scope: ScopeImpl, err: unknown): void {
 }
 
 function _drainErr(scope: ScopeImpl, firstErr: unknown): number {
-  reportDrainErr(scope, firstErr);
-  let count = 0;
-  while (scope._qh || scope._flushHooks?.size) {
+  for (let err = firstErr; ;) {
+    reportDrainErr(scope, err);
     try {
-      count += _drain(scope);
+      // Returns only once nothing is left.
+      return _drain(scope);
     } catch (e) {
-      reportDrainErr(scope, e);
+      err = e;
     }
   }
-  return count;
 }
 
 function flushScopeNow(scope: ScopeImpl): void {
@@ -459,8 +469,7 @@ function flushScopeNow(scope: ScopeImpl): void {
   } finally {
     scope._sub = prevSub;
     scope._batchDepth--;
-    const inst = scope._inst;
-    if (inst !== undefined && inst.onFlush !== undefined) inst.onFlush(count);
+    scope._inst?.onFlush?.(count);
   }
 }
 
@@ -470,11 +479,7 @@ function scheduleFlush(scope: ScopeImpl): void {
   try {
     scope._sched!(() => {
       scope._schedPending = false;
-      if (
-        !scope._disposed &&
-        scope._batchDepth === 0 &&
-        (scope._qh !== undefined || (scope._flushHooks !== undefined && scope._flushHooks.size > 0))
-      ) {
+      if (!scope._disposed && scope._batchDepth === 0 && (scope._qh || scope._flushHooks?.size)) {
         flushScopeNow(scope);
       }
     });
@@ -492,9 +497,19 @@ export function flushScope(scope: ScopeImpl): void {
   flushScopeNow(scope);
 }
 
+/**
+ * Marks a node as changed. The scope counts every such change, which lets a computed over many
+ * atoms prove itself current with one comparison: no `_version` may move without this, except on
+ * F_EXTERNAL nodes, whose readers never rely on the scope's count.
+ */
+export function bump(node: DepNode): void {
+  node._version++;
+  node._scope._version++;
+}
+
 export function emitAtom<T>(node: AtomNode<T>, val: T): void {
   node._val = val;
-  node._version++;
+  bump(node);
   const subs = node._subs;
   if (subs !== undefined) {
     const sc = node._scope;
@@ -503,16 +518,15 @@ export function emitAtom<T>(node: AtomNode<T>, val: T): void {
   }
 }
 
-function setAtomSlow<T>(node: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {
-  const sc = node._scope;
-  if (sc._draft) sc._draft.writeAtom(node, next, raw);
-  else node._ext!.write(node, raw ? () => next as T : next);
-}
-
 function setAtom<T>(node: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean): void {
   const sc = node._scope;
-  if (sc._draft !== undefined || node._ext !== undefined) {
-    setAtomSlow(node, next, raw);
+  const ext = node._ext;
+  if (sc._draft !== undefined) {
+    sc._draft.writeAtom(node, next, raw);
+    return;
+  }
+  if (ext !== undefined) {
+    ext.write(node, raw ? () => next as T : next);
     return;
   }
   const prev = node._val;
@@ -521,11 +535,10 @@ function setAtom<T>(node: AtomNode<T>, next: T | ((prev: T) => T), raw: boolean)
   if (eq !== undefined ? eq(prev, val) : Object.is(prev, val)) return;
   const prevVer = node._version;
   node._val = val;
-  node._version = prevVer + 1;
+  bump(node);
   const subs = node._subs;
   if (subs !== undefined) propagate(node, subs, sc);
-  const inst = sc._inst;
-  if (inst !== undefined && inst.onWrite !== undefined) inst.onWrite(node, prev, val, prevVer);
+  sc._inst?.onWrite?.(node, prev, val, prevVer);
   if (sc._batchDepth === 0 && sc._qh !== undefined) flushScope(sc);
 }
 
@@ -577,8 +590,8 @@ export function registerScopeCleanup(sc: ScopeImpl, fn: CleanupFn): Unsubscribe 
 export function registerScopeKey(sc: ScopeImpl, key: string, signal: WritableSignal<any>): void {
   if (sc._disposed) return;
   const keyed: KeyedSignals = (sc._keyed ??= new Map());
+  keyed.reverse?.add(key, signal);
   keyed.set(key, signal);
-  keyed.reverse = undefined;
 }
 
 /** Ends a subscription, or an `own()` cleanup, which has no link. */
@@ -727,14 +740,7 @@ export class AtomNode<T = any> extends BaseNode<T> implements Atom<T> {
       const sc = this._scope;
       return sc._draft !== undefined ? sc._draft.readAtom(this) : this._val;
     }
-    const sc = this._scope;
-    const prev = sc._sub;
-    sc._sub = undefined;
-    try {
-      return this.get();
-    } finally {
-      sc._sub = prev;
-    }
+    return super.peek();
   }
 
   set(next: T | ((prev: T) => T)): void {
@@ -750,6 +756,7 @@ export class AtomNode<T = any> extends BaseNode<T> implements Atom<T> {
       if (Object.is(prev, val)) return;
       this._val = val;
       this._version++;
+      sc._version++;
       const subs = this._subs;
       if (subs !== undefined) {
         propagate(this, subs, sc);
@@ -771,6 +778,7 @@ export class AtomNode<T = any> extends BaseNode<T> implements Atom<T> {
       if (Object.is(this._val, value)) return;
       this._val = value;
       this._version++;
+      sc._version++;
       const subs = this._subs;
       if (subs !== undefined) {
         propagate(this, subs, sc);
@@ -793,7 +801,8 @@ export function resolveDepNode(sig: unknown): DepNode | undefined {
 }
 
 interface KeyedSignals extends Map<string, WritableSignal<any>> {
-  reverse?: WeakMap<object, string>;
+  /** Index kept by the protocol module, told of a key before it is set. */
+  reverse?: { add(key: string, signal: WritableSignal<any>): void };
 }
 
 export class ScopeImpl implements ReactiveScope {
@@ -801,7 +810,11 @@ export class ScopeImpl implements ReactiveScope {
   declare _disposed: boolean;
   declare _batchDepth: number;
   declare _c: number;
+  /** Changes made in this scope, see `bump()`. */
+  declare _version: number;
   declare _ep: number;
+  /** `_c` plus how many reads in a row had to search the links, see `isLinked()`. */
+  declare _ls: number;
   declare _stk: Link[];
   declare _sub: ComputedNode<any> | undefined;
   declare _qh: EffectNode | undefined;
@@ -833,25 +846,26 @@ export class ScopeImpl implements ReactiveScope {
   constructor(options?: ScopeOptions) {
     const isSsr = options?.mode === 'ssr';
     this.mode = isSsr ? 'ssr' : 'client';
-    this._disposed = false;
+    this._disposed = this._schedPending = this._hasExt = false;
     this._batchDepth = isSsr ? -(1 << 29) : 0;
-    this._c = 0;
-    this._ep = 0;
+    this._c = this._version = this._ep = this._ls = 0;
     this._stk = [];
-    this._sub = undefined;
-    this._qh = undefined;
-    this._qt = undefined;
-    this._eh = undefined;
-    this._hk = undefined;
-    this._draft = undefined;
-    this._flushHooks = undefined;
-    this._cleanups = undefined;
-    this._keyed = undefined;
-    this._hydrated = undefined;
-    this._tombstones = undefined;
-    this._origin = undefined;
-    this._hasExt = false;
-    this._inst = undefined;
+    this._parent =
+      this._owner =
+      this._inst =
+      this._origin =
+      this._tombstones =
+      this._hydrated =
+      this._keyed =
+      this._cleanups =
+      this._flushHooks =
+      this._draft =
+      this._hk =
+      this._eh =
+      this._qt =
+      this._qh =
+      this._sub =
+        undefined;
     const sched = options?.scheduler;
     this._sched =
       sched === 'microtask'
@@ -861,11 +875,7 @@ export class ScopeImpl implements ReactiveScope {
         : typeof sched === 'function'
           ? sched
           : undefined;
-    this._schedPending = false;
-    this._owner = undefined;
-    this._parent = undefined;
-    this._lastHookErr = NO_ERR;
-    this._lastComputeErr = NO_ERR;
+    this._lastHookErr = this._lastComputeErr = NO_ERR;
   }
 
   get disposed(): boolean {
@@ -988,7 +998,7 @@ export function batch<R>(fn: () => R, scope?: ReactiveScope): R {
 
 export function untracked<R>(fn: () => R, scope?: ReactiveScope): R {
   return runUntracked(
-    scope !== undefined ? (scope as ScopeImpl) : (_syncEvalScope ?? _defaultScope),
+    scope !== undefined ? (scope as ScopeImpl) : (syncEvalScope ?? _defaultScope),
     fn,
   );
 }

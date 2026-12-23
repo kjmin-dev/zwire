@@ -1460,3 +1460,108 @@ fn a_draft_verifies_direct_reads_of_a_dropped_transactional_collection() {
     drop(draft);
     assert_eq!(scope.live_node_count(), 1);
 }
+
+/// The version of the base value and the version that effects saw count separately, and a rollback
+/// used to mix them up where they happened to be equal.
+#[test]
+fn a_failed_settle_tells_subscribers_that_the_optimistic_value_is_gone() {
+    for base_writes in 0..4i64 {
+        for batched in [false, true] {
+            let scope = Scope::new();
+            let a = scope.atom(2i64);
+            let mut layer = OptimisticLayer::new(&scope);
+            layer.update(a, |_| 100);
+            let seen = Rc::new(Cell::new(0));
+            let last = Rc::clone(&seen);
+            let _sub = scope.subscribe(a, move |v| last.set(*v));
+            seen.set(scope.get(a));
+            for i in 0..base_writes {
+                scope.set(a, 3 + i);
+            }
+            let mut settle = || {
+                let failed: Result<(), ()> = layer.try_settle(|| {
+                    scope.set(a, 50);
+                    Err(())
+                });
+                assert!(failed.is_err());
+            };
+            if batched {
+                scope.batch(settle);
+            } else {
+                settle();
+            }
+            assert_eq!(
+                (scope.get(a), seen.get()),
+                (
+                    if base_writes == 0 { 2 } else { 2 + base_writes },
+                    scope.get(a)
+                ),
+                "{base_writes} base writes, batched: {batched}"
+            );
+        }
+    }
+}
+
+/// A layer that is gone has moved the version that effects see, but not the one of the base value.
+#[test]
+fn a_failed_settle_does_not_swallow_a_pending_change() {
+    for earlier_layers in 0..3 {
+        let scope = Scope::new();
+        let a = scope.atom(1i64);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&seen);
+        let _sub = scope.subscribe(a, move |v| log.borrow_mut().push(*v));
+        for writes in 1..4 {
+            scope.batch(|| {
+                for _ in 0..earlier_layers {
+                    let mut gone = OptimisticLayer::new(&scope);
+                    gone.update(a, |v| v + 100);
+                    gone.revert();
+                }
+                (0..writes).for_each(|_| scope.update(a, |v| v + 1));
+                let failed: Result<(), ()> = OptimisticLayer::new(&scope).try_settle(|| {
+                    scope.set(a, 50);
+                    Err(())
+                });
+                assert!(failed.is_err());
+            });
+            assert_eq!(seen.borrow().last(), Some(&scope.get(a)));
+        }
+        let runs = seen.borrow().len();
+        let failed: Result<(), ()> = OptimisticLayer::new(&scope).try_settle(|| {
+            scope.set(a, 50);
+            Err(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(seen.borrow().len(), runs, "nothing changed in the end");
+    }
+}
+
+#[test]
+fn a_second_panic_while_a_settle_rolls_back_does_not_abort() {
+    let scope = Scope::new();
+    let (a, b) = (scope.atom(1i64), scope.atom(1i64));
+    let armed = Rc::new(Cell::new(false));
+    let explode = Rc::clone(&armed);
+    let mut sibling = OptimisticLayer::new(&scope);
+    sibling.update(a, move |v| {
+        assert!(!explode.get(), "sibling intent");
+        v + 10
+    });
+    let mut layer = OptimisticLayer::new(&scope);
+    layer.update(a, |v| v + 100);
+    let payload = catch_unwind(AssertUnwindSafe(|| {
+        layer.settle_with(|| {
+            scope.set(a, 5);
+            scope.set(b, 5);
+            armed.set(true);
+            panic!("settle");
+        });
+    }))
+    .unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"settle"));
+    armed.set(false);
+    assert_eq!(scope.get(b), 1);
+    scope.set(a, 7);
+    assert_eq!(scope.get(a), 17);
+}

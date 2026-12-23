@@ -79,6 +79,19 @@
 | **B9b** 50k Rand Row Update (`µs/upd`) | **0.042** | 1,866.0 | 1,998.4 | **44,428x** / **47,580x** |
 | **B10** Popped-Frame Heap (`B/pair`) | **368** | 1,120 | 1,648 | **3.04x** / **4.48x** less RAM |
 
+### 2.3 Unwatched Reads Over Several Atoms (`B3d`)
+
+Every computed in an SSR scope is unwatched. Reading one again used to compare the version of each of its atoms; now one comparison with the scope's change count is enough ([ADR-001, section 7](ADR-001-empirical-selection.md)).
+
+| Read of an unwatched computed (`ns`) | V8 before | V8 after | JSC before | JSC after |
+| :--- | ---: | ---: | ---: | ---: |
+| 16 atoms, repeated | 67.4 | **3.5** | 35.3 | **2.5** |
+| 256 atoms, repeated | 1,018 | **3.5** | 748 | **2.5** |
+| 16 atoms, an unrelated write before every read | 61.5 | **28.2** | 44.8 | **41.0** |
+| 256 atoms, an unrelated write before every read | 852 | **348** | 612 | **422** |
+
+Measured apart from the matrix above: best of 7 processes per version, run alternately on an Apple M1 that was busy with other work, so these are minimums and not medians. The matrix in 2.1 and 2.2 predates this change and was not measured again for the same reason. In the same comparison `B1`, `B3a`, `B3b`, `B4` and `B8` stayed within noise, `B6` became about 3% slower, and `B5` about 11% on V8, most of it from earlier fixes. In the full suite `B3d` takes about 5.7 ns on V8, against 2.5 ns for `@tanstack/store`, which subscribes such computeds to their atoms and leaks them (gate G11).
+
 ---
 
 ## 3. Tree-Shaken Bundle Matrix (`Rolldown --minify` + `gzip` Level 9)
@@ -92,37 +105,42 @@ Adapter subpaths (`@zwire/<fw>/tx`, `/collections`, `/resource`, `/protocol`) im
 | `@tanstack/store { createAtom, batch }` | 3,718 | 1,484 | — | — | — |
 | `@tanstack/store { createStore, createAtom, batch }` | 4,270 | 1,631 | — | — | — |
 | `@tanstack/store (export *)` | 6,885 | 2,344 | — | — | — |
-| `@zwire/core { atom, batch }` | 7,996 | 2,934 | — | — | 3,150 standalone |
-| `@zwire/core { atom, computed, subscribe, batch }` | 12,594 | 4,386 | — | — | 4,600 standalone |
-| `@zwire/core (export *)` | 18,410 | 6,264 | — | — | 6,400 standalone |
-| `@zwire/core/tx` | 21,250 | 7,166 | 9,343 | +3,079 | 4,500 delta |
-| `@zwire/core/collections { createCollection }` | 21,073 | 6,987 | 10,161 | +3,897 | 4,500 delta |
-| `@zwire/core/collections (export *)` | 30,109 | 9,634 | 11,697 | +5,433 | 5,500 delta |
-| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 9,877 | 3,598 | 6,929 | +665 | 1,500 delta |
-| `@zwire/core/protocol (export *)` | 15,935 | 5,785 | 8,817 | +2,553 | 3,500 delta |
-| `@zwire/core/store { createObjectStore }` | 18,654 | 6,325 | 8,410 | +2,146 | 3,500 delta |
-| `@zwire/core/store { createDeepStore }` | 18,893 | 6,282 | 8,312 | +2,048 | 3,500 delta |
-| `@zwire/core/optics` | 16,487 | 5,693 | 7,742 | +1,478 | 2,500 delta |
-| `@zwire/react` | 12,832 | 4,617 | 7,260 | +996 | 1,500 delta |
-| `@zwire/vue` | 10,633 | 3,909 | 6,889 | +625 | 1,500 delta |
-| `@zwire/solid` | 10,135 | 3,717 | 6,693 | +429 | 1,500 delta |
-| `@zwire/svelte` | 10,499 | 3,849 | 6,807 | +543 | 1,500 delta |
-| `@zwire/react/tx` | 25,566 | 8,726 | 10,484 | +1,141 | 1,300 delta |
-| `@zwire/vue/tx` | 25,696 | 8,750 | 10,508 | +1,165 | 1,300 delta |
-| `@zwire/solid/tx` | 25,345 | 8,636 | 10,392 | +1,049 | 1,300 delta |
-| `@zwire/svelte/tx` | 25,371 | 8,648 | 10,413 | +1,070 | 1,300 delta |
-| `@zwire/react/collections` | 8,723 | 3,275 | 11,885 | +188 | 500 delta |
-| `@zwire/vue/collections` | 9,153 | 3,436 | 12,038 | +341 | 500 delta |
-| `@zwire/solid/collections` | 8,912 | 3,329 | 11,924 | +227 | 500 delta |
-| `@zwire/svelte/collections` | 9,125 | 3,438 | 12,034 | +337 | 500 delta |
-| `@zwire/react/resource` | 9,133 | 3,393 | 7,482 | +279 | 600 delta |
-| `@zwire/vue/resource` | 9,317 | 3,476 | 7,566 | +363 | 600 delta |
-| `@zwire/solid/resource` | 9,423 | 3,483 | 7,548 | +345 | 600 delta |
-| `@zwire/svelte/resource` | 9,205 | 3,418 | 7,516 | +313 | 600 delta |
-| `@zwire/react/protocol` | 8,910 | 3,281 | 8,985 | +168 | 500 delta |
-| `@zwire/vue/protocol` | 9,161 | 3,436 | 9,116 | +299 | 500 delta |
-| `@zwire/solid/protocol` | 8,974 | 3,293 | 8,999 | +182 | 500 delta |
-| `@zwire/svelte/protocol` | 8,762 | 3,214 | 8,943 | +126 | 500 delta |
+| `@zwire/core { atom, batch }` | 7,675 | 2,892 | — | — | 3,150 standalone |
+| `@zwire/core { atom, computed, subscribe, batch }` | 12,808 | 4,714 | — | — | 4,750 standalone |
+| `@zwire/core (export *)` | 19,656 | 6,894 | — | — | 6,950 standalone |
+| `@zwire/core/tx` | 24,029 | 8,401 | 10,909 | +4,015 | 4,500 delta |
+| `@zwire/core/collections { createCollection }` | 21,273 | 7,185 | 10,876 | +3,982 | 4,500 delta |
+| `@zwire/core/collections (export *)` | 34,939 | 11,471 | 13,887 | +6,993 | 7,000 delta |
+| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 9,775 | 3,634 | 7,608 | +714 | 1,500 delta |
+| `@zwire/core/protocol { createSyncBridge }` | 14,671 | 5,544 | 9,541 | +2,647 | 3,500 delta |
+| `@zwire/core/protocol (export *)` | 42,146 | 14,084 | 17,523 | +10,629 | 10,750 delta |
+| `@zwire/core/store { createObjectStore }` | 21,020 | 7,389 | 9,544 | +2,650 | 3,500 delta |
+| `@zwire/core/store { createDeepStore }` | 21,205 | 7,386 | 9,522 | +2,628 | 3,500 delta |
+| `@zwire/core/optics` | 19,582 | 6,916 | 9,346 | +2,452 | 2,500 delta |
+| `@zwire/react` | 8,148 | 3,201 | 7,986 | +1,092 | 1,500 delta |
+| `@zwire/vue` | 7,106 | 2,934 | 7,733 | +839 | 1,500 delta |
+| `@zwire/solid` | 6,423 | 2,629 | 7,444 | +550 | 1,500 delta |
+| `@zwire/svelte` | 6,753 | 2,704 | 7,502 | +608 | 1,500 delta |
+| `@zwire/react/tx` | 29,136 | 10,194 | 12,263 | +1,354 | 1,500 delta |
+| `@zwire/vue/tx` | 29,032 | 10,138 | 12,208 | +1,299 | 1,500 delta |
+| `@zwire/solid/tx` | 28,819 | 10,065 | 12,136 | +1,227 | 1,500 delta |
+| `@zwire/svelte/tx` | 29,004 | 10,112 | 12,180 | +1,271 | 1,500 delta |
+| `@zwire/react/collections` | 11,245 | 4,302 | 14,162 | +275 | 800 delta |
+| `@zwire/vue/collections` | 11,743 | 4,522 | 14,358 | +471 | 800 delta |
+| `@zwire/solid/collections` | 11,425 | 4,401 | 14,233 | +346 | 800 delta |
+| `@zwire/svelte/collections` | 11,564 | 4,450 | 14,295 | +408 | 800 delta |
+| `@zwire/react/resource` | 5,071 | 2,138 | 8,442 | +278 | 650 delta |
+| `@zwire/vue/resource` | 6,023 | 2,404 | 8,704 | +540 | 650 delta |
+| `@zwire/solid/resource` | 5,500 | 2,279 | 8,577 | +413 | 650 delta |
+| `@zwire/svelte/resource` | 5,973 | 2,451 | 8,767 | +603 | 650 delta |
+| `@zwire/react/protocol` | 33,544 | 11,623 | 18,255 | +732 | 1,200 delta |
+| `@zwire/vue/protocol` | 32,975 | 11,666 | 18,290 | +767 | 1,200 delta |
+| `@zwire/solid/protocol` | 33,137 | 11,575 | 18,168 | +645 | 1,200 delta |
+| `@zwire/svelte/protocol` | 39,677 | 13,698 | 18,159 | +636 | 1,200 delta |
+| `@zwire/react/devtools` | 35,893 | 13,321 | 15,985 | +270 | 700 delta |
+| `@zwire/vue/devtools` | 36,039 | 13,429 | 16,106 | +391 | 700 delta |
+| `@zwire/solid/devtools` | 35,795 | 13,301 | 15,972 | +257 | 700 delta |
+| `@zwire/svelte/devtools` | 38,164 | 14,162 | 16,035 | +320 | 700 delta |
 
 ---
 
@@ -139,13 +157,37 @@ Run `cargo bench --bench engine_bench` and `cargo bench -p zwire-collections --b
 | Benchmark | Workload | Latency (Apple M1, Rust 1.100 release) |
 | :--- | :--- | ---: |
 | **B1** | `Scope` atom set + watched computed | **`80.6 ns/op`** |
-| **B2a** | `Scope` 50-layer diamond propagate | **`8,341.4 ns/op`** |
-| **B2b** | `Scope` 50-layer diamond early cutoff | **`2,273.4 ns/op`** |
+| **B2a** | `Scope` 50-layer diamond propagate (150 computeds, see below) | **`8,341.4 ns/op`** |
+| **B2b** | `Scope` 50-layer diamond early cutoff (150 computeds) | **`2,273.4 ns/op`** |
 | **B3** | `SyncScope` 4-thread concurrent R/W (`RwLock`) | **`623.9 ns/op`** |
 | **B4** | `OptimisticLayer` rebase + revert + settle | **`1,003.7 ns/op`** |
 | **B5** | `ReactiveCollection` 50k upsert + Top-50 (re-entrant safe) | **`600.4 ns/op`** |
 | **B5b** | `PureReactiveCollection` (`KeyedCollection` `BTreeSet`, 50k + Top-50) | **`171.9 ns/op`** |
 | **B5c** | `SyncPureReactiveCollection` (`RwLock<KeyedCollection>`, 50k 4-thread + Top-50) | **`535.7 ns/op`** |
 | **B6** | `WireValue` JSON parse + serialize | **`661.0 ns/op`** |
+
+`B2a` and `B2b` build 50 layers of a pair and its join and evaluate 150 computeds per write. The TypeScript `B3a` and `B3b` evaluate 100, so those pairs of numbers must not be compared. `B2c` and `B2d` build the TypeScript graph.
+
+The table above predates the changes measured below and was not taken again. This one compares commit `e05c863` with the current code in the same benchmark binary: the minimum of 9 processes per version, run alternately on an Apple M1 that was busy with other work (load average 8 to 10) and ran about a third slower than for the table above. Read the ratios, not the absolute times.
+
+| Benchmark | Workload | Before (`ns/op`) | After (`ns/op`) |
+| :--- | :--- | ---: | ---: |
+| **B2c** | `Scope` graph of the TypeScript `B3a` (100 computeds), propagate | 9,266 | 9,016 |
+| **B2d** | `Scope` graph of the TypeScript `B3b` (100 computeds), early cutoff | 2,248 | 2,281 |
+| **B5** | `ReactiveCollection` 50k upsert + Top-50 | 651 | **413** |
+| **B7a** | `Scope` unwatched 50 layers over 2 atoms, re-read | 2,636 | **12.6** |
+| **B7b** | `Scope` same, unrelated write before every read | 2,661 | **2,096** |
+| **B7c** | `Scope` same, write to one of the 2 atoms before every read | 226,761 | **10,494** |
+| **B7d** | `SyncScope` unwatched 50 layers over 2 atoms, re-read | 30,703 | **22.4** |
+| **B7e** | `SyncScope` same, unrelated write before every read | 30,018 | **16,622** |
+| **B7f** | `SyncScope` same, write to one of the 2 atoms before every read | 1,615,432 | **31,202** |
+| **B8** | `SyncScope` write, watched computed over 256 atoms | 58,660 | **24,750** |
+| **B9a** | `PureReactiveCollection` upsert, 1,000 other rows watched by `get_signal` | 148,317 | **337** |
+| **B9b** | `SyncReactiveCollection` upsert, 1,000 other rows watched by `get_signal` | 413,880 | **173** |
+| **B10** | Replace one of 5,000 child owners | 2,841 | **43.6** |
+| **B11** | `OptimisticLayer::settle_with` writing 1,000 atoms | 314,475 | **205,759** |
+| **B12** | One `Draft` with 1,000 separate `TransactionalCollection` edits | 5,552,614 | **345,211** |
+
+`B1`, `B2a`, `B2b`, `B5b` and `B6` stayed within the noise of that machine, and so did the multi-threaded `B3` and `B5c`, whose times varied by up to a factor of two between runs. `B4` executes about 4% more instructions than before. `get_signal` of `TransactionalCollection` and `SyncTransactionalCollection` still checks every watched row on each edit.
 
 In `collection_churn` (200,000 deterministic rank changes across 100k / 1M rows, 5-round medians): `Collection` chunks took `80 ms` / `223 ms`, `Collection::with_sort_key` took `68 ms` / `157 ms`, `KeyedCollection` (`BTreeSet<(S, K, u32)>`) took **`59 ms` / `158 ms`** (min `56 ms` / `140 ms`), vs raw `BTreeMap + BTreeSet` `57 ms` / `113 ms`.

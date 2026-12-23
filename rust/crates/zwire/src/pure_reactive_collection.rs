@@ -6,13 +6,14 @@ use core::cell::{Cell, OnceCell, RefCell};
 
 use zwire_collections::{AcceptAll, ItemFilter, KeyedCollection, TopKViewId};
 use zwire_core::internal::{
-    alloc_token, batch_depth, create_external_signal, emit_external, is_node_alive,
+    CallbackPanics, alloc_token, batch_depth, create_external_signal, emit_external, is_node_alive,
     propagate_external, remove_flush_hook, schedule_flush_hook, update_external_silent,
 };
 use zwire_core::{Atom, CleanupFn, Computed, NodeId, Scope};
 
 use crate::CollectionChange;
 use crate::change_feed::{ChangeFeed, Changes};
+use crate::key_revisions::{KeyRevisions, Touched};
 use crate::owned::Owned;
 
 type BoxedIdFn<T, K> = Box<dyn Fn(&T) -> K>;
@@ -48,6 +49,7 @@ where
     cached_top_k: RefCell<BTreeMap<usize, Computed<Vec<T>>>>,
     /// Shared with the signals that read it.
     revision: OnceCell<Rc<Owned<Atom<u64>>>>,
+    key_revisions: Rc<KeyRevisions<K>>,
     feed: Rc<ChangeFeed<CollectionChange<T, K>>>,
     flush_token: u64,
     flush_scheduled: Rc<Cell<bool>>,
@@ -129,6 +131,7 @@ where
             views: Rc::new(RefCell::new(Vec::new())),
             cached_top_k: RefCell::new(BTreeMap::new()),
             revision: OnceCell::new(),
+            key_revisions: Rc::new(KeyRevisions::new()),
             feed: ChangeFeed::new(scope),
             flush_token,
             flush_scheduled: Rc::new(Cell::new(false)),
@@ -142,19 +145,27 @@ where
         }))
     }
 
-    fn bump_revision(&self) {
-        if let Some(rev) = self.revision.get() {
-            let ver = self.inner.borrow().version();
-            self.scope.set(rev.handle(), ver);
-        }
+    /// Notifies signals, then delivers the changes queued at the commit point.
+    fn publish(&self, keys: Touched) {
+        self.feed.deliver_after(|| {
+            let whole = self.revision.get().map(|rev| rev.handle());
+            if whole.is_none() && keys.is_empty() {
+                self.notify_top_k();
+                return;
+            }
+            // A later write only repairs the signals of its own keys, so a panicking effect must
+            // not keep these from being told.
+            let mut panics = CallbackPanics::default();
+            panics.run(|| self.notify_top_k());
+            let version = self.inner.borrow().version();
+            panics.run(|| keys.bump(&self.scope, whole, version));
+            panics.finish();
+        });
     }
 
-    /// Notifies signals, then delivers the changes queued at the commit point.
-    fn publish(&self) {
-        self.feed.deliver_after(|| {
-            self.notify_top_k();
-            self.bump_revision();
-        });
+    /// Whether writes have to look for signals that read single rows.
+    fn has_watched_rows(&self) -> bool {
+        !self.key_revisions.is_empty()
     }
 
     /// Subscribes to local row mutations (`Upsert`, `Delete`, `Clear`).
@@ -216,12 +227,18 @@ where
             .feed
             .is_active()
             .then(|| CollectionChange::Upsert(item.clone()));
+        let keys = if self.has_watched_rows() {
+            let id = (self.id)(&item);
+            self.key_revisions.listed(core::iter::once(&id))
+        } else {
+            Touched::default()
+        };
         let displaced = self.inner.borrow_mut().replace(item);
         if let Some(change) = change {
             self.feed.push(Changes::One(change));
         }
         drop(displaced);
-        self.publish();
+        self.publish(keys);
     }
 
     /// Updates an existing row by key, migrating keys when the returned item has a new ID.
@@ -231,6 +248,7 @@ where
         };
         let next = f(&prev);
         let next_id = (self.id)(&next);
+        let keys = self.key_revisions.listed([id, &next_id].into_iter());
         let mut changes = Changes::default();
         if self.feed.is_active() {
             if &next_id != id {
@@ -245,7 +263,7 @@ where
         };
         self.feed.push(changes);
         drop(displaced);
-        self.publish();
+        self.publish(keys);
         true
     }
 
@@ -268,10 +286,16 @@ where
                     .collect(),
             );
         }
+        let keys = if self.has_watched_rows() {
+            let ids: Vec<K> = batch.iter().map(|item| (self.id)(item)).collect();
+            self.key_revisions.listed(ids.iter())
+        } else {
+            Touched::default()
+        };
         let displaced = self.inner.borrow_mut().replace_many(batch);
         self.feed.push(changes);
         drop(displaced);
-        self.publish();
+        self.publish(keys);
     }
 
     /// Deletes an item by key, returning the owned value if present.
@@ -281,7 +305,7 @@ where
             self.feed
                 .push(Changes::One(CollectionChange::Delete(id.clone())));
         }
-        self.publish();
+        self.publish(self.key_revisions.listed(core::iter::once(id)));
         Some(removed)
     }
 
@@ -298,7 +322,7 @@ where
             self.feed.push(Changes::One(CollectionChange::Clear));
         }
         drop(removed);
-        self.publish();
+        self.publish(self.key_revisions.all());
     }
 
     /// Reactive sorted window signal `[offset, offset + limit)`.
@@ -311,22 +335,22 @@ where
         })
     }
 
-    /// Reactive per-key row signal (`Option<T>`).
+    /// Reactive per-key row signal (`Option<T>`). Only writes to this key wake it.
     pub fn get_signal(&self, id: K) -> Computed<Option<T>> {
-        let rev = self.revision();
+        let rev = self.key_revisions.of(&self.scope, &id);
         let inner = Rc::clone(&self.inner);
         self.scope.computed(move |cx| {
-            let _ = cx.get(rev.handle());
+            let _ = cx.get(rev.atom());
             inner.borrow().get(&id).cloned()
         })
     }
 
-    /// Reactive per-key membership signal.
+    /// Reactive per-key membership signal. Only writes to this key wake it.
     pub fn has_signal(&self, id: K) -> Computed<bool> {
-        let rev = self.revision();
+        let rev = self.key_revisions.of(&self.scope, &id);
         let inner = Rc::clone(&self.inner);
         self.scope.computed(move |cx| {
-            let _ = cx.get(rev.handle());
+            let _ = cx.get(rev.atom());
             inner.borrow().contains_key(&id)
         })
     }

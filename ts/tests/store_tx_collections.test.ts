@@ -406,7 +406,43 @@ const ids = (c: ReturnType<typeof rowsOf>) => c.getRange(0, 100).map((r) => `${r
 const want = (m: Map<number, number>) =>
   [...m].toSorted((x, y) => x[1] - y[1] || x[0] - y[0]).map(([id, v]) => `${id}:${v}`);
 
+/** A subscriber that saw the value of the failed layer has to learn that it is gone. */
+function testSettleRollbackNotifies(): void {
+  const cases = Array.from({ length: 48 }, (_, i) => i);
+  for (const n of cases) {
+    const [batched, optimistic, reverted, writes] = [n & 1, n & 2, (n >> 2) % 3, (n / 12) | 0];
+    const scope = createScope();
+    const a = atom(2, { scope });
+    const doubled = computed(() => a.get() * 2, { scope });
+    const layer = createOptimisticLayer(scope);
+    if (optimistic) layer.update(a, () => 100);
+    let seen = a.get();
+    let seenDouble = doubled.get();
+    a.subscribe((v) => (seen = v));
+    doubled.subscribe((v) => (seenDouble = v));
+    const run = (): void => {
+      for (let i = 0; i < reverted; i++) {
+        const gone = createOptimisticLayer(scope);
+        gone.update(a, (v) => v + 1000);
+        gone.revert();
+      }
+      for (let i = 0; i < writes; i++) a.set(3 + i);
+      assert.throws(() =>
+        layer.settle(() => {
+          a.set(50);
+          throw new Error('rejected');
+        }),
+      );
+    };
+    if (batched) batch(run, scope);
+    else run();
+    const value = 2 + writes;
+    assert.deepEqual([a.get(), seen, seenDouble], [value, value, value * 2], `case ${n}`);
+  }
+}
+
 export function testSettleRollback(): void {
+  testSettleRollbackNotifies();
   // Every order of outcomes, flat and nested in an inner batch, with sibling collections and atoms
   for (let mask = 0; mask < 8; mask++) {
     for (const nested of [false, true]) {
