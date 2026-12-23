@@ -47,6 +47,7 @@ import { test28WireProtocolV5 } from './protocol_v5.test.ts';
 import { test29WsFaultInjectionChaos } from './ws_chaos.test.ts';
 import { test30ApiFreezeAndSoak } from './soak.test.ts';
 import { test31ComputedErrors } from './computed_errors.test.ts';
+import { test34Leaks } from './leaks.test.ts';
 import { test32ProtocolRecovery, test33RecoverySimulation } from './protocol_recovery.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
@@ -1877,6 +1878,11 @@ const SUITES: readonly Suite[] = [
     id: 33,
     name: 'Protocol simulation: 60 seeds of drops, reordering, reconnects, restarts, acks/nacks & throwing observers',
     fn: test33RecoverySimulation,
+  },
+  {
+    id: 34,
+    name: 'Leaks: early disposal releases owner, scope, store, selector, collection & AtomMap entries',
+    fn: test34Leaks,
   },
 ];
 

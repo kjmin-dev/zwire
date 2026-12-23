@@ -1,10 +1,10 @@
 import {
+  OwnerNode,
   bindOwnedStop,
   cleanOwner,
   disposeOwner,
   disposeSafe,
   execOwned,
-  mkOwner,
   registerOwnerCleanup,
   runWithOwner,
 } from './owner.ts';
@@ -25,7 +25,7 @@ function createWatch<T>(
   options?: WatchOptions<T>,
 ): Unsubscribe {
   if (scope._batchDepth < 0 || scope._owner?.disposed) return noop;
-  const owner = mkOwner(scope, scope._owner);
+  const owner = new OwnerNode(scope, scope._owner);
   const eq = options?.equals;
   const onClean = (cb: CleanupFn): void => registerOwnerCleanup(owner, cb);
   let prevVal!: T;

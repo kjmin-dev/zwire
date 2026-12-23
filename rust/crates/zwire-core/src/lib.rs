@@ -22,6 +22,7 @@ mod panics;
 mod scope;
 #[cfg(feature = "sync")]
 mod sync;
+mod teardown;
 mod types;
 
 pub use changes::Changes;

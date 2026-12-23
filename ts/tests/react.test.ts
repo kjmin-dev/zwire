@@ -43,6 +43,7 @@ import {
   createElement,
   startTransition,
   useInsertionEffect,
+  useLayoutEffect,
   useState,
   type ReactElement,
   type ReactNode,
@@ -720,6 +721,77 @@ async function testClientHooksWithDom(): Promise<void> {
         const [, setN] = useAtom(m.n, {});
         return createElement('span', { onClick: () => setN((v) => v + 1) }, `${n}:${twice}`);
       }
+      // Only a committed provider is held by the enclosing scope: not a server render, and not the
+      // extra scope StrictMode's double render creates and drops.
+      {
+        const enclosing = createScope();
+        const heldBy = (): number =>
+          (enclosing as unknown as { _cleanups?: Set<unknown> })._cleanups?.size ?? 0;
+        const tree = (): ReactElement =>
+          createElement(
+            StrictMode,
+            null,
+            createElement(
+              ScopeProvider,
+              { scope: enclosing },
+              createElement(ScopeProvider, null, createElement(ModelView)),
+            ),
+          );
+        for (let i = 0; i < 5; i++) assert.match(renderToString(tree()), /1:2/);
+        assert.strictEqual(heldBy(), 0, 'an abandoned render leaves nothing on the parent');
+        const heldRoot = createRoot(win.document.createElement('div') as unknown as Element);
+        await act(async () => heldRoot.render(tree()));
+        await Promise.resolve();
+        assert.strictEqual(heldBy(), 1, 'a committed provider ends with the parent');
+        await act(async () => heldRoot.unmount());
+        await Promise.resolve();
+        assert.strictEqual(heldBy(), 0, 'an unmounted provider is released');
+
+        // A parent that ends between render and commit is reported, not silently outlived.
+        const EndParent = (): null => {
+          useLayoutEffect(() => disposeScope(enclosing), []);
+          return null;
+        };
+        class Boundary extends Component<{ children: ReactNode }, { message?: string }> {
+          override state: { message?: string } = {};
+          static getDerivedStateFromError(err: Error): { message: string } {
+            return { message: err.message };
+          }
+          override render(): ReactNode {
+            return this.state.message ?? this.props.children;
+          }
+        }
+        const lateContainer = win.document.createElement('div');
+        const lateRoot = createRoot(lateContainer as unknown as Element);
+        const report = console.error;
+        console.error = () => {};
+        try {
+          await act(async () =>
+            lateRoot.render(
+              createElement(
+                Boundary,
+                null,
+                createElement(
+                  ScopeProvider,
+                  { scope: enclosing },
+                  createElement(
+                    ScopeProvider,
+                    null,
+                    createElement(ModelView),
+                    createElement(EndParent),
+                  ),
+                ),
+              ),
+            ),
+          );
+        } finally {
+          console.error = report;
+        }
+        assert.strictEqual(seen.at(-1)!.disposed, true);
+        assert.match(lateContainer.textContent ?? '', /scope is disposed/);
+        await act(async () => lateRoot.unmount());
+      }
+
       const oContainer = win.document.createElement('div');
       win.document.body.appendChild(oContainer);
       const oRoot = createRoot(oContainer as unknown as Element);

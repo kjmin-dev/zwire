@@ -54,6 +54,7 @@ interface SelectCtx {
   as: PathTrieNode[] | undefined;
 }
 
+const TRIE_CHUNK = 256;
 const PROXY_META = /* @__PURE__ */ new WeakMap<object, ProxyMeta>();
 let activeCtx: SelectCtx | undefined;
 
@@ -95,14 +96,72 @@ function markAccessed(ctx: SelectCtx, node: PathTrieNode): void {
   (ctx.as ??= []).push(node);
 }
 
+type TrieEntry = PathTrieNode | WeakRef<PathTrieNode>;
+
+interface Trie {
+  rt: PathTrieNode;
+  /** Nodes added or read back since the last `settle()`. */
+  f: PathTrieNode[];
+  /** Entries in the trie, and how many of them trigger the next sweep of collected ones. */
+  n: number;
+  lim: number;
+}
+
+function live(entry: TrieEntry | undefined): PathTrieNode | undefined {
+  return entry instanceof PathTrieNode ? entry : entry?.deref();
+}
+
+/**
+ * Holds recent nodes with no watcher below them weakly. A selector that is only read never fires
+ * `onUnwatched`, but its dependency links keep the nodes it uses alive.
+ */
+function settle(tr: Trie, node: PathTrieNode): void {
+  if (tr.f.push(node) < TRIE_CHUNK) return;
+  const used = new Set<PathTrieNode>();
+  const recent = tr.f.splice(0);
+  for (const n of recent) {
+    if ((n._sig.flags & F_WATCHING) === 0) continue;
+    for (let p: PathTrieNode | undefined = n; p !== undefined && !used.has(p); p = p._pa) {
+      used.add(p);
+    }
+  }
+  for (const n of recent) {
+    const ch = n._pa!._ch;
+    if (!used.has(n) && ch?.get(n._k!) === n) ch.set(n._k!, new WeakRef(n));
+  }
+  if (tr.n < tr.lim) return;
+  tr.n = 0;
+  sweep(tr.rt);
+  tr.lim = Math.max(TRIE_CHUNK, tr.n * 2);
+}
+
+/** Drops collected nodes and weakens strong ones nothing below watches. True if one is watched. */
+function sweep(node: PathTrieNode): boolean {
+  let watched = (node._sig.flags & F_WATCHING) !== 0;
+  const ch = node._ch;
+  if (ch === undefined) return watched;
+  for (const [k, entry] of ch) {
+    const child = live(entry);
+    if (child === undefined) ch.delete(k);
+    else {
+      node._tr.n++;
+      if (sweep(child)) watched = true;
+      else if (child === entry) ch.set(k, new WeakRef(child));
+    }
+  }
+  if (ch.size === 0) node._ch = undefined;
+  return watched;
+}
+
 function pruneTrie(node: PathTrieNode): void {
   const pa = node._pa;
   if (pa === undefined) return;
   if (node._sig.flags & F_WATCHING) return;
   if (node._ch !== undefined && node._ch.size > 0) return;
   const ch = pa._ch;
-  if (ch === undefined || ch.get(node._k!) !== node) return;
+  if (ch === undefined || live(ch.get(node._k!)) !== node) return;
   ch.delete(node._k!);
+  node._tr.n--;
   node._sig._version++;
   if (ch.size === 0) {
     pa._ch = undefined;
@@ -114,13 +173,21 @@ function getOrCreateChild(node: PathTrieNode, key: string | symbol): PathTrieNod
   let ch = node._ch;
   if (ch !== undefined) {
     const hit = ch.get(key);
-    if (hit !== undefined) return hit;
+    if (hit instanceof PathTrieNode) return hit;
+    const back = hit?.deref();
+    if (back !== undefined) {
+      ch.set(key, back);
+      settle(node._tr, back);
+      return back;
+    }
   } else {
     ch = new Map();
     node._ch = ch;
   }
   const child = new PathTrieNode(node._sc, node, key);
   ch.set(key, child);
+  node._tr.n++;
+  settle(node._tr, child);
   return child;
 }
 
@@ -371,7 +438,12 @@ function diffTrie(node: PathTrieNode, prev: unknown, next: unknown, force: boole
   if (ch === undefined || ch.size === 0) return;
   const pObj = prev !== null && (typeof prev === 'object' || typeof prev === 'function');
   const nObj = next !== null && (typeof next === 'object' || typeof next === 'function');
-  for (const [k, child] of ch) {
+  for (const [k, entry] of ch) {
+    const child = live(entry);
+    if (child === undefined) {
+      ch.delete(k);
+      continue;
+    }
     const pHas = pObj && k in prev;
     const nHas = nObj && k in next;
     const pv = pHas ? (prev as any)[k] : undefined;
@@ -385,7 +457,8 @@ class PathTrieNode {
   declare _pa: PathTrieNode | undefined;
   declare _k: string | symbol | undefined;
   declare _sig: AtomNode<number>;
-  declare _ch: Map<string | symbol, PathTrieNode> | undefined;
+  declare _tr: Trie;
+  declare _ch: Map<string | symbol, TrieEntry> | undefined;
   declare _pc: WeakMap<object, object> | undefined;
 
   constructor(sc: ScopeImpl, pa?: PathTrieNode, k?: string | symbol) {
@@ -397,6 +470,7 @@ class PathTrieNode {
         pruneTrie(this);
       },
     });
+    this._tr = pa?._tr ?? { rt: this, f: [], n: 0, lim: TRIE_CHUNK };
     this._ch = undefined;
     this._pc = undefined;
   }
@@ -511,7 +585,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     this._d = next as T;
 
     const rt = this._rt;
-    const child = rt._ch?.get(k);
+    const child = live(rt._ch?.get(k));
     if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
       rt._sig._val++;
       rt._sig._version++;
@@ -549,7 +623,7 @@ class DeepStoreImpl<T extends Record<string, any>> implements DeepStore<T>, Draf
     this._d = next as T;
 
     const rt = this._rt;
-    const child = rt._ch?.get(k);
+    const child = live(rt._ch?.get(k));
     if (child === undefined && rt._sig._subs === undefined && onSW === undefined) {
       rt._sig._val++;
       rt._sig._version++;

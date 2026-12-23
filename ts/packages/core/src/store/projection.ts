@@ -1,12 +1,12 @@
 import {
   ComputedNode,
+  own,
   resolveScope,
   runBatch,
   runDetached,
   runUntracked,
   type DepNode,
 } from '../core/internal.ts';
-import { onCleanup } from '../core/owner.ts';
 import type {
   FieldSubscribable,
   ReactiveScope,
@@ -168,16 +168,10 @@ export function createProjection<T extends Record<string, any>>(
         throw err;
       }
       sc._owner = prevOwner;
-      let disposed = false;
-      const stop = (): void => {
-        if (disposed) return;
-        disposed = true;
+      return own((targetScope as typeof sc | undefined) ?? sc, () => {
         unsub();
         release();
-      };
-      const ownerScope = targetScope !== undefined ? (targetScope as typeof sc) : sc;
-      if (ownerScope._owner !== undefined) onCleanup(stop, ownerScope);
-      return stop;
+      });
     },
   };
   return projection;

@@ -1,8 +1,23 @@
 import assert from 'node:assert/strict';
 import { createSSRApp, defineComponent, h, type PropType } from 'vue';
 import { renderToString } from 'vue/server-renderer';
-import { createScope, defaultScope, type Atom, type ReactiveScope, atom } from '@zwire/core';
-import { ScopeProvider, useAtom, useSignal, useSelector, useScope } from '@zwire/vue';
+import {
+  createScope,
+  defaultScope,
+  disposeScope,
+  type Atom,
+  type ReactiveScope,
+  atom,
+} from '@zwire/core';
+import {
+  ScopeKey,
+  ScopeProvider,
+  provideScope,
+  useAtom,
+  useSignal,
+  useSelector,
+  useScope,
+} from '@zwire/vue';
 import { runClientScript, subLinkCount } from './adapters/harness.ts';
 
 type User = { name: string; score: number };
@@ -90,6 +105,47 @@ async function testSsrRenderingAndScopeIsolation(): Promise<void> {
   const defaultCleanupsAfter =
     (defaultScope as unknown as { _cleanups?: Set<unknown> })._cleanups?.size ?? 0;
   assert.strictEqual(defaultCleanupsAfter, defaultCleanupsBefore);
+
+  // Without `mode` the scope is a client one, and server rendering never unmounts it either.
+  const made: ReactiveScope[] = [];
+  const Provided = defineComponent({
+    setup() {
+      made.push(provideScope());
+      return () =>
+        h(ScopeProvider, null, () =>
+          h(
+            defineComponent({
+              setup() {
+                made.push(useScope());
+                return () => h('i', 'client-ok');
+              },
+            }),
+          ),
+        );
+    },
+  });
+  for (let i = 0; i < 5; i++) {
+    assert.ok((await renderToString(createSSRApp(Provided))).includes('client-ok'));
+  }
+  const defaultCleanupsClient =
+    (defaultScope as unknown as { _cleanups?: Set<unknown> })._cleanups?.size ?? 0;
+  assert.strictEqual(defaultCleanupsClient, defaultCleanupsBefore);
+
+  // A request scope ends what was rendered under it.
+  made.length = 0;
+  const request = createScope({ mode: 'ssr' });
+  const app = createSSRApp(Provided);
+  app.provide(ScopeKey, request);
+  await renderToString(app);
+  assert.deepStrictEqual(
+    made.map((s) => [s.mode, s.disposed]),
+    [
+      ['ssr', false],
+      ['ssr', false],
+    ],
+  );
+  disposeScope(request);
+  assert.ok(made.every((s) => s.disposed));
 }
 
 export async function test22Vue3Adapter(): Promise<void> {

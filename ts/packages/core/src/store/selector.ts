@@ -3,7 +3,6 @@ import {
   AtomNode,
   ScopeImpl,
   createAtom,
-  registerScopeCleanup,
   resolveDepNode,
   resolveScope,
   runBatch,
@@ -112,11 +111,6 @@ export function createSelector<T, K = T>(
       stop();
     }
   };
-
-  registerScopeCleanup(sc, () => {
-    stopSource();
-    map.clear();
-  });
 
   const ensureSub = (): void => {
     if (unsub !== undefined) return;

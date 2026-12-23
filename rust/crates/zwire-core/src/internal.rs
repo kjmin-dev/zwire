@@ -28,7 +28,7 @@ use crate::types::{
 
 #[cfg(feature = "sync")]
 pub use crate::sync::{
-    SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncReadVersion, SyncVal,
+    SyncAtomChange, SyncAtomSnapshot, SyncCommitEvent, SyncComputeGuard, SyncReadVersion, SyncVal,
 };
 
 /// Type-erased reference-counted value stored in a single-threaded [`Scope`].
@@ -88,6 +88,10 @@ pub trait DraftInterceptor {
     ) -> Result<(), CoreError>;
     /// Intercepts a computed read during a draft.
     fn read_computed(&self, scope: &Scope, id: NodeId) -> Result<AnyVal, CoreError>;
+    /// Keeps `guard`, which owns atoms that a read of `id` depends on, until the draft is closed.
+    fn retain(&self, id: NodeId, guard: &dyn Fn() -> Rc<dyn Any>) {
+        let _ = (id, guard);
+    }
 }
 
 /// Callback invoked whenever a committed atom write occurs.
@@ -189,6 +193,14 @@ pub fn restore_atom_snapshot(
 #[inline]
 pub fn has_active_draft(scope: &Scope) -> bool {
     scope.has_active_draft_impl()
+}
+
+/// Lets the active draft, if any, keep the owner of atom `id` alive, so that it can still verify
+/// its reads after the last handle is gone.
+pub fn retain_in_draft(scope: &Scope, id: NodeId, guard: impl Fn() -> Rc<dyn Any>) {
+    if let Some(draft) = scope.active_draft_impl() {
+        draft.retain(id, &guard);
+    }
 }
 
 /// Temporarily installs or clears the active [`DraftInterceptor`] on `scope`, restoring the

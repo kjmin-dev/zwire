@@ -1,13 +1,13 @@
 import { ComputedNode } from './computed.ts';
 import { F_USER_EFFECT } from './flags.ts';
 import {
+  OwnerNode,
   bindOwnedStop,
   cleanOwner,
   dispatchOwnerError,
   disposeOwner,
   disposeSafe,
   execOwned,
-  mkOwner,
   registerOwnerCleanup,
 } from './owner.ts';
 import { ScopeImpl, defaultScope, noop, runUntracked, subscribeDep } from './scope.ts';
@@ -21,7 +21,7 @@ import type {
 
 function createEffect(scope: ScopeImpl, fn: EffectFn): Unsubscribe {
   if (scope._batchDepth < 0 || scope._owner?.disposed) return noop;
-  const owner = mkOwner(scope, scope._owner);
+  const owner = new OwnerNode(scope, scope._owner);
   let runVer = 0;
   const onClean = (cb: CleanupFn): void => registerOwnerCleanup(owner, cb);
   const runner = new ComputedNode<number>(scope, () => {
@@ -47,7 +47,7 @@ function createSplitEffect<T>(
   options?: SplitEffectOptions<T>,
 ): Unsubscribe {
   if (scope._batchDepth < 0 || scope._owner?.disposed) return noop;
-  const owner = mkOwner(scope, scope._owner);
+  const owner = new OwnerNode(scope, scope._owner);
   let prevVal: T | undefined;
   let caughtCompute = false;
   const runApply = (val: T): void => {

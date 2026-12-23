@@ -9,19 +9,42 @@ use core::fmt;
 use zwire_collections::Collection;
 use zwire_core::internal::{
     CallbackPanics, alloc_token, change_origin, get_committed_val, has_active_draft, has_atom_ext,
-    is_capturing_writes, set_draft_commit,
+    is_capturing_writes, retain_in_draft, set_draft_commit,
 };
 use zwire_core::{Atom, CleanupFn, Computed, Scope};
 use zwire_tx::{OptimisticLayer, on_settled};
 
 use crate::CollectionChange;
 use crate::change_feed::ChangeFeed;
+use crate::owned::Owned;
 use crate::row_log::{Counts, Edited, Index, Journal, Overlay, Policy, Rows, State};
 
 type DynIdFn<T, K> = Rc<dyn Fn(&T) -> K>;
 type DynCmpFn<T> = Rc<dyn Fn(&T, &T) -> Ordering>;
 type DynFltFn<T> = Rc<dyn Fn(&T) -> bool>;
-type LocalState<T, K> = State<T, K, ()>;
+
+/// Rows staged by a draft. They keep the collection's atom alive until the draft has finished.
+struct StagedRows<T: 'static, K: Ord + 'static> {
+    rows: Rows<T, K>,
+    shared: Rc<Shared<T, K>>,
+}
+
+impl<T: Clone, K: Ord + Clone> Clone for StagedRows<T, K> {
+    fn clone(&self) -> Self {
+        Self {
+            rows: self.rows.clone(),
+            shared: Rc::clone(&self.shared),
+        }
+    }
+}
+
+impl<T: PartialEq, K: Ord> PartialEq for StagedRows<T, K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+    }
+}
+
+type LocalState<T, K> = State<T, K, (), StagedRows<T, K>>;
 type LocalRows<T, K> = Collection<
     T,
     K,
@@ -50,7 +73,7 @@ impl<T: Clone, K: Clone + Ord> Store<T, K> {
 /// State shared by every handle, signal, and hook of a collection.
 struct Shared<T: 'static, K: Ord + 'static> {
     store: RefCell<Store<T, K>>,
-    overlay: Atom<LocalState<T, K>>,
+    overlay: Owned<Atom<LocalState<T, K>>>,
     feed: Rc<ChangeFeed<CollectionChange<T, K>>>,
     /// Highest revision ever used. A rolled back commit does not free its revision.
     last_rev: Cell<u64>,
@@ -133,7 +156,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
 
     /// Revision of the committed state, unless the scope is disposed.
     fn committed_rev(&self, scope: &Scope) -> Option<u64> {
-        let state = get_committed_val(scope, self.overlay.id()).ok()?;
+        let state = get_committed_val(scope, self.overlay.handle().id()).ok()?;
         state
             .downcast_ref()
             .map(|state: &LocalState<T, K>| state.rev)
@@ -154,7 +177,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
         // The index can take the rows at once unless they can be rolled back, layers read them
         // while the state is written, or it has not absorbed earlier commits yet.
         let staged = is_capturing_writes(scope)
-            || has_atom_ext(scope, self.overlay.id())
+            || has_atom_ext(scope, self.overlay.handle().id())
             || !self.store.borrow().journal.is_empty();
         if staged {
             let base = self.committed_rev(scope).unwrap_or_default();
@@ -313,7 +336,7 @@ impl<T, K: Clone + Ord> fmt::Debug for TransactionalCollection<T, K> {
         } else {
             s.field("state", &"<borrowed>");
         }
-        s.field("overlay", &self.shared.overlay.id())
+        s.field("overlay", &self.shared.overlay.handle().id())
             .finish_non_exhaustive()
     }
 }
@@ -347,7 +370,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
                     index: Index::new(rows),
                     journal: Journal::default(),
                 }),
-                overlay: scope.atom(State::committed(0, ())),
+                overlay: Owned::new(scope, scope.atom(State::committed(0, ()))),
                 feed: ChangeFeed::new(scope),
                 last_rev: Cell::new(0),
                 token: alloc_token(scope),
@@ -371,6 +394,14 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
         self.shared.feed.subscribe(&self.scope, listener)
     }
 
+    /// Reads the state visible in the current transaction context.
+    fn read<R>(&self, read: impl FnOnce(&Shared<T, K>, &LocalState<T, K>) -> R) -> R {
+        let shared = &self.shared;
+        let atom = shared.overlay.handle();
+        retain_in_draft(&self.scope, atom.id(), || Rc::new(Rc::clone(shared)));
+        self.scope.with(atom, |state| read(shared, state))
+    }
+
     /// Derives a signal from the rows visible in the current transaction context.
     fn derive<R: PartialEq + 'static>(
         &self,
@@ -378,28 +409,22 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     ) -> Computed<R> {
         let shared = Rc::clone(&self.shared);
         self.scope
-            .computed(move |cx| cx.with(shared.overlay, |state| read(&shared, state)))
+            .computed(move |cx| cx.with(shared.overlay.handle(), |state| read(&shared, state)))
     }
 
     /// Reads a row, including filtered rows, from the current transaction context.
     pub fn get(&self, id: &K) -> Option<T> {
-        let shared = &self.shared;
-        self.scope
-            .with(shared.overlay, |state| shared.row(state, id))
+        self.read(|shared, state| shared.row(state, id))
     }
 
     /// Returns `true` if `id` exists in the current transaction context.
     pub fn contains_key(&self, id: &K) -> bool {
-        let shared = &self.shared;
-        self.scope
-            .with(shared.overlay, |state| shared.has(state, id))
+        self.read(|shared, state| shared.has(state, id))
     }
 
     /// Total number of rows in the current transaction context.
     pub fn len(&self) -> usize {
-        let shared = &self.shared;
-        self.scope
-            .with(shared.overlay, |state| shared.count(state).all)
+        self.read(|shared, state| shared.count(state).all)
     }
 
     /// Returns `true` when there are no rows in the current transaction context.
@@ -409,9 +434,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
 
     /// Number of indexed (filter-passing) rows in the current transaction context.
     pub fn indexed_len(&self) -> usize {
-        let shared = &self.shared;
-        self.scope
-            .with(shared.overlay, |state| shared.count(state).indexed)
+        self.read(|shared, state| shared.count(state).indexed)
     }
 
     /// Returns a snapshot of the top `k` sorted rows.
@@ -421,9 +444,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
 
     /// Returns a snapshot of a sorted window.
     pub fn get_range(&self, offset: usize, limit: usize) -> Vec<T> {
-        let shared = &self.shared;
-        self.scope
-            .with(shared.overlay, |state| shared.range(state, offset, limit))
+        self.read(|shared, state| shared.range(state, offset, limit))
     }
 
     /// Tracks the top `k` sorted rows, including optimistic and draft changes.
@@ -461,9 +482,9 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     where
         R: PartialEq + 'static,
     {
-        let rows = self.range_signal(0, usize::MAX);
+        let rows = Owned::new(&self.scope, self.range_signal(0, usize::MAX));
         self.scope
-            .computed(move |cx| cx.with(rows, |slice| reducer(slice)))
+            .computed(move |cx| cx.with(rows.handle(), |slice| reducer(slice)))
     }
 
     /// Groups all indexed rows by `key_of` in collection sort order.
@@ -474,9 +495,9 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
     where
         G: Ord + 'static,
     {
-        let rows = self.range_signal(0, usize::MAX);
+        let rows = Owned::new(&self.scope, self.range_signal(0, usize::MAX));
         self.scope.computed(move |cx| {
-            cx.with(rows, |slice| {
+            cx.with(rows.handle(), |slice| {
                 let mut map: BTreeMap<G, Vec<T>> = BTreeMap::new();
                 for item in slice {
                     map.entry(key_of(item)).or_default().push(item.clone());
@@ -512,30 +533,28 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
             get_id: &*shared.get_id,
         });
         shared.commit(&self.scope, rows, |next| {
-            self.scope.set(shared.overlay, next);
+            self.scope.set(shared.overlay.handle(), next);
         });
     }
 
     /// Adds an edit to the active draft, which commits only the rows its own edits touched.
     fn stage(&self, edit: impl FnOnce(&mut RowEdit<'_, T, K>)) {
         let shared = &self.shared;
-        let weak = Rc::downgrade(shared);
         set_draft_commit(
             &self.scope,
-            shared.overlay.id(),
-            Rc::new(move |scope, value, write| {
+            shared.overlay.handle().id(),
+            Rc::new(|scope, value, write| {
                 let staged = value
                     .downcast_ref::<LocalState<T, K>>()
                     .and_then(|state| state.staged.clone());
-                match (weak.upgrade(), staged) {
-                    (Some(shared), Some(rows)) => {
-                        shared.commit(scope, rows, |next| write(Rc::new(next)));
-                    }
-                    _ => write(Rc::clone(value)),
+                if let Some(StagedRows { rows, shared }) = staged {
+                    shared.commit(scope, rows, |next| write(Rc::new(next)));
+                } else {
+                    write(Rc::clone(value));
                 }
             }),
         );
-        self.scope.update(shared.overlay, |state| {
+        self.scope.update(shared.overlay.handle(), |state| {
             let mut own = Rows::default();
             edit(&mut RowEdit {
                 lookup: &|id| shared.row(state, id),
@@ -544,7 +563,11 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
             });
             let mut next = state.clone();
             drop(next.rows.apply(own.clone()));
-            drop(next.staged.get_or_insert_default().apply(own));
+            let staged = next.staged.get_or_insert_with(|| StagedRows {
+                rows: Rows::default(),
+                shared: Rc::clone(shared),
+            });
+            drop(staged.rows.apply(own));
             next
         });
     }
@@ -556,7 +579,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> TransactionalColl
         edit: impl Fn(&mut RowEdit<'_, T, K>) + 'static,
     ) {
         let shared = Rc::clone(&self.shared);
-        layer.update(self.shared.overlay, move |state| {
+        layer.update(self.shared.overlay.handle(), move |state| {
             let mut next = state.clone();
             edit(&mut RowEdit {
                 lookup: &|id| shared.store.borrow().row(state.rev, id).cloned(),
@@ -678,6 +701,7 @@ mod sync_tx_collection {
     use super::RowEdit;
     use crate::CollectionChange;
     use crate::change_feed::{Changes, Source, SyncChangeFeed};
+    use crate::owned::SyncOwned;
     use crate::row_log::{Counts, Index, Journal, Overlay, Policy, Rows, State};
 
     type SyncIdFn<T, K> = Arc<dyn Fn(&T) -> K + Send + Sync>;
@@ -755,7 +779,7 @@ mod sync_tx_collection {
 
     struct Shared<T: Send + Sync + 'static, K: Ord + Send + Sync + 'static> {
         index: RwLock<SyncIndex<T, K>>,
-        overlay: SyncAtom<SyncState<T, K>>,
+        overlay: SyncOwned<SyncAtom<SyncState<T, K>>>,
         feed: Arc<SyncChangeFeed<CollectionChange<T, K>, Changes<CollectionChange<T, K>>>>,
         stages: Arc<SyncStages>,
         get_id: SyncIdFn<T, K>,
@@ -847,7 +871,7 @@ mod sync_tx_collection {
         }
 
         fn committed_row(&self, scope: &SyncScope, id: &K) -> Option<T> {
-            let snapshot = scope.atom_snapshot(self.overlay.id()).ok()?;
+            let snapshot = scope.atom_snapshot(self.overlay.handle().id()).ok()?;
             self.row_in(snapshot.committed().downcast_ref()?, id)
         }
 
@@ -921,7 +945,7 @@ mod sync_tx_collection {
 
         /// Returns `false` if a concurrent commit won.
         fn try_commit(&self, scope: &SyncScope, commit: &Arc<SyncCommit<T, K>>) -> bool {
-            let Ok(snapshot) = scope.atom_snapshot(self.overlay.id()) else {
+            let Ok(snapshot) = scope.atom_snapshot(self.overlay.handle().id()) else {
                 // The scope is disposed. Change listeners outlive it, like those of the other
                 // collections.
                 let mut removed = Vec::new();
@@ -1122,7 +1146,7 @@ mod sync_tx_collection {
             } else {
                 s.field("state", &"<locked>");
             }
-            s.field("overlay", &self.shared.overlay.id())
+            s.field("overlay", &self.shared.overlay.handle().id())
                 .finish_non_exhaustive()
         }
     }
@@ -1155,7 +1179,7 @@ mod sync_tx_collection {
                 scope: scope.clone(),
                 shared: Arc::new(Shared {
                     index: RwLock::new(Index::new(rows)),
-                    overlay: scope.atom(State::committed(0, Log::new())),
+                    overlay: SyncOwned::new(scope, scope.atom(State::committed(0, Log::new()))),
                     feed: SyncChangeFeed::new(),
                     stages: SyncStages::of(scope),
                     get_id,
@@ -1182,7 +1206,7 @@ mod sync_tx_collection {
 
         fn staged(&self) -> Option<Arc<StagedRows<T, K>>> {
             let stage = self.shared.stages.current()?;
-            stage.get(self.shared.overlay.id())
+            stage.get(self.shared.overlay.handle().id())
         }
 
         /// Reads the visible rows. Inside a settlement they include what it has staged.
@@ -1192,11 +1216,12 @@ mod sync_tx_collection {
             read: impl FnOnce(&SyncIndex<T, K>, &[&dyn Overlay<T, K>]) -> R,
         ) -> R {
             if let Some(staged) = self.staged() {
-                let state = self.scope.get_arc(self.shared.overlay);
+                let state = self.scope.get_arc(self.shared.overlay.handle());
                 return staged.read(&state, needs, read);
             }
-            self.scope
-                .with(self.shared.overlay, |state| self.shared.read(state, read))
+            self.scope.with(self.shared.overlay.handle(), |state| {
+                self.shared.read(state, read)
+            })
         }
 
         /// Derives a signal from the published rows.
@@ -1206,7 +1231,7 @@ mod sync_tx_collection {
         ) -> SyncComputed<R> {
             let shared = Arc::clone(&self.shared);
             self.scope
-                .computed(move |cx| cx.with(shared.overlay, |state| read(&shared, state)))
+                .computed(move |cx| cx.with(shared.overlay.handle(), |state| read(&shared, state)))
         }
 
         /// Reads a row from the current effective view.
@@ -1293,9 +1318,9 @@ mod sync_tx_collection {
         where
             R: PartialEq + Send + Sync + 'static,
         {
-            let rows = self.range_signal(0, usize::MAX);
+            let rows = SyncOwned::new(&self.scope, self.range_signal(0, usize::MAX));
             self.scope
-                .computed(move |cx| cx.with(rows, |slice| reducer(slice)))
+                .computed(move |cx| cx.with(rows.handle(), |slice| reducer(slice)))
         }
 
         /// Groups all indexed rows by `key_of` in collection sort order.
@@ -1306,9 +1331,9 @@ mod sync_tx_collection {
         where
             G: Ord + Send + Sync + 'static,
         {
-            let rows = self.range_signal(0, usize::MAX);
+            let rows = SyncOwned::new(&self.scope, self.range_signal(0, usize::MAX));
             self.scope.computed(move |cx| {
-                cx.with(rows, |slice| {
+                cx.with(rows.handle(), |slice| {
                     let mut map: BTreeMap<G, Vec<T>> = BTreeMap::new();
                     for item in slice {
                         map.entry(key_of(item)).or_default().push(item.clone());
@@ -1338,7 +1363,9 @@ mod sync_tx_collection {
         pub fn edit(&self, edit: impl FnOnce(&mut RowEdit<'_, T, K>)) {
             let shared = &self.shared;
             let staged = shared.stages.current().map(|stage| {
-                stage.get_or_stage(shared.overlay.id(), || StagedRows::new(Arc::clone(shared)))
+                stage.get_or_stage(shared.overlay.handle().id(), || {
+                    StagedRows::new(Arc::clone(shared))
+                })
             });
             let mut rows = Rows::default();
             edit(&mut RowEdit {
@@ -1362,7 +1389,7 @@ mod sync_tx_collection {
             edit: impl Fn(&mut RowEdit<'_, T, K>) + Send + Sync + 'static,
         ) {
             let shared = Arc::clone(&self.shared);
-            layer.update(self.shared.overlay, move |state| {
+            layer.update(self.shared.overlay.handle(), move |state| {
                 let mut next = state.clone();
                 edit(&mut RowEdit {
                     lookup: &|id| shared.row_in(state, id),

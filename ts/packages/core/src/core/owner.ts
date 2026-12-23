@@ -1,11 +1,14 @@
+import { F_DISPOSED } from './flags.ts';
 import {
   NO_ERR,
   ScopeImpl,
   defaultScope,
+  endSub,
   getSyncEvalScope,
   noop,
   registerScopeCleanup,
   runUntracked,
+  type EffectNode,
 } from './scope.ts';
 import type { CleanupFn, ReactiveScope, Unsubscribe } from './types.ts';
 
@@ -14,14 +17,63 @@ export interface Owner {
   readonly disposed: boolean;
 }
 
-export interface OwnerNode extends Owner {
-  readonly scope: ScopeImpl;
-  disposed: boolean;
-  readonly _p: OwnerNode | undefined;
-  _ch: OwnerNode[] | undefined;
-  _cl: CleanupFn[] | undefined;
-  _eh: ((err: unknown) => void)[] | undefined;
-  _od: CleanupFn | undefined;
+export class OwnerNode implements Owner {
+  declare readonly scope: ScopeImpl;
+  /** Only F_DISPOSED, as in EffectNode. */
+  declare flags: number;
+  declare readonly _p: OwnerNode | undefined;
+  /** Cleanups, live subscriptions and child owners, oldest first. */
+  declare _h: (CleanupFn | EffectNode | OwnerNode)[] | undefined;
+  /** Entries of `_h` that ended early and are not swept yet; may overcount. */
+  declare _n: number;
+  /** Ends with its last entry (catchError). False once getOwner() has exposed the owner. */
+  declare _ap: boolean | undefined;
+  declare _eh: ((err: unknown) => void)[] | undefined;
+  declare _od: CleanupFn | undefined;
+
+  constructor(scope: ScopeImpl, parent?: OwnerNode) {
+    this.scope = scope;
+    this._p = parent;
+    this.flags = this._n = 0;
+    this._h = this._ap = this._eh = this._od = undefined;
+    if (!parent?.disposed) parent?._add(this);
+  }
+
+  get disposed(): boolean {
+    return this.flags !== 0;
+  }
+
+  /** Holds `entry` until this owner ends; `stop` ends it at once if that already happened. */
+  _add(entry: CleanupFn | EffectNode | OwnerNode, stop?: CleanupFn): void {
+    if (this.disposed) runUntracked(this.scope, stop!);
+    else (this._h ??= []).push(entry);
+  }
+
+  /**
+   * Forgets an entry that ended early. Entries keep their order, so dead ones stay in place until
+   * they outnumber the live ones and are swept together.
+   */
+  _drop(entry?: EffectNode | OwnerNode): void {
+    let h = this._h;
+    if (h !== undefined) {
+      if (h[h.length - 1] === entry) h.pop();
+      else this._n++;
+      if (this._n * 2 > h.length) {
+        this._n = 0;
+        this._h = h = h.filter((c) => typeof c === 'function' || (c.flags & F_DISPOSED) === 0);
+      }
+    }
+    if (this._ap && !h?.length) {
+      // `_eh` stays: a child that stopped itself can still throw.
+      this._end();
+      this._od?.();
+    }
+  }
+
+  _end(): void {
+    this.flags = F_DISPOSED;
+    this._p?._drop(this);
+  }
 }
 
 let _activeOwnerScope: ScopeImpl | undefined;
@@ -48,81 +100,41 @@ function resolveOwnerScope(scope?: ReactiveScope): ScopeImpl {
   );
 }
 
-export function mkOwner(sc: ScopeImpl, parent: OwnerNode | undefined): OwnerNode {
-  const o: OwnerNode = {
-    scope: sc,
-    disposed: false,
-    _p: parent,
-    _ch: undefined,
-    _cl: undefined,
-    _eh: undefined,
-    _od: undefined,
-  };
-  if (parent !== undefined && !parent.disposed) (parent._ch ??= []).push(o);
-  return o;
-}
-
-function runAll<T>(arr: T[] | undefined, fn: (x: T) => void, err: unknown): unknown {
-  if (arr !== undefined) {
-    for (let i = arr.length - 1; i >= 0; i--) {
-      try {
-        fn(arr[i]!);
-      } catch (e) {
-        if (err === NO_ERR) err = e;
-      }
+/** Ends what `o` holds, newest first and child owners before the rest, then runs `od`. */
+export function cleanOwner(o: OwnerNode, od?: CleanupFn): void {
+  const h = o._h;
+  if (h === undefined && od === undefined) return;
+  o._h = undefined;
+  let err: unknown = NO_ERR;
+  const end = (c: CleanupFn | EffectNode | OwnerNode): void => {
+    try {
+      if (typeof c === 'function') c();
+      else if (c instanceof OwnerNode) disposeOwner(c);
+      else endSub(c);
+    } catch (e) {
+      if (err === NO_ERR) err = e;
     }
-  }
-  return err;
-}
-
-function drainOwner(
-  sc: ScopeImpl,
-  ch: OwnerNode[] | undefined,
-  cl: CleanupFn[] | undefined,
-  od: CleanupFn | undefined,
-): void {
-  let err: unknown = runAll(ch, disposeOwner, NO_ERR);
-  if (cl !== undefined || od !== undefined) {
-    runUntracked(sc, () => {
-      err = runAll(cl, (fn) => fn(), err);
-      if (od !== undefined) {
-        try {
-          od();
-        } catch (e) {
-          if (err === NO_ERR) err = e;
-        }
-      }
-    });
-  }
+  };
+  runUntracked(o.scope, () => {
+    if (h !== undefined) {
+      for (let i = h.length; i--;) if (h[i] instanceof OwnerNode) end(h[i]!);
+      for (let i = h.length; i--;) if (!(h[i] instanceof OwnerNode)) end(h[i]!);
+    }
+    if (od !== undefined) end(od);
+  });
   if (err !== NO_ERR) throw err;
-}
-
-export function cleanOwner(o: OwnerNode): void {
-  const ch = o._ch;
-  const cl = o._cl;
-  if (ch === undefined && cl === undefined) return;
-  o._ch = o._cl = undefined;
-  drainOwner(o.scope, ch, cl, undefined);
 }
 
 export function disposeOwner(o: OwnerNode): void {
   if (o.disposed) return;
-  o.disposed = true;
-  const p = o._p;
-  if (p !== undefined && !p.disposed && p._ch !== undefined) {
-    const i = p._ch.indexOf(o);
-    if (i >= 0) p._ch.splice(i, 1);
-  }
-  const ch = o._ch;
-  const cl = o._cl;
+  o._end();
   const od = o._od;
-  o._ch = o._cl = o._od = o._eh = undefined;
-  drainOwner(o.scope, ch, cl, od);
+  o._od = o._eh = undefined;
+  cleanOwner(o, od);
 }
 
 export function registerOwnerCleanup(o: OwnerNode, fn: CleanupFn): void {
-  if (o.disposed) runUntracked(o.scope, fn);
-  else (o._cl ??= []).push(fn);
+  o._add(fn, fn);
 }
 
 export function dispatchOwnerError(o: OwnerNode | undefined, err: unknown): boolean {
@@ -209,7 +221,7 @@ export function createRoot<T>(
   const fnFirst = typeof a === 'function';
   const fn = (fnFirst ? a : b) as (dispose: () => void) => T;
   const sc = resolveOwnerScope(fnFirst ? (b as ReactiveScope | undefined) : a);
-  const root = mkOwner(sc, undefined);
+  const root = new OwnerNode(sc);
   const dispose = (): void => {
     disposeOwner(root);
   };
@@ -232,7 +244,9 @@ export function onCleanup(fn: CleanupFn, scope?: ReactiveScope): void {
 }
 
 export function getOwner(scope?: ReactiveScope): Owner | undefined {
-  return resolveOwnerScope(scope)._owner;
+  const o = resolveOwnerScope(scope)._owner;
+  if (o !== undefined) o._ap = false;
+  return o;
 }
 
 export function catchError<T>(
@@ -242,7 +256,7 @@ export function catchError<T>(
 ): T | undefined {
   const sc = resolveOwnerScope(scope);
   const parent = sc._owner;
-  const errOwner = mkOwner(sc, parent);
+  const errOwner = new OwnerNode(sc, parent);
   errOwner._eh = [handler];
   if (parent === undefined) {
     errOwner._od = registerScopeCleanup(sc, () => disposeOwner(errOwner));
@@ -252,6 +266,9 @@ export function catchError<T>(
   } catch (err) {
     if (!dispatchOwnerError(errOwner, err)) throw err;
     return undefined;
+  } finally {
+    errOwner._ap ??= true;
+    errOwner._drop();
   }
 }
 

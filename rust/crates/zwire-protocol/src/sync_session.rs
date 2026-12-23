@@ -798,8 +798,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                 .flatten();
             let queued = {
                 let mut p = lock(&pending);
-                let batch = p.states.entry(thread::current().id()).or_default();
-                QueuedPatch::queue(batch, key, event, previous.as_ref(), next_wire)
+                QueuedPatch::queue(&mut p.states, key, event, previous.as_ref(), next_wire)
             };
             if queued {
                 flush_after_batch(&sc, token, thread::current().id(), &flush_fn);

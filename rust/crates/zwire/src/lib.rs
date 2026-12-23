@@ -19,6 +19,8 @@ mod change_feed;
 #[cfg(feature = "core")]
 pub mod optics;
 #[cfg(feature = "core")]
+mod owned;
+#[cfg(feature = "core")]
 pub mod resource;
 #[cfg(feature = "core")]
 pub mod store;

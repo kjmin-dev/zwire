@@ -26,18 +26,19 @@ pub(crate) struct Policy<'a, T, K> {
     pub(crate) filter: &'a dyn Fn(&T) -> bool,
 }
 
-/// Value of a collection's atom. `L` holds what a thread-safe collection needs besides.
-pub(crate) struct State<T, K: Ord, L> {
+/// Value of a collection's atom. `L` holds what a thread-safe collection needs besides, and `S` the
+/// part of `rows` a draft staged.
+pub(crate) struct State<T, K: Ord, L, S = ()> {
     /// Revision of the newest commit that is in effect.
     pub(crate) rev: u64,
     pub(crate) log: L,
     /// Edits on top of the committed rows, made by optimistic layers and drafts.
     pub(crate) rows: Rows<T, K>,
     /// The part of `rows` a draft made itself, which is all that its commit applies.
-    pub(crate) staged: Option<Rows<T, K>>,
+    pub(crate) staged: Option<S>,
 }
 
-impl<T, K: Ord, L> State<T, K, L> {
+impl<T, K: Ord, L, S> State<T, K, L, S> {
     pub(crate) const fn committed(rev: u64, log: L) -> Self {
         Self {
             rev,
@@ -51,7 +52,7 @@ impl<T, K: Ord, L> State<T, K, L> {
     }
 }
 
-impl<T: Clone, K: Ord + Clone, L: Clone> Clone for State<T, K, L> {
+impl<T: Clone, K: Ord + Clone, L: Clone, S: Clone> Clone for State<T, K, L, S> {
     fn clone(&self) -> Self {
         Self {
             rev: self.rev,
@@ -62,7 +63,7 @@ impl<T: Clone, K: Ord + Clone, L: Clone> Clone for State<T, K, L> {
     }
 }
 
-impl<T: PartialEq, K: Ord, L> PartialEq for State<T, K, L> {
+impl<T: PartialEq, K: Ord, L, S: PartialEq> PartialEq for State<T, K, L, S> {
     fn eq(&self, other: &Self) -> bool {
         self.rev == other.rev && self.rows == other.rows && self.staged == other.staged
     }

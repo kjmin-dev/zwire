@@ -16,6 +16,7 @@ use crate::internal::{
     AnyVal, AtomExt, DraftInterceptor, LayerIntentRecord, ScopeInstrumentation, WriteCaptureFn,
 };
 use crate::panics::{CallbackPanics, run_contained};
+use crate::teardown::{Teardowns, is_sweep_due, sweep};
 use crate::types::{
     Atom, AtomOptions, CleanupFn, Computed, ComputedOptions, CoreError, ErrorSource, GraphNodeInfo,
     GraphNodeKind, GraphNodeState, HookGuard, NodeId, OwnerId, ScopeMode, Signal, Subscription,
@@ -363,6 +364,24 @@ struct InstEntry {
     hooks: ScopeInstrumentation,
 }
 
+enum Teardown {
+    Call(CleanupFn),
+    Child(WeakScope),
+}
+
+impl Teardown {
+    fn run(self) {
+        match self {
+            Self::Call(cleanup) => cleanup(),
+            Self::Child(child) => {
+                if let Some(child) = child.upgrade() {
+                    child.dispose_scope();
+                }
+            }
+        }
+    }
+}
+
 struct OwnerNode {
     parent: Option<OwnerId>,
     children: Vec<OwnerId>,
@@ -410,7 +429,9 @@ pub(crate) struct ScopeInner {
     write_captures: Vec<(u64, WriteCaptureFn)>,
     inst_entries: Vec<InstEntry>,
     extensions: Option<BTreeMap<core::any::TypeId, AnyVal>>,
-    dispose_cleanups: Vec<CleanupFn>,
+    teardowns: Teardowns<Teardown>,
+    /// Parent scope and the key of this scope in its `teardowns`.
+    parent: Option<(WeakScope, u32)>,
     scheduler: Option<Rc<dyn Fn(Box<dyn FnOnce()>)>>,
     sched_pending: bool,
 }
@@ -453,7 +474,8 @@ impl ScopeInner {
             write_captures: Vec::new(),
             inst_entries: Vec::new(),
             extensions: None,
-            dispose_cleanups: Vec::new(),
+            teardowns: Teardowns::default(),
+            parent: None,
             scheduler: None,
             sched_pending: false,
         }
@@ -549,6 +571,41 @@ impl ScopeInner {
                 generation: 1,
             }
         }
+    }
+
+    /// Frees a node's slot. Drop the node after releasing the borrow.
+    #[inline]
+    #[must_use = "drop the node after releasing the borrow"]
+    fn retire_node(&mut self, id: NodeId) -> Option<Node> {
+        let slot = &mut self.nodes[id.index as usize];
+        let retired = slot.node.take();
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        self.free_nodes.push(id.index);
+        retired
+    }
+
+    /// Ends a subscription: releases its link and its node. The flush queue is linked through the
+    /// nodes, so the drain retires a queued one.
+    #[inline]
+    #[must_use = "drop the node after releasing the borrow"]
+    fn retire_effect(
+        &mut self,
+        id: NodeId,
+        pending_hooks: &mut Vec<(NodeId, bool)>,
+    ) -> Option<Node> {
+        let n = self.node_mut(id)?;
+        let NodeKind::Effect(ef) = &n.kind else {
+            return None;
+        };
+        let link_idx = ef.dep_link;
+        if (n.flags & F_DISPOSED) != 0 {
+            return None;
+        }
+        n.flags |= F_DISPOSED;
+        let queued = (n.flags & F_QUEUED) != 0;
+        self.unlink_sub_collect(link_idx, pending_hooks);
+        self.free_link(link_idx);
+        if queued { None } else { self.retire_node(id) }
     }
 
     fn alloc_link(&mut self, link: Link) -> u32 {
@@ -1029,8 +1086,20 @@ impl ScopeInner {
     }
 }
 
+/// Withdraws a disposed or dropped scope from its parent.
+#[inline]
+fn detach_from_parent(parent: Option<(WeakScope, u32)>) {
+    if let Some((parent, key)) = parent
+        && let Some(parent) = parent.upgrade()
+    {
+        let removed = parent.inner.borrow_mut().teardowns.remove(key);
+        drop(removed);
+    }
+}
+
 impl Drop for ScopeInner {
     fn drop(&mut self) {
+        detach_from_parent(self.parent.take());
         let mut panics = CallbackPanics::default();
         let mut owners = core::mem::take(&mut self.owners);
         while let Some(slot) = owners.pop() {
@@ -1308,7 +1377,7 @@ impl Scope {
     /// Creates an isolated child scope that inherits this scope's mode and scheduler.
     ///
     /// Disposing the parent cascades to the child via a [`WeakScope`] (preventing `Rc` cycles).
-    /// Disposing the child early is safe and leaves the parent unaffected.
+    /// Disposing or dropping the child early is safe and leaves nothing behind in the parent.
     pub fn child_scope(&self) -> Self {
         let (mode, scheduler, parent_disposed) = {
             let inner = self.inner.borrow();
@@ -1320,12 +1389,12 @@ impl Scope {
             child.dispose_scope();
             return child;
         }
-        let weak_child = child.downgrade();
-        self.on_dispose(move || {
-            if let Some(c) = weak_child.upgrade() {
-                c.dispose_scope();
-            }
-        });
+        let key = self
+            .inner
+            .borrow_mut()
+            .teardowns
+            .push(Teardown::Child(child.downgrade()));
+        child.inner.borrow_mut().parent = Some((self.downgrade(), key));
         child
     }
 
@@ -1338,7 +1407,7 @@ impl Scope {
             if inner.disposed {
                 true
             } else {
-                inner.dispose_cleanups.push(Box::new(f));
+                inner.teardowns.push(Teardown::Call(Box::new(f)));
                 return;
             }
         };
@@ -2177,7 +2246,7 @@ impl Scope {
         };
 
         // Install the cancellation guard before the first user callback can unwind.
-        let subscription = self.subscription_guard(eff_id, link_idx);
+        let subscription = self.subscription_guard(eff_id);
         if !pending_hooks.is_empty() {
             self.fire_pending_hooks(pending_hooks);
         }
@@ -2194,51 +2263,34 @@ impl Scope {
             let Some(version) = inner.node(target).map(|n| n.version) else {
                 return Subscription::noop();
             };
+            let Some(NodeKind::Effect(effect)) = inner.node_mut(eff_id).map(|n| &mut n.kind) else {
+                return Subscription::noop();
+            };
+            effect.listener = Some(erased_listener);
             inner.link_mut(link_idx).ver = version;
-            if let NodeKind::Effect(effect) =
-                &mut inner.node_mut(eff_id).expect("effect is alive").kind
-            {
-                effect.listener = Some(erased_listener);
-            }
         }
         subscription
     }
 
-    fn subscription_guard(&self, eff_id: NodeId, link_idx: u32) -> Subscription {
+    fn subscription_guard(&self, eff_id: NodeId) -> Subscription {
         let weak_scope = self.downgrade();
-        Subscription::new(Box::new(move || {
-            let Some(scope_clone) = weak_scope.upgrade() else {
-                return;
-            };
-            let mut hooks = Vec::new();
-            {
-                let mut inner = scope_clone.inner.borrow_mut();
-                let should_dispose = inner
-                    .node(eff_id)
-                    .is_some_and(|n| (n.flags & F_DISPOSED) == 0);
-                if should_dispose {
-                    if let Some(en) = inner.node_mut(eff_id) {
-                        en.flags |= F_DISPOSED;
-                    }
-                    inner.unlink_sub_collect(link_idx, &mut hooks);
-                    inner.free_link(link_idx);
-                    let is_queued = inner
-                        .node(eff_id)
-                        .is_some_and(|n| (n.flags & F_QUEUED) != 0);
-                    if !is_queued {
-                        let slot = &mut inner.nodes[eff_id.index as usize];
-                        let retired = slot.node.take();
-                        slot.generation = slot.generation.wrapping_add(1).max(1);
-                        inner.free_nodes.push(eff_id.index);
-                        drop(inner);
-                        drop(retired);
-                    }
+        Subscription::for_node(
+            eff_id,
+            Box::new(move || {
+                let Some(scope_clone) = weak_scope.upgrade() else {
+                    return;
+                };
+                let mut hooks = Vec::new();
+                let retired = scope_clone
+                    .inner
+                    .borrow_mut()
+                    .retire_effect(eff_id, &mut hooks);
+                drop(retired);
+                if !hooks.is_empty() {
+                    scope_clone.fire_pending_hooks(hooks);
                 }
-            }
-            if !hooks.is_empty() {
-                scope_clone.fire_pending_hooks(hooks);
-            }
-        }))
+            }),
+        )
     }
 
     /// Registers an auto-tracking side effect that runs eagerly once and re-runs whenever any
@@ -2697,6 +2749,14 @@ impl Scope {
                 Some(n) => n.flags,
                 None => return false,
             };
+            // A disposed scope abandons its flush queue and unwatches signals as it disposes them.
+            if (flags & F_IS_EFFECT) != 0 && !inner.disposed {
+                let retired = inner.retire_effect(id, &mut pending_hooks);
+                drop(inner);
+                drop(retired);
+                self.fire_pending_hooks(pending_hooks);
+                return (flags & F_DISPOSED) == 0;
+            }
             if (flags & F_IS_COMPUTED) != 0 {
                 // An unwatched descendant may cache a transitive root beyond this node.
                 inner.computed_disposals += 1;
@@ -2730,20 +2790,18 @@ impl Scope {
                 inner.keyed.remove(&old_key);
             }
             inner.labels.remove(&id);
-
-            let slot = &mut inner.nodes[id.index as usize];
-            let disposed = slot.node.take();
-            slot.generation = slot.generation.wrapping_add(1).max(1);
-            inner.free_nodes.push(id.index);
-            disposed
+            inner.retire_node(id)
         };
-        // Keep the old generation's hooks until its last unwatch event is delivered.
-        let _remove = DropGuard::new(id, |id| {
-            let entry = self.inner.borrow_mut().hooks.remove(&id);
-            drop(entry);
-        });
-        if !pending_hooks.is_empty() {
-            self.fire_pending_hooks(pending_hooks);
+        {
+            // Keep the old generation's hooks until its last unwatch event is delivered, but not
+            // until effects run: a companion's hook also tracks whether its node still exists.
+            let _remove = DropGuard::new(id, |id| {
+                let entry = self.inner.borrow_mut().hooks.remove(&id);
+                drop(entry);
+            });
+            if !pending_hooks.is_empty() {
+                self.fire_pending_hooks(pending_hooks);
+            }
         }
         drop(disposed);
         let should_flush = {
@@ -2894,14 +2952,14 @@ impl Scope {
     /// Disposes the entire scope, cascading bottom-up LIFO through all live owners, running all
     /// cleanups and unwatch hooks, and releasing all live arena nodes. Safe to call repeatedly.
     pub fn dispose_scope(&self) {
-        let root_owners: Vec<OwnerId> = {
+        let (parent, root_owners): (_, Vec<OwnerId>) = {
             let mut inner = self.inner.borrow_mut();
             if inner.disposed {
                 return;
             }
             inner.disposed = true;
             let sid = inner.scope_id;
-            inner
+            let owners = inner
                 .owners
                 .iter()
                 .enumerate()
@@ -2914,8 +2972,10 @@ impl Scope {
                         })
                     })
                 })
-                .collect()
+                .collect();
+            (inner.parent.take(), owners)
         };
+        detach_from_parent(parent);
 
         // Finish the teardown even if user code panics: a second call returns immediately.
         let mut panics = CallbackPanics::default();
@@ -2957,7 +3017,8 @@ impl Scope {
             write_captures,
             inst_entries,
             hydrated,
-            dispose_cleanups,
+            extensions,
+            mut teardowns,
             scheduler,
         ) = {
             let mut inner = self.inner.borrow_mut();
@@ -2972,7 +3033,8 @@ impl Scope {
             inner.labels.clear();
             let hydrated = core::mem::take(&mut inner.hydrated);
             let remaining_hooks = core::mem::take(&mut inner.hooks);
-            let dispose_cleanups = core::mem::take(&mut inner.dispose_cleanups);
+            let extensions = inner.extensions.take();
+            let teardowns = core::mem::take(&mut inner.teardowns);
             let scheduler = inner.scheduler.take();
             (
                 remaining_hooks,
@@ -2980,7 +3042,8 @@ impl Scope {
                 write_captures,
                 inst_entries,
                 hydrated,
-                dispose_cleanups,
+                extensions,
+                teardowns,
                 scheduler,
             )
         };
@@ -2990,11 +3053,12 @@ impl Scope {
                 write_captures,
                 inst_entries,
                 hydrated,
+                extensions,
                 scheduler,
             ));
         });
-        for cleanup in dispose_cleanups.into_iter().rev() {
-            panics.run(|| self.untracked(cleanup));
+        while let Some(teardown) = teardowns.pop() {
+            panics.run(|| self.untracked(|| teardown.run()));
         }
         for (_, entry) in remaining_hooks {
             for cleanup in entry.cleanups {
@@ -3040,7 +3104,16 @@ impl Scope {
             let mut inner = self.inner.borrow_mut();
             match inner.owner_mut(owner) {
                 Some(o) if !o.disposed => {
-                    o.nodes.push(node);
+                    if !is_sweep_due(&o.nodes) {
+                        o.nodes.push(node);
+                        return;
+                    }
+                    let mut nodes = core::mem::take(&mut o.nodes);
+                    drop(sweep(&mut nodes, |&id| inner.node(id).is_some()));
+                    nodes.push(node);
+                    if let Some(o) = inner.owner_mut(owner) {
+                        o.nodes = nodes;
+                    }
                     false
                 }
                 _ => true,
@@ -3052,19 +3125,35 @@ impl Scope {
     }
 
     pub(crate) fn owner_track_sub(&self, owner: OwnerId, mut sub: Subscription) {
-        let dispose_now = {
+        if !sub.is_active() {
+            return;
+        }
+        let ended = {
             let mut inner = self.inner.borrow_mut();
             match inner.owner_mut(owner) {
                 Some(o) if !o.disposed => {
-                    o.subs.push(sub);
+                    if !is_sweep_due(&o.subs) {
+                        o.subs.push(sub);
+                        return;
+                    }
+                    let mut subs = core::mem::take(&mut o.subs);
+                    let ended = sweep(&mut subs, |sub| {
+                        sub.node().is_none_or(|id| inner.node(id).is_some())
+                    });
+                    subs.push(sub);
+                    if let Some(o) = inner.owner_mut(owner) {
+                        o.subs = subs;
+                    }
+                    ended
+                }
+                _ => {
+                    drop(inner);
+                    sub.unsubscribe();
                     return;
                 }
-                _ => true,
             }
         };
-        if dispose_now {
-            sub.unsubscribe();
-        }
+        drop(ended);
     }
 
     pub(crate) fn owner_on_cleanup(&self, owner: OwnerId, cleanup: CleanupFn) {
@@ -3160,6 +3249,19 @@ impl Scope {
             .iter()
             .filter(|s| s.node.is_some())
             .count()
+    }
+
+    /// Slots allocated for children and `on_dispose` callbacks.
+    #[cfg(test)]
+    pub(crate) fn teardown_slot_count(&self) -> usize {
+        self.inner.borrow().teardowns.slot_count()
+    }
+
+    /// Nodes and subscriptions an owner still lists.
+    #[cfg(test)]
+    pub(crate) fn owned_entry_count(&self, id: OwnerId) -> usize {
+        let inner = self.inner.borrow();
+        inner.owner(id).map_or(0, |o| o.nodes.len() + o.subs.len())
     }
 
     // -----------------------------------------------------------------------
@@ -3949,8 +4051,15 @@ impl Scope {
                                 let l = inner.link(link_idx);
                                 (l.dep_id(sid), l.ver)
                             };
-                            let tf = inner.node(target).map_or(0, |n| n.flags);
-                            if (tf & (F_DIRTY | F_PENDING)) != 0 {
+                            let target_flags = inner.node(target).map(|n| n.flags);
+                            let tf = target_flags.unwrap_or(0);
+                            if target_flags.is_none() {
+                                // The signal was disposed, so nothing can notify this again.
+                                let retired = inner.retire_effect(eff_id, &mut Vec::new());
+                                drop(inner);
+                                drop(retired);
+                                EffectWork::Skip
+                            } else if (tf & (F_DIRTY | F_PENDING)) != 0 {
                                 let is_user_eff = (tf & F_USER_EFFECT) != 0;
                                 inner.drain_phase = if is_user_eff { 2 } else { 0 };
                                 EffectWork::PullAndRun {
@@ -4625,6 +4734,10 @@ impl Scope {
         self.inner.borrow().draft.is_some()
     }
 
+    pub(crate) fn active_draft_impl(&self) -> Option<Rc<dyn DraftInterceptor>> {
+        self.inner.borrow().draft.clone()
+    }
+
     pub(crate) fn with_draft_impl<R>(
         &self,
         draft: Option<Rc<dyn DraftInterceptor>>,
@@ -4642,6 +4755,7 @@ impl Scope {
         id: NodeId,
         draft: Rc<dyn DraftInterceptor>,
     ) -> Result<AnyVal, CoreError> {
+        let retainer = Rc::clone(&draft);
         let (prev_sub, prev_draft, compute_fn, prev_val) = {
             let mut inner = self.inner.borrow_mut();
             let pf = match inner.node(id) {
@@ -4678,6 +4792,8 @@ impl Scope {
             scope: self,
             tracking: false,
         };
+        // The closure owns the internal atoms it reads, which would go away with the computed.
+        retainer.retain(id, &|| Rc::new(Rc::clone(&compute_fn)));
         let prev_any = prev_val.as_ref().map(ValSlot::as_any);
         Ok(compute_fn(&cx, prev_any).to_any_val())
     }

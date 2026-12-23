@@ -90,15 +90,17 @@ impl QueuedPatch {
         }
     }
 
-    /// Adds a commit to `batch`: as field deltas if `previous` is given, or else as a whole
-    /// value. Returns `false` if there is nothing new to send.
+    /// Adds a commit to the batch of the current thread: as field deltas if `previous` is given,
+    /// or else as a whole value. Returns `false` if there is nothing new to send.
     pub(crate) fn queue(
-        batch: &mut StateBatch,
+        pending: &mut HashMap<ThreadId, StateBatch>,
         key: String,
         event: &SyncCommitEvent,
         previous: Option<&WireValue>,
         next: WireValue,
     ) -> bool {
+        let thread = thread::current().id();
+        let batch = pending.entry(thread).or_default();
         let (atom, version) = (event.target, event.version);
         let Some(previous) = previous else {
             let queued = batch.get(&key).and_then(|queued| queued.source);
@@ -125,6 +127,9 @@ impl QueuedPatch {
                 .into_iter()
                 .map(|(key, patch)| (key, Self { source, patch })),
         );
+        if batch.is_empty() {
+            pending.remove(&thread);
+        }
         changed
     }
 
@@ -749,8 +754,7 @@ pub fn create_thread_sync_bridge_with<A: ThreadSyncAdapter>(
             let prev_wire = field_deltas.then(|| (codec.encode)(&event.previous));
             {
                 let mut out = lock(&outgoing);
-                let batch = out.pending.entry(thread::current().id()).or_default();
-                if !QueuedPatch::queue(batch, key, event, prev_wire.as_ref(), value) {
+                if !QueuedPatch::queue(&mut out.pending, key, event, prev_wire.as_ref(), value) {
                     return;
                 }
             }
@@ -993,5 +997,30 @@ pub fn attach_sync_devtools_recorder(scope: &SyncScope, max_events: usize) -> Sy
     SyncDevtoolsRecorder {
         events,
         guard: Some(guard),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_commit_that_changes_nothing_on_the_wire_leaves_no_batch_behind() {
+        let scope = SyncScope::new();
+        let atom = scope.atom(1i64);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let queued = Arc::clone(&pending);
+        let same = WireValue::Object(BTreeMap::new());
+        let _observer = scope.observe_commits(move |event| {
+            let key = String::from("x");
+            let mut pending = lock(&queued);
+            let changed = QueuedPatch::queue(&mut pending, key, event, Some(&same), same.clone());
+            assert!(!changed);
+        });
+        scope.set(atom, 2);
+        assert!(
+            lock(&pending).is_empty(),
+            "nothing would ever flush the batch of a thread that has ended"
+        );
     }
 }
