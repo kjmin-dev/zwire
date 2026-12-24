@@ -1,6 +1,6 @@
 # Cross-Language Sync & Wire Protocol
 
-`@zwire/core/protocol` and `zwire-protocol` share one canonical RFC-8259 JSON wire specification ([Wire Protocol v3](/protocol/specification/)) so a Rust server or WASM module can hydrate and synchronize live state with a TypeScript client without custom serialization glue.
+`@zwire/core/protocol` and `zwire-protocol` share one canonical RFC-8259 JSON wire specification ([Wire Protocol v5](../../spec/protocol.md)) so a Rust server or WASM module can hydrate and synchronize live state with a TypeScript client without custom serialization glue.
 
 ## Out-of-order SSR hydration
 
@@ -43,7 +43,7 @@ const session = createWireSession(scope, adapter, {
 });
 ```
 
-An `ack` without patches commits exactly what `sendOptimistic` sent, unless a newer value for the same key arrived in the meantime. If the server stored something else, or if others write the same keys concurrently, pass the resulting values: `session.ack(txId, { patches })`. A transaction that you send yourself and only bind with `bindOptimistic(txId, layer)` always needs those patches (or a sequenced broadcast under the same `txId`): the session never saw what was sent, so a plain `ack` removes the layer and commits nothing. The [protocol specification](/protocol/specification/) lists the precise rules.
+An `ack` without patches commits exactly what `sendOptimistic` sent, unless a newer value for the same key arrived in the meantime. If the server stored something else, or if others write the same keys concurrently, pass the resulting values: `session.ack(txId, { patches })`. A transaction that you send yourself and only bind with `bindOptimistic(txId, layer)` always needs those patches (or a sequenced broadcast under the same `txId`): the session never saw what was sent, so a plain `ack` removes the layer and commits nothing. The [protocol specification](../../spec/protocol.md) lists the precise rules.
 
 ## Lossless 64-bit integers (`i64` / `u64`)
 
@@ -51,7 +51,7 @@ JavaScript `Number` loses precision outside `±(2^53 - 1)` (`±9,007,199,254,740
 
 - Integers within `±(2^53 - 1)` encode as JSON numbers.
 - Integers outside the safe range encode losslessly as base-10 JSON strings (e.g., `"1152921504606846976"` for `2n ** 60n`), never silently rounded.
-- Both implementations pass identical round-trip vectors in [`spec/conformance.json`](/spec/v3/conformance.json).
+- Both implementations pass identical round-trip vectors in [`spec/conformance.json`](../../spec/conformance.json).
 
 ## Optional bridges (`zwire-wasm` & `zwire-serde`)
 

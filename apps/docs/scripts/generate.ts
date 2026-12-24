@@ -12,7 +12,7 @@
 //     RUST-1.100-GUIDELINES}.md                -> src/content/docs/architecture/*.md
 //   docs/ADR-001-empirical-selection.md        -> src/content/docs/ko/architecture/adr-001.md
 //   CONTRIBUTING.md, docs/RELEASING.md         -> src/content/docs/project/*.md
-//   spec/{wire.schema,conformance}.json        -> public/spec/v3/*.json
+//   spec/{wire.schema,conformance}.json        -> public/spec/v<version>/*.json
 //
 // Every generated file is listed in apps/docs/.gitignore. Runs before `astro dev` and `astro build`.
 
@@ -22,6 +22,7 @@ import { replaceNpmInstallBlocks } from "./pkg-tabs.ts";
 import { demoFrame } from "./plain-markdown.ts";
 import { previewLink } from "./preview.ts";
 import { latestReleasedVersion, syncCargoVersions } from "./rust-versions.ts";
+import { SPEC_PATH, SPEC_TITLE } from "./spec-version.ts";
 
 const root = join(import.meta.dirname, "../../..");
 const docsDir = join(import.meta.dirname, "..");
@@ -120,10 +121,15 @@ const siteLinks: LinkRule[] = [
   [/\]\((?:\.\.\/)*API\.md(#[^)]+)?\)/g, "](/reference/ts-core/$1)"],
   [/\]\((?:\.\.\/)*CONTRIBUTING\.md(#[^)]+)?\)/g, "](/project/contributing/$1)"],
   [/\]\((?:\.\.\/)*spec\/protocol\.md(#[^)]+)?\)/g, "](/protocol/specification/$1)"],
-  [/\]\((?:\.\.\/)*spec\/wire\.schema\.json\)/g, "](/spec/v3/wire.schema.json)"],
-  [/\]\((?:\.\.\/)*wire\.schema\.json\)/g, "](/spec/v3/wire.schema.json)"],
-  [/\]\((?:\.\.\/)*spec\/conformance\.json\)/g, "](/spec/v3/conformance.json)"],
-  [/\]\((?:\.\.\/)*conformance\.json\)/g, "](/spec/v3/conformance.json)"],
+  // Links between guides, which are siblings, or from elsewhere to docs/guides/.
+  [
+    /\]\((?:(?:\.\.\/)*(?:docs\/)?guides\/)?(collections|migration-v0\d|optimistic-tx|scopes-and-ssr|stores-optics-resources|wire-and-sync)\.md(#[^)]+)?\)/g,
+    "](/guides/$1/$2)",
+  ],
+  [/\]\((?:\.\.\/)*spec\/wire\.schema\.json\)/g, `](${SPEC_PATH}/wire.schema.json)`],
+  [/\]\((?:\.\.\/)*wire\.schema\.json\)/g, `](${SPEC_PATH}/wire.schema.json)`],
+  [/\]\((?:\.\.\/)*spec\/conformance\.json\)/g, `](${SPEC_PATH}/conformance.json)`],
+  [/\]\((?:\.\.\/)*conformance\.json\)/g, `](${SPEC_PATH}/conformance.json)`],
   [/\]\((?:\.\.\/)*ts\/packages\/core\/README\.md(#[^)]+)?\)/g, "](/typescript/core/$1)"],
   [/\]\((?:\.\.\/)*ts\/packages\/adapters\/(react|vue|solid|svelte)\/README\.md(#[^)]+)?\)/g, "](/typescript/$1/$2)"],
   [/\]\((?:\.\.\/)*rust\/crates\/zwire\/README\.md(#[^)]+)?\)/g, "](/rust/overview/$1)"],
@@ -358,6 +364,13 @@ for (const [index, entry] of [
       "Out-of-order SSR hydration, coalesced echo-safe SyncBridge, browser transports, WASM transport, and lossless 64-bit integer transfer.",
   },
   {
+    source: "docs/guides/migration-v06.md",
+    path: "migration-v06",
+    title: "Migrating from v0.5 to v0.6",
+    description:
+      "Upgrade guide from v0.5 to v0.6: ack and replay log rules of Wire Protocol v5 sessions, pure updaters, narrower draft commits, cached errors, and Rust Sync listeners.",
+  },
+  {
     source: "docs/guides/migration-v05.md",
     path: "migration-v05",
     title: "Migrating from v0.4 to v0.5",
@@ -547,17 +560,17 @@ await docPage(
   "spec/protocol.md",
   "protocol/specification.md",
   {
-    title: "Wire Protocol v3",
+    title: SPEC_TITLE,
     description:
-      "Canonical RFC-8259 JSON data model, lossless 64-bit integer safe-integer boundaries, out-of-order hydration, and StatePatch synchronization.",
+      "Canonical RFC-8259 JSON data model, lossless 64-bit integers, out-of-order hydration, StatePatch and CollectionPatch synchronization, and framed sessions with resume and ack/nack.",
     order: 1,
   },
   [],
-  `> Machine-readable artifacts published with this site: [\`wire.schema.json\`](/spec/v3/wire.schema.json) · [\`conformance.json\`](/spec/v3/conformance.json)`,
+  `> Machine-readable artifacts published with this site: [\`wire.schema.json\`](${SPEC_PATH}/wire.schema.json) · [\`conformance.json\`](${SPEC_PATH}/conformance.json)`,
 );
 
-const publicSpecDir = join(docsDir, "public/spec/v3");
-await rm(publicSpecDir, { recursive: true, force: true });
+const publicSpecDir = join(docsDir, "public", SPEC_PATH);
+await rm(join(docsDir, "public/spec"), { recursive: true, force: true });
 await mkdir(publicSpecDir, { recursive: true });
 await copyFile(join(root, "spec/wire.schema.json"), join(publicSpecDir, "wire.schema.json"));
 await copyFile(join(root, "spec/conformance.json"), join(publicSpecDir, "conformance.json"));
@@ -628,4 +641,4 @@ await docPage("docs/RELEASING.md", "project/releasing.md", {
   order: 2,
 });
 
-console.log("docs: generated all documentation pages and public/spec/v3 artifacts");
+console.log(`docs: generated all documentation pages and public${SPEC_PATH} artifacts`);

@@ -1,0 +1,2 @@
+# Addresses of the wire specification from before the site followed the protocol version.
+/spec/v3/* /spec/v5/:splat 302
