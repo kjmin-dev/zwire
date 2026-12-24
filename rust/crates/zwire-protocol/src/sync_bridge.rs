@@ -546,7 +546,7 @@ pub(crate) fn apply_remote_state_patch(
     match patch.op {
         PatchOp::Delete => {
             delete_hydrated_key(sc, &patch.key);
-            reg.mark_tombstone(patch.key.clone());
+            reg.mark_tombstone(sc, patch.key.clone());
             if let Some(cb) = on_delete {
                 cb(&patch.key);
             }

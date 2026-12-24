@@ -5,6 +5,7 @@ import {
   defineProp,
   getBaseInstrumentation,
   getCommittedValue,
+  getCommittedVersion,
   isDraftStoreTarget,
   isLiftedSignal,
   resolveDepNode,
@@ -180,6 +181,7 @@ export function clearTombstone(sc: ScopeImpl, key: string): void {
   const ts = sc._tombstones;
   if (ts !== undefined && ts.delete(key) && ts.size === 0) {
     sc._tombstones = undefined;
+    ts.stop?.();
   }
 }
 
@@ -188,9 +190,40 @@ function dropHydrated(sc: ScopeImpl, key: string): void {
   if (hyd !== undefined && hyd.delete(key) && hyd.size === 0) sc._hydrated = undefined;
 }
 
+function committedVersion(target: unknown): number | undefined {
+  if (target instanceof AtomNode) return getCommittedVersion(target);
+  return isDraftStoreTarget(target) ? target._draftVersion('committed') : undefined;
+}
+
+/**
+ * Hides `key` from snapshots until it is written again. Call after resetting its signal, in the
+ * same batch. Writes are observed only while there are deleted keys.
+ */
 export function markTombstone(sc: ScopeImpl, key: string): void {
   dropHydrated(sc, key);
-  (sc._tombstones ??= new Set()).add(key);
+  let deleted = sc._tombstones;
+  if (deleted === undefined) {
+    const onWrite = (target: object, prev: unknown, next: unknown): void => {
+      const index = keyIndex(sc);
+      const written = index?.keys.get(target);
+      if (written !== undefined) {
+        // A write from before the deletion can be announced after it, at the end of a settle.
+        const at = sc._tombstones?.get(written) as readonly unknown[] | undefined;
+        if (at?.[0] !== target || at[1] !== committedVersion(target)) clearTombstone(sc, written);
+      }
+      for (const { key: k, sig } of index?.roots.get(target) ?? []) {
+        if (!Object.is(sig._readFromRoot!(prev), sig._readFromRoot!(next))) clearTombstone(sc, k);
+      }
+    };
+    deleted = sc._tombstones = new Map();
+    deleted.stop = registerInstrumentation(sc, {
+      onWrite,
+      onStoreWrite: onWrite,
+      needsSnapshot: (t) => keyIndex(sc)?.roots.has(t) === true,
+    });
+  }
+  const sig = sc._keyed?.get(key);
+  deleted.set(key, [sig, committedVersion(sig)]);
 }
 
 export function applyRemoteStatePatch(
@@ -203,10 +236,10 @@ export function applyRemoteStatePatch(
   const op = patch.op ?? 'set';
 
   if (op === 'delete') {
-    markTombstone(sc, key);
     if (target instanceof AtomNode) {
       writeSignalBase(sc, target, undefined);
     }
+    markTombstone(sc, key);
     onDelete?.(key);
     return;
   }

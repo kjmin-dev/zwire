@@ -11,6 +11,7 @@ import {
   writeSignalBase,
 } from '../core/internal.ts';
 import type { Atom, AtomOptions, ReactiveScope, WritableSignal } from '../core/types.ts';
+import { clearTombstone, markTombstone } from './patch_ops.ts';
 
 export type HydratedState = Record<string, unknown>;
 
@@ -64,14 +65,14 @@ export function deleteKeyed(scopeOrKey: ReactiveScope | string, maybeKey?: strin
   const isScope = scopeOrKey instanceof ScopeImpl;
   const sc = isScope ? scopeOrKey : resolveScope();
   const key = (isScope ? maybeKey : scopeOrKey) as string;
-  const hyd = sc._hydrated;
-  if (hyd !== undefined && hyd.delete(key) && hyd.size === 0) {
-    sc._hydrated = undefined;
-  }
-  (sc._tombstones ??= new Set()).add(key);
-  const sig = sc._keyed?.get(key);
-  if (sig instanceof AtomNode) {
-    writeSignalBase(sc, sig, undefined);
+  // An effect that reacts by writing a new value has to run after the key is marked.
+  sc._batchDepth++;
+  try {
+    const sig = sc._keyed?.get(key);
+    if (sig instanceof AtomNode) writeSignalBase(sc, sig, undefined);
+    markTombstone(sc, key);
+  } finally {
+    endBatch(sc);
   }
 }
 
@@ -118,9 +119,7 @@ export function hydrate(
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i]!;
       const val = data[k];
-      if (sc._tombstones !== undefined && sc._tombstones.delete(k) && sc._tombstones.size === 0) {
-        sc._tombstones = undefined;
-      }
+      clearTombstone(sc, k);
       const sig = keyed?.get(k);
       if (sig !== undefined) {
         if (hyd !== undefined && hyd.delete(k) && hyd.size === 0) {

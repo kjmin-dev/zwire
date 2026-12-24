@@ -1,0 +1,2 @@
+- **Protocol** — Include a key that was deleted and then written again in `dehydrate()` snapshots, also when no bridge or session is attached or the bridge filters the key out.
+- **Rust** — Include a key that was deleted and then written again in `dehydrate` and `sync_dehydrate` snapshots. On `SyncScope` such a key stayed hidden even with a bridge or session attached. Add `SyncScope::keyed_committed_entries`, which returns the base revision with each value.

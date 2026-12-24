@@ -826,7 +826,8 @@ export class ScopeImpl implements ReactiveScope {
   declare _cleanups: Set<CleanupFn> | undefined;
   declare _keyed: KeyedSignals | undefined;
   declare _hydrated: Map<string, unknown> | undefined;
-  declare _tombstones: Set<string> | undefined;
+  /** Deleted keys, and what stops looking for writes to them. */
+  declare _tombstones: (Map<string, unknown> & { stop?: () => void }) | undefined;
   /**
    * Who makes the current writes: a sync session or bridge, or `true` while hydrating, which no
    * session may send. Undefined for local writes.

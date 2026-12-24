@@ -24,7 +24,18 @@ mod local_transactions {
         });
         assert_eq!(result.is_err(), fail);
     }
+    fn connect(scope: &Scope) -> SyncBridge {
+        struct Offline;
+        impl SyncAdapter for Offline {
+            fn push(&self, _: &[StatePatch]) {}
+            fn subscribe(&self, _: Box<dyn Fn(&[StatePatch])>) -> Box<dyn FnOnce()> {
+                Box::new(|| {})
+            }
+        }
+        create_sync_bridge(scope, Offline, SyncBridgeOptions::new())
+    }
     include!("support/tx_vectors.rs");
+    include!("support/deleted_key_vectors.rs");
 }
 
 #[cfg(feature = "sync")]
@@ -32,6 +43,8 @@ mod concurrent_transactions {
     use super::*;
     use zwire::prelude::{
         SyncDraft as Draft, SyncOptimisticLayer as OptimisticLayer, SyncScope as Scope,
+        sync_dehydrate as dehydrate, sync_delete_keyed as delete_keyed,
+        sync_hydratable as hydratable, sync_hydrate as hydrate,
     };
     fn settle(
         layer: &mut OptimisticLayer,
@@ -50,7 +63,19 @@ mod concurrent_transactions {
         });
         assert_eq!(result.is_err(), fail);
     }
+    fn connect(scope: &Scope) -> ThreadSyncBridge {
+        type Receive = std::sync::Arc<dyn Fn(&[StatePatch]) + Send + Sync>;
+        struct Offline;
+        impl ThreadSyncAdapter for Offline {
+            fn push(&self, _: &[StatePatch]) {}
+            fn subscribe(&self, _: Receive) -> SyncCleanupFn {
+                Box::new(|| {})
+            }
+        }
+        create_thread_sync_bridge(scope, Offline)
+    }
     include!("support/tx_vectors.rs");
+    include!("support/deleted_key_vectors.rs");
 }
 
 #[test]

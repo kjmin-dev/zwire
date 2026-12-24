@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { batch, createScope, disposeScope, subscribe } from '../packages/core/src/index.ts';
+import { batch, createScope, disposeScope, effect, subscribe } from '../packages/core/src/index.ts';
 import {
   createQueryCollection,
   createTransactionalCollection,
@@ -39,8 +39,12 @@ import {
   inspectWasmGraph,
   type WasmFramePeer,
 } from '../packages/core/src/protocol/wasm.ts';
-import { createObjectStore } from '../packages/core/src/store/index.ts';
+import type { ScopeImpl } from '../packages/core/src/core/internal.ts';
+import { focus } from '../packages/core/src/optics/index.ts';
+import { createDeepStore, createObjectStore } from '../packages/core/src/store/index.ts';
 import { createOptimisticLayer } from '../packages/core/src/tx/index.ts';
+
+const observed = (scope: object): boolean => (scope as ScopeImpl)._inst !== undefined;
 
 function createMemoryFramePair(): {
   clientAdapter: WireFrameAdapter;
@@ -948,6 +952,90 @@ export async function test28WireProtocolV5(): Promise<void> {
       server.dispose();
       disposeScope(scCli);
       disposeScope(scSrv);
+    }
+  }
+
+  // 9. A committed write restores a deleted key without a bridge (shared rules: deletedKeyCases)
+  {
+    // Whole stores and lenses, whose signals keep their value when the key is deleted
+    for (const deep of [false, true]) {
+      const scope = createScope({ mode: 'ssr' });
+      const initial = { name: 'Ada', score: 1 };
+      const profile = hydratable(
+        deep ? createDeepStore(scope, initial) : createObjectStore(scope, initial),
+        'profile',
+      );
+      const name = hydratable(focus(profile, 'name'), 'name');
+      deleteKeyed(scope, 'profile');
+      deleteKeyed(scope, 'name');
+      assert.deepStrictEqual(dehydrate(scope), {});
+      profile.setKey('score', 2);
+      assert.deepStrictEqual(
+        dehydrate(scope),
+        { profile: { name: 'Ada', score: 2 } },
+        'a lens over another field was not written',
+      );
+      name.set('Grace');
+      assert.deepStrictEqual(dehydrate(scope), {
+        profile: { name: 'Grace', score: 2 },
+        name: 'Grace',
+      });
+      assert.strictEqual(observed(scope), false, 'writes are observed only while keys are deleted');
+    }
+
+    // The order of a write and a deletion counts, not when a settlement announces the write
+    for (const deleteLast of [true, false]) {
+      const scope = createScope();
+      const store = hydratable(createObjectStore(scope, { n: 1 }), 'store');
+      const count = hydratable('count', 1, { scope });
+      deleteKeyed(scope, 'other');
+      createOptimisticLayer(scope).settle(() => {
+        if (!deleteLast) deleteKeyed(scope, 'store');
+        if (!deleteLast) deleteKeyed(scope, 'count');
+        store.setKey('n', 2);
+        count.set(2);
+        if (deleteLast) deleteKeyed(scope, 'store');
+        if (deleteLast) deleteKeyed(scope, 'count');
+      });
+      assert.deepStrictEqual(dehydrate(scope), deleteLast ? {} : { store: { n: 2 }, count: 2 });
+    }
+
+    // An effect that answers the deletion with a new value
+    {
+      const scope = createScope();
+      const token = hydratable<string | undefined>('token', 'abc', { scope });
+      effect(
+        () => {
+          if (token.get() === undefined) token.set('guest');
+        },
+        { scope },
+      );
+      deleteKeyed(scope, 'token');
+      assert.deepStrictEqual(dehydrate(scope), { token: 'guest' });
+      assert.strictEqual(observed(scope), false);
+    }
+
+    // A key that the attached bridge does not sync, and a write after the bridge is gone
+    {
+      const scope = createScope();
+      const local = hydratable('local', 1, { scope });
+      const shared = hydratable('shared', 1, { scope });
+      const bridge = createSyncBridge(
+        scope,
+        { push() {}, subscribe: () => () => {} },
+        { filter: (key) => key !== 'local' },
+      );
+      deleteKeyed(scope, 'local');
+      local.set(2);
+      assert.strictEqual(dehydrate(scope).local, 2);
+      bridge.deleteKey('shared');
+      bridge.dispose();
+      assert.strictEqual(Object.hasOwn(dehydrate(scope), 'shared'), false);
+      shared.set(2);
+      assert.deepStrictEqual(dehydrate(scope), { local: 2, shared: 2 });
+      assert.strictEqual(observed(scope), false);
+      deleteKeyed(scope, 'local');
+      disposeScope(scope);
     }
   }
 }

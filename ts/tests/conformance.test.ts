@@ -28,6 +28,7 @@ import {
   decodeFrame,
   decodeWireMessage,
   dehydrate,
+  deleteKeyed,
   encodeCollectionPatches,
   encodeFrame,
   hydratable,
@@ -126,6 +127,18 @@ interface ConformanceSpec {
     expected: ScoredRow[];
   }[];
   collectionTopKCases: CollectionCase[];
+  deletedKeyCases: {
+    name: string;
+    initial: Record<string, number>;
+    steps: {
+      delete?: string;
+      write?: { key: string; value: number };
+      register?: { key: string; value: number };
+      failedSettle?: { key: string; value: number };
+      hydrate?: Record<string, number>;
+      expect?: Record<string, number>;
+    }[];
+  }[];
   bridgeReplay: {
     initial: Record<string, number>;
     steps: (
@@ -504,6 +517,54 @@ export function test20CrossLanguageConformanceSpec(): void {
       }
     }, settleScope);
     assert.deepEqual(table.getRange(0, 10), tc.expected, `conformance settle batch '${tc.name}'`);
+  }
+
+  // Deleted keys stay out of snapshots until they are written again, with or without a bridge
+  for (const tc of spec.deletedKeyCases) {
+    for (const mode of ['client', 'ssr'] as const) {
+      for (const bridged of [false, true]) {
+        for (const kind of ['atom', 'field'] as const) {
+          const scope = createScope({ mode });
+          const store = createObjectStore<Record<string, number | undefined>>(scope, {});
+          const signals = new Map<string, WritableSignal<any>>();
+          const register = (key: string, value: number): void => {
+            if (kind === 'field') store.setKey(key, value);
+            signals.set(
+              key,
+              kind === 'atom'
+                ? hydratable(key, value, { scope })
+                : hydratable(store.field(key), key),
+            );
+          };
+          for (const [key, value] of Object.entries(tc.initial)) register(key, value);
+          const link = bridged
+            ? createSyncBridge(scope, { push() {}, subscribe: () => () => {} })
+            : undefined;
+          for (const step of tc.steps) {
+            if (step.delete !== undefined) deleteKeyed(scope, step.delete);
+            if (step.write) signals.get(step.write.key)!.set(step.write.value);
+            if (step.register) register(step.register.key, step.register.value);
+            if (step.hydrate) hydrate(scope, step.hydrate);
+            if (step.failedSettle) {
+              const { key, value } = step.failedSettle;
+              assert.throws(
+                () =>
+                  createOptimisticLayer(scope).settle(() => {
+                    signals.get(key)!.set(value);
+                    throw new Error('settle rejected');
+                  }),
+                /settle rejected/,
+              );
+            }
+            if (step.expect) {
+              const label = `conformance deleted key '${tc.name}' (${kind}, ${mode}, ${bridged ? 'bridge' : 'no bridge'})`;
+              assert.deepEqual(dehydrate(scope), step.expect, label);
+            }
+          }
+          link?.dispose();
+        }
+      }
+    }
   }
 
   const replayScope = createScope();

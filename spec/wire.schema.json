@@ -341,6 +341,15 @@
     "ScoredRow": {
       "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer" }
     },
+    "IntegerWrite": {
+      "type": "object",
+      "required": ["key", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string" },
+        "value": { "type": "integer" }
+      }
+    },
     "ConformanceSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -468,6 +477,61 @@
             "speculativeIds": { "type": "array", "items": { "type": "integer" } },
             "revertedIds": { "type": "array", "items": { "type": "integer" } },
             "committedIds": { "type": "array", "items": { "type": "integer" } }
+          }
+        },
+        "deletedKeyCases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "initial", "steps"],
+            "properties": {
+              "name": { "type": "string" },
+              "initial": { "$ref": "#/$defs/HydratedState" },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "required": ["delete"],
+                      "additionalProperties": false,
+                      "properties": { "delete": { "type": "string" } }
+                    },
+                    {
+                      "type": "object",
+                      "required": ["write"],
+                      "additionalProperties": false,
+                      "properties": { "write": { "$ref": "#/$defs/IntegerWrite" } }
+                    },
+                    {
+                      "type": "object",
+                      "required": ["register"],
+                      "additionalProperties": false,
+                      "properties": { "register": { "$ref": "#/$defs/IntegerWrite" } }
+                    },
+                    {
+                      "type": "object",
+                      "required": ["failedSettle"],
+                      "additionalProperties": false,
+                      "properties": { "failedSettle": { "$ref": "#/$defs/IntegerWrite" } }
+                    },
+                    {
+                      "type": "object",
+                      "required": ["hydrate"],
+                      "additionalProperties": false,
+                      "properties": { "hydrate": { "$ref": "#/$defs/HydratedState" } }
+                    },
+                    {
+                      "type": "object",
+                      "required": ["expect"],
+                      "additionalProperties": false,
+                      "properties": { "expect": { "$ref": "#/$defs/HydratedState" } }
+                    }
+                  ]
+                }
+              }
+            }
           }
         },
         "bridgeReplay": {
