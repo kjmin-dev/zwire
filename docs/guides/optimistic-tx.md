@@ -62,7 +62,7 @@ assert_eq!(scope.get(balance), 1_350);
 - **`layer.settle(fn)` / `try_settle(fn)`**: Snapshots committed values/versions of touched atoms, intercepts writes inside `fn`, removes the optimistic layer inside a single `batch()`, and restores every base atom atomically if `fn` throws or returns `Err`.
 - **`layer.revert()`**: Removes only that single layer while keeping any other overlapping layers intact and rebased.
 - **`runOptimistic(fn)`**: Scoped helper that creates a layer, runs an async mutation, settles on success, and reverts on rejection.
-- **UI adapter hooks**: `@zwire/{react,vue,solid,svelte}/tx` provide `useOptimisticLayer`, `useOptimisticAction` (with `pending`, `error`, `concurrency: 'latest' | 'queue'`, and `abortOnUnmount`), and `useDraft`.
+- **UI adapter hooks**: `@zwire/{react,vue,solid,svelte}/tx` provide `useOptimisticLayer`, `useOptimisticAction` (with `pending`, `error`, `concurrency: 'parallel' | 'latest' | 'drop'`, and `abortOnUnmount`), and `useDraft`.
 
 ## Read-set verified STM drafts
 
