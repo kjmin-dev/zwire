@@ -486,6 +486,15 @@ impl SyncScope {
 
     /// Captures committed values of every keyed atom under a single arena lock.
     pub fn keyed_committed_values(&self) -> Vec<(String, NodeId, SyncVal)> {
+        self.keyed_committed_entries()
+            .into_iter()
+            .map(|(key, id, _, value)| (key, id, value))
+            .collect()
+    }
+
+    /// Captures committed values of every keyed atom, each with its base revision, under a single
+    /// arena lock.
+    pub fn keyed_committed_entries(&self) -> Vec<(String, NodeId, u64, SyncVal)> {
         let inner = self.read_lock();
         inner
             .keys
@@ -499,7 +508,7 @@ impl SyncScope {
                     Some(o) => Arc::clone(&o.base),
                     None => a.val.to_sync_val(),
                 };
-                Some((key.clone(), *id, value))
+                Some((key.clone(), *id, a.base_ver, value))
             })
             .collect()
     }

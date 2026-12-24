@@ -111,9 +111,9 @@ Adapter subpaths (`@zwire/<fw>/tx`, `/collections`, `/resource`, `/protocol`) im
 | `@zwire/core/tx` | 24,029 | 8,401 | 10,909 | +4,015 | 4,500 delta |
 | `@zwire/core/collections { createCollection }` | 21,273 | 7,185 | 10,876 | +3,982 | 4,500 delta |
 | `@zwire/core/collections (export *)` | 34,939 | 11,471 | 13,887 | +6,993 | 7,000 delta |
-| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 9,775 | 3,634 | 7,608 | +714 | 1,500 delta |
-| `@zwire/core/protocol { createSyncBridge }` | 14,671 | 5,544 | 9,541 | +2,647 | 3,500 delta |
-| `@zwire/core/protocol (export *)` | 42,146 | 14,084 | 17,523 | +10,629 | 10,750 delta |
+| `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 9,793 | 3,646 | 7,621 | +727 | 1,500 delta |
+| `@zwire/core/protocol { createSyncBridge }` | 15,200 | 5,696 | 9,696 | +2,802 | 3,500 delta |
+| `@zwire/core/protocol (export *)` | 42,533 | 14,221 | 17,643 | +10,749 | 10,900 delta |
 | `@zwire/core/store { createObjectStore }` | 21,020 | 7,389 | 9,544 | +2,650 | 3,500 delta |
 | `@zwire/core/store { createDeepStore }` | 21,205 | 7,386 | 9,522 | +2,628 | 3,500 delta |
 | `@zwire/core/optics` | 19,582 | 6,916 | 9,346 | +2,452 | 2,500 delta |
@@ -133,10 +133,10 @@ Adapter subpaths (`@zwire/<fw>/tx`, `/collections`, `/resource`, `/protocol`) im
 | `@zwire/vue/resource` | 6,023 | 2,404 | 8,704 | +540 | 650 delta |
 | `@zwire/solid/resource` | 5,500 | 2,279 | 8,577 | +413 | 650 delta |
 | `@zwire/svelte/resource` | 5,973 | 2,451 | 8,767 | +603 | 650 delta |
-| `@zwire/react/protocol` | 33,544 | 11,623 | 18,255 | +732 | 1,200 delta |
-| `@zwire/vue/protocol` | 32,975 | 11,666 | 18,290 | +767 | 1,200 delta |
-| `@zwire/solid/protocol` | 33,137 | 11,575 | 18,168 | +645 | 1,200 delta |
-| `@zwire/svelte/protocol` | 39,677 | 13,698 | 18,159 | +636 | 1,200 delta |
+| `@zwire/react/protocol` | 33,986 | 11,758 | 18,386 | +743 | 1,200 delta |
+| `@zwire/vue/protocol` | 33,418 | 11,799 | 18,419 | +776 | 1,200 delta |
+| `@zwire/solid/protocol` | 33,580 | 11,710 | 18,295 | +652 | 1,200 delta |
+| `@zwire/svelte/protocol` | 40,125 | 13,839 | 18,283 | +640 | 1,200 delta |
 | `@zwire/react/devtools` | 35,893 | 13,321 | 15,985 | +270 | 700 delta |
 | `@zwire/vue/devtools` | 36,039 | 13,429 | 16,106 | +391 | 700 delta |
 | `@zwire/solid/devtools` | 35,795 | 13,301 | 15,972 | +257 | 700 delta |

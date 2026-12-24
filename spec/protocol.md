@@ -82,7 +82,8 @@ A `HydratedState` payload is a JSON object mapping string keys to committed wire
 | `origin` | `"local" \| "remote"` | Yes | Direction of the patch relative to the emitting peer |
 | `txId` | `string` | Yes | Unique transaction identifier for batch correlation and echo suppression |
 
-- **Wire Tombstone (`op: "delete"`):** Explicitly removes `key` (tombstone), distinct from setting `value: null`. Receiving a tombstone clears any pending hydration entry, marks `key` tombstoned so `dehydrate()` omits it (whereas `value: null` is preserved in `dehydrate()`), and notifies `onDelete`. A subsequent `op: "set"` or `hydrate()` clears the tombstone and resurrects `key`.
+- **Wire Tombstone (`op: "delete"`):** Explicitly removes `key` (tombstone), distinct from setting `value: null`. Receiving a tombstone clears any pending hydration entry, marks `key` tombstoned so `dehydrate()` omits it (whereas `value: null` is preserved in `dehydrate()`), and notifies `onDelete`. A subsequent `op: "set"`, `op: "fields"`, or `hydrate()` clears the tombstone and resurrects `key`.
+- **Writing a deleted key:** A committed write to the signal of `key` after the deletion clears the tombstone as well, whether or not a bridge or session is attached. Not such a write are one that was made before the deletion, one that a failed settlement rolled back, one that leaves the committed value as it is, and registering another signal under `key` (`deletedKeyCases`).
 - **Field-Level Delta (`op: "fields"`):** Transmits only mutated (`fields`) and deleted (`deletes`) keys for `ObjectStore`, `MapStore`, or keyed `WireValue::Object` / `#[derive(WireCodec)]` structs. Within a single `batch()`, multiple field writes/deletes coalesce into one minimal `op: "fields"` patch. Unrelated field subscribers MUST NOT be notified when applying a remote `op: "fields"` patch.
 
 ---
@@ -193,6 +194,7 @@ Any change to:
 - Optimistic layer rebasing, surgical rollback, or atomic `settle` rollback,
 - STM `Draft` (`committed` vs `effective` reads, read-set conflict detection, and per-key commits that leave untouched keys alone),
 - Deterministic collection ordering, tie-breaking, filtered range windows, and Top-K boundary pruning,
+- Deleted keys in snapshots and what restores them (`deletedKeyCases`),
 - Inbound replay, outbound echo suppression, and stable transaction IDs across retries,
 - Wire Protocol v5 envelope framing, capability negotiation, LSN gap/resume, log identity, ACK/NACK settlement (`wireSessionCases`), or
 - Wire JSON formatting (`HydratedState`, `StatePatch`, `WireFrame`, `i64`/`u64` boundaries, escaping)

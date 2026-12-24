@@ -254,6 +254,91 @@
     ],
     "expectedPushIds": ["client:1", "client:2"]
   },
+  "deletedKeyCases": [
+    {
+      "name": "a_write_after_the_deletion_restores_the_key",
+      "initial": { "a": 1, "b": 1 },
+      "steps": [
+        { "delete": "a" },
+        { "expect": { "b": 1 } },
+        { "write": { "key": "a", "value": 2 } },
+        { "expect": { "a": 2, "b": 1 } }
+      ]
+    },
+    {
+      "name": "a_write_to_another_key_does_not",
+      "initial": { "a": 1, "b": 1 },
+      "steps": [
+        { "delete": "a" },
+        { "write": { "key": "b", "value": 2 } },
+        { "expect": { "b": 2 } }
+      ]
+    },
+    {
+      "name": "deleting_again_hides_the_new_value",
+      "initial": { "a": 1 },
+      "steps": [
+        { "delete": "a" },
+        { "write": { "key": "a", "value": 2 } },
+        { "delete": "a" },
+        { "expect": {} },
+        { "write": { "key": "a", "value": 3 } },
+        { "expect": { "a": 3 } }
+      ]
+    },
+    {
+      "name": "a_write_before_the_deletion_does_not_restore_it",
+      "initial": { "a": 1 },
+      "steps": [
+        { "write": { "key": "a", "value": 2 } },
+        { "delete": "a" },
+        { "expect": {} }
+      ]
+    },
+    {
+      "name": "keys_are_restored_one_by_one",
+      "initial": { "a": 1, "b": 1 },
+      "steps": [
+        { "delete": "a" },
+        { "delete": "b" },
+        { "write": { "key": "b", "value": 2 } },
+        { "expect": { "b": 2 } },
+        { "write": { "key": "a", "value": 3 } },
+        { "expect": { "a": 3, "b": 2 } }
+      ]
+    },
+    {
+      "name": "hydration_restores_the_key",
+      "initial": { "a": 1 },
+      "steps": [
+        { "delete": "a" },
+        { "hydrate": { "a": 5 } },
+        { "expect": { "a": 5 } }
+      ]
+    },
+    {
+      "name": "a_signal_registered_after_the_deletion_stays_hidden_until_it_is_written",
+      "initial": {},
+      "steps": [
+        { "delete": "a" },
+        { "register": { "key": "a", "value": 1 } },
+        { "expect": {} },
+        { "write": { "key": "a", "value": 2 } },
+        { "expect": { "a": 2 } }
+      ]
+    },
+    {
+      "name": "a_failed_settlement_is_not_a_write",
+      "initial": { "a": 1, "b": 1 },
+      "steps": [
+        { "delete": "a" },
+        { "failedSettle": { "key": "a", "value": 2 } },
+        { "expect": { "b": 1 } },
+        { "write": { "key": "a", "value": 3 } },
+        { "expect": { "a": 3, "b": 1 } }
+      ]
+    }
+  ],
   "wireFixtures": {
     "unsignedJson": "{\"firstString\":\"9007199254740992\",\"max\":\"18446744073709551615\",\"safe\":9007199254740991,\"upper\":\"9223372036854775808\"}",
     "signedJson": "{\"aboveSafe\":\"9007199254740992\",\"belowSafe\":\"-9007199254740992\",\"max\":\"9223372036854775807\",\"maxSafe\":9007199254740991,\"min\":\"-9223372036854775808\",\"minSafe\":-9007199254740991}",

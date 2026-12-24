@@ -7,7 +7,7 @@ use crate::sync_bridge::{
 use crate::{HydratedState, JsonError, StatePatch, WireCodec, WireError, WireValue};
 use alloc::{
     boxed::Box,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     format,
     string::String,
     sync::Arc,
@@ -45,16 +45,73 @@ struct Codec {
 struct Registry {
     codecs: BTreeMap<NodeId, Codec>,
     pending: HydratedState,
-    tombstones: BTreeSet<String>,
+    /// Deleted keys, each with its atom and the base version of that when it was deleted. A newer
+    /// version means that the key was written again.
+    tombstones: BTreeMap<String, Option<(NodeId, u64)>>,
+    /// Removes the tombstones of written keys. Attached only while there are tombstones.
+    tombstone_watch: Option<SyncHookGuard>,
+}
+
+impl Registry {
+    /// Returns the watch if this was the last tombstone. Drop it after releasing the lock.
+    #[must_use = "drop the watch after releasing the lock"]
+    fn clear_tombstone(&mut self, key: &str) -> Option<SyncHookGuard> {
+        if self.tombstones.remove(key).is_some() && self.tombstones.is_empty() {
+            return self.tombstone_watch.take();
+        }
+        None
+    }
+
+    fn is_deleted(&self, key: &str, id: NodeId, version: u64) -> bool {
+        self.tombstones
+            .get(key)
+            .is_some_and(|at| at.is_none_or(|at| at == (id, version)))
+    }
 }
 
 /// Marks `key` as deleted (tombstoned) in a [`SyncScope`], omitting it from [`sync_dehydrate`]
 /// until a subsequent write or [`sync_hydrate`] resurrects it.
+///
+/// The atom keeps its value, so writing that same value again changes nothing and leaves the key
+/// deleted.
 pub fn sync_delete_keyed(scope: &SyncScope, key: &str) {
     let reg = registry(scope);
     let mut state = lock(&reg);
     state.pending.remove(key);
-    state.tombstones.insert(String::from(key));
+    let deleted_at = scope
+        .keyed_atom(key)
+        .and_then(|id| Some((id, scope.keyed_base_version(key, id)?)));
+    state.tombstones.insert(String::from(key), deleted_at);
+    if state.tombstone_watch.is_none() {
+        let weak = scope.downgrade();
+        state.tombstone_watch = Some(scope.observe_commits(move |event| {
+            if let Some(scope) = weak.upgrade() {
+                forget_written_tombstone(&scope, event);
+            }
+        }));
+    }
+}
+
+/// Keeps a deletion that has ended from applying to an atom that takes over the key later.
+fn forget_written_tombstone(scope: &SyncScope, event: &SyncCommitEvent) {
+    let Some(key) = scope.atom_key(event.target) else {
+        return;
+    };
+    let reg = registry(scope);
+    let watch = {
+        let mut state = lock(&reg);
+        // Commits can be observed late: one from before the deletion does not end it.
+        let written = matches!(
+            state.tombstones.get(&key),
+            Some(Some((id, version))) if *id == event.target && *version < event.version
+        );
+        if written {
+            state.clear_tombstone(&key)
+        } else {
+            None
+        }
+    };
+    drop(watch);
 }
 
 fn registry(scope: &SyncScope) -> Arc<Mutex<Registry>> {
@@ -269,6 +326,13 @@ pub fn register_sync_hydratable<T: WireCodec + Send + Sync + 'static>(
         if scope.register_atom_key(atom, key.clone()).is_err() {
             return;
         }
+        // Taking over a deleted key is not a write: the key stays deleted until the atom changes.
+        if let Entry::Occupied(mut deleted) = state.tombstones.entry(key.clone())
+            && deleted.get().is_none_or(|(id, _)| id != atom.id())
+            && let Some(version) = scope.keyed_base_version(&key, atom.id())
+        {
+            deleted.insert(Some((atom.id(), version)));
+        }
         if state.codecs.len() >= 64 {
             state.codecs.retain(|id, _| scope.contains_node(*id));
         }
@@ -341,10 +405,10 @@ pub fn sync_dehydrate(scope: &SyncScope) -> HydratedState {
     let entries: Vec<_> = {
         let state = lock(&reg);
         scope
-            .keyed_committed_values()
+            .keyed_committed_entries()
             .into_iter()
-            .filter(|(key, _, _)| !state.tombstones.contains(key))
-            .filter_map(|(key, id, value)| Some((key, state.codecs.get(&id)?.encode, value)))
+            .filter(|(key, id, version, _)| !state.is_deleted(key, *id, *version))
+            .filter_map(|(key, id, _, value)| Some((key, state.codecs.get(&id)?.encode, value)))
             .collect()
     };
     entries
@@ -365,12 +429,15 @@ pub fn sync_hydrate(scope: &SyncScope, state: HydratedState) {
 
 fn sync_hydrate_ordered(scope: &SyncScope, state: Vec<(String, WireValue)>) {
     let reg = registry(scope);
+    let mut watch = None;
     let entries: Vec<_> = {
         let mut registry = lock(&reg);
         state
             .into_iter()
             .filter_map(|(key, wire)| {
-                registry.tombstones.remove(&key);
+                if let Some(unused) = registry.clear_tombstone(&key) {
+                    watch = Some(unused);
+                }
                 if let Some(id) = scope.keyed_atom(&key)
                     && let Some(codec) = registry.codecs.get(&id).copied()
                 {
@@ -383,6 +450,7 @@ fn sync_hydrate_ordered(scope: &SyncScope, state: Vec<(String, WireValue)>) {
             })
             .collect()
     };
+    drop(watch);
     let mut updates = Vec::new();
     for (key, id, wire, decode) in entries {
         match decode(&wire) {

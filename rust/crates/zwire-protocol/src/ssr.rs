@@ -1,5 +1,5 @@
 use alloc::borrow::ToOwned;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -7,11 +7,12 @@ use core::any::Any;
 use core::cell::RefCell;
 
 use zwire_core::internal::{
-    AnyVal, delete_hydrated_key, find_keyed_atom, get_committed_val, get_or_init_scope_ext,
-    is_node_alive, keyed_atoms, register_keyed_atom, report_error, with_hydrating,
+    AnyVal, ScopeInstrumentation, delete_hydrated_key, find_atom_key, find_keyed_atom,
+    get_committed_val, get_committed_ver, get_or_init_scope_ext, is_node_alive, keyed_atoms,
+    register_instrumentation, register_keyed_atom, report_error, with_hydrating,
     write_atom_base_raw,
 };
-use zwire_core::{Atom, ErrorSource, NodeId, Scope};
+use zwire_core::{Atom, ErrorSource, HookGuard, NodeId, Scope};
 
 use crate::wire::{JsonError, WireCodec, WireError, WireValue};
 
@@ -25,7 +26,10 @@ pub(crate) struct WireRegistry {
     encoders: RefCell<BTreeMap<NodeId, EncodeFn>>,
     decoders: RefCell<BTreeMap<NodeId, DecodeFn>>,
     pending_wire: RefCell<BTreeMap<String, WireValue>>,
-    tombstones: RefCell<BTreeSet<String>>,
+    /// Deleted keys, each with its atom and the committed version of that when it was deleted.
+    tombstones: RefCell<BTreeMap<String, Option<(NodeId, u64)>>>,
+    /// Looks for writes that end a deletion. Attached only while there are tombstones.
+    tombstone_watch: RefCell<Option<HookGuard>>,
 }
 
 impl WireRegistry {
@@ -34,7 +38,8 @@ impl WireRegistry {
             encoders: RefCell::new(BTreeMap::new()),
             decoders: RefCell::new(BTreeMap::new()),
             pending_wire: RefCell::new(BTreeMap::new()),
-            tombstones: RefCell::new(BTreeSet::new()),
+            tombstones: RefCell::new(BTreeMap::new()),
+            tombstone_watch: RefCell::new(None),
         })
     }
 
@@ -93,17 +98,52 @@ impl WireRegistry {
         self.pending_wire.borrow_mut().remove(key);
     }
 
-    pub(crate) fn mark_tombstone(&self, key: String) {
+    pub(crate) fn mark_tombstone(&self, scope: &Scope, key: String) {
         self.pending_wire.borrow_mut().remove(&key);
-        self.tombstones.borrow_mut().insert(key);
+        let deleted_at = find_keyed_atom(scope, &key).and_then(|id| committed_at(scope, id));
+        self.tombstones.borrow_mut().insert(key, deleted_at);
+        if self.tombstone_watch.borrow().is_some() {
+            return;
+        }
+        let weak = scope.downgrade();
+        let watch = register_instrumentation(
+            scope,
+            ScopeInstrumentation {
+                on_write: Some(Rc::new(move |id, _, _, _| {
+                    if let Some(scope) = weak.upgrade() {
+                        Self::for_scope(&scope).revive_written(&scope, id);
+                    }
+                })),
+                ..ScopeInstrumentation::default()
+            },
+        );
+        self.tombstone_watch.replace(Some(watch));
+    }
+
+    /// Ends the deletion of the key of `id` after a committed write. A write that was made before
+    /// the deletion can be announced after it, at the end of a settlement, and does not count.
+    fn revive_written(&self, scope: &Scope, id: NodeId) {
+        let Some(key) = find_atom_key(scope, id) else {
+            return;
+        };
+        let deleted_at = self.tombstones.borrow().get(&key).copied();
+        if deleted_at.is_some_and(|at| at != committed_at(scope, id)) {
+            self.clear_tombstone(&key);
+        }
     }
 
     pub(crate) fn clear_tombstone(&self, key: &str) {
-        self.tombstones.borrow_mut().remove(key);
+        let last = {
+            let mut tombstones = self.tombstones.borrow_mut();
+            tombstones.remove(key).is_some() && tombstones.is_empty()
+        };
+        if last {
+            drop(self.tombstone_watch.take());
+        }
     }
 
     pub(crate) fn is_tombstone(&self, key: &str) -> bool {
-        self.tombstones.borrow().contains(key)
+        self.tombstones.borrow().contains_key(key)
     }
 
     pub(crate) fn get_pending(&self, key: &str) -> Option<WireValue> {
@@ -111,14 +151,19 @@ impl WireRegistry {
     }
 }
 
+fn committed_at(scope: &Scope, id: NodeId) -> Option<(NodeId, u64)> {
+    Some((id, get_committed_ver(scope, id).ok()?))
+}
+
 /// Marks `key` as deleted (tombstoned) in `scope` and clears any pending hydrated value.
 ///
 /// Unlike setting a key to `WireValue::Null`, tombstoned keys are omitted from [`dehydrate`]
-/// until a subsequent [`hydrate`] or committed write resurrects them.
+/// until a subsequent [`hydrate`] or committed write resurrects them. The atom keeps its value, so
+/// writing that same value again changes nothing and leaves the key deleted.
 pub fn delete_keyed(scope: &Scope, key: &str) {
     let reg = WireRegistry::for_scope(scope);
     delete_hydrated_key(scope, key);
-    reg.mark_tombstone(key.to_owned());
+    reg.mark_tombstone(scope, key.to_owned());
 }
 
 /// Creates a keyed, hydratable [`Atom<T>`] bound to `key` inside `scope`.
