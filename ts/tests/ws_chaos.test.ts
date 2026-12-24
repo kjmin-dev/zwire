@@ -156,6 +156,15 @@ function createChaosBroker(seed: number) {
   };
 }
 
+/** Waits for a state instead of a time, which is too short where timers are coarse (Windows). */
+async function until(reached: () => boolean, what: string): Promise<void> {
+  const deadline = performance.now() + 5_000;
+  while (!reached()) {
+    assert.ok(performance.now() < deadline, `timed out waiting for ${what}`);
+    await tick(1);
+  }
+}
+
 async function tick(ms = 5): Promise<void> {
   await new Promise((r) => setTimeout(r, ms));
 }
@@ -323,7 +332,7 @@ export async function test29WsFaultInjectionChaos(): Promise<void> {
       role: 'client',
       peerId: 'cli',
       heartbeatMs: 15,
-      heartbeatTimeoutMs: 25,
+      heartbeatTimeoutMs: 150,
       onHeartbeatTimeout: () => {
         heartbeatTimeouts++;
       },
@@ -338,9 +347,11 @@ export async function test29WsFaultInjectionChaos(): Promise<void> {
     for (let r = 1; r <= 3; r++) {
       broker.dropSocket();
       srvBal.set(1000 + r * 100);
-      await tick(15);
+      await until(
+        () => broker.socketsOpened > r && cliBal.get() === 1000 + r * 100,
+        `reconnect ${r} and its recovery`,
+      );
     }
-    assert.ok(broker.socketsOpened >= 4);
     assert.strictEqual(cliBal.get(), 1300);
 
     // Concurrent optimistic layers settled via ACK and reverted via NACK
@@ -375,8 +386,10 @@ export async function test29WsFaultInjectionChaos(): Promise<void> {
     broker.policy.dropProb = 1;
     // Also swallow pong by detaching server session while client keeps pinging
     srvSession.dispose();
-    await tick(60);
-    assert.ok(heartbeatTimeouts >= 1, 'expected heartbeat timeout when peer stops answering');
+    await until(
+      () => heartbeatTimeouts >= 1,
+      'the heartbeat timeout when the peer stops answering',
+    );
 
     cliSession.dispose();
     disposeScope(cliScope);
