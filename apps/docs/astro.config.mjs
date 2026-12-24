@@ -13,6 +13,7 @@ import {
   OG_IMAGE_WIDTH,
   REPOSITORY,
 } from "./scripts/seo.ts";
+import { SPEC_PATH, SPEC_TITLE, SPEC_VERSION } from "./scripts/spec-version.ts";
 
 // Public site origin. `llms.txt`, `robots.txt`, sitemap, and canonical URLs derive from it.
 const site = process.env.DOCS_SITE || "http://localhost:4321";
@@ -113,7 +114,7 @@ export default defineConfig({
             {
               label: "Wire protocol, architecture, and benchmarks",
               description:
-                "RFC-8259 wire protocol v3, conformance suite, 3-layer star topology, V8/JSC/Rust benchmarks, and ADRs",
+                `RFC-8259 wire protocol v${SPEC_VERSION}, conformance suite, 3-layer star topology, V8/JSC/Rust benchmarks, and ADRs`,
               paths: ["protocol/**", "reference/conformance", "architecture/**"],
             },
           ],
@@ -129,13 +130,13 @@ export default defineConfig({
               description: "generated rustdoc API reference for the zwire crate",
             },
             {
-              label: "Wire Protocol v3 JSON Schema",
-              url: new URL("/spec/v3/wire.schema.json", site).href,
-              description: "canonical JSON Schema for HydratedState and StatePatch",
+              label: `${SPEC_TITLE} JSON Schema`,
+              url: new URL(`${SPEC_PATH}/wire.schema.json`, site).href,
+              description: "canonical JSON Schema for HydratedState, StatePatch, CollectionPatch, and WireFrame",
             },
             {
               label: "Cross-language conformance vectors",
-              url: new URL("/spec/v3/conformance.json", site).href,
+              url: new URL(`${SPEC_PATH}/conformance.json`, site).href,
               description: "shared TypeScript and Rust conformance test vectors",
             },
             ...(preview

@@ -1,6 +1,7 @@
 // Synchronizes the release semantic version across every TypeScript workspace manifest
 // (`ts/packages/{core,adapters/*}/package.json`, including adapter peerDependencies) and every
 // Rust workspace/internal crate dependency manifest (`rust/Cargo.toml` + `rust/crates/zwire*/Cargo.toml`).
+// Also updates the versions quoted in the crate READMEs and in docs/API.md.
 //
 //   node ./scripts/bump-version.ts <X.Y.Z[-prerelease]>
 
@@ -64,6 +65,15 @@ function main(): void {
     }
     fs.writeFileSync(pkg.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   }
+
+  // The API reference quotes the peer range of the adapters.
+  const apiPath = path.join(ROOT_DIR, 'docs', 'API.md');
+  const api = fs.readFileSync(apiPath, 'utf8');
+  fs.writeFileSync(
+    apiPath,
+    api.replace(/("@zwire\/core": "\^)[^"]+(")/g, `$1${nextVersion}$2`),
+    'utf8',
+  );
 
   const rootCargoPath = path.join(ROOT_DIR, 'rust', 'Cargo.toml');
   const rootCargo = fs.readFileSync(rootCargoPath, 'utf8');

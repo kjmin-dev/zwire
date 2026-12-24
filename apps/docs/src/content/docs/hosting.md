@@ -28,7 +28,7 @@ Every `docs:dev` and `docs:build` run executes `apps/docs/scripts/generate.ts` f
 | TypeScript packages | `ts/packages/core/README.md`, `ts/packages/adapters/*/README.md` |
 | Rust crates & bridges | `rust/crates/zwire*/README.md`, `bridges/*/README.md` |
 | Examples | `examples/{rust-ts-sync,wasm-orderbook,adapter-orders}/README.md` |
-| Wire protocol & JSON artifacts | `spec/protocol.md`, `spec/wire.schema.json`, `spec/conformance.json` → `/spec/v3/*.json` |
+| Wire protocol & JSON artifacts | `spec/protocol.md`, `spec/wire.schema.json`, `spec/conformance.json` → `/spec/v<version>/*.json`, currently `/spec/v5/*.json` |
 | API Reference (split by section) | `docs/API.md` (drift-checked against `.d.ts` & Rust `lib.rs` by `mise run check:docs`) |
 | Architecture, Benchmarks, ADRs | `docs/ARCHITECTURE.md`, `docs/BENCHMARKS.md`, `docs/ADR-002-*.md`, `docs/ADR-001-*.md` (`/ko/`), `docs/RUST-1.100-GUIDELINES.md` |
 | Project | `CONTRIBUTING.md`, `docs/RELEASING.md` |
