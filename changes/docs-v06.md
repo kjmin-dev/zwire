@@ -1,1 +1,0 @@
-- **Docs** — Add a guide for migrating from v0.5 to v0.6, and publish the wire specification as version 5 with its JSON artifacts under `/spec/v5/`. The former `/spec/v3/` addresses redirect there.

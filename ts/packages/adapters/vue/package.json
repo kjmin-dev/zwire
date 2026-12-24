@@ -1,6 +1,6 @@
 {
   "name": "@zwire/vue",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Vue 3.5+ read-through customRef and v-model adapter for @zwire/core",
   "keywords": [
     "reactive",
@@ -60,7 +60,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@zwire/core": "^0.5.0",
+    "@zwire/core": "^0.6.0",
     "vue": ">=3.5.0"
   },
   "engines": {

@@ -1,6 +1,6 @@
 {
   "name": "@zwire/svelte",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Svelte 5 runes createSubscriber ref and store-contract adapter for @zwire/core",
   "keywords": [
     "reactive",
@@ -76,7 +76,7 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@zwire/core": "^0.5.0",
+    "@zwire/core": "^0.6.0",
     "svelte": ">=5.7.0"
   },
   "engines": {

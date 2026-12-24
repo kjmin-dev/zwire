@@ -1,8 +1,0 @@
-- **Core** — Release subscriptions, effects, projections, and `catchError` boundaries that end early at once instead of keeping them on a long-lived owner or scope, and stop many sibling effects without quadratic work. `createChildScope` accepts `detached: true`.
-- **Store** — Free `ObjectStore.field()` atoms of deleted keys, `DeepStore` paths that were only read, and unused `createSelector` instances.
-- **Collections** — Stop dense collections from growing without bound under a sliding id window, and let a repeated `subscribeChanges` unsubscribe leave listeners added in between alone.
-- **Optics** — Expire `AtomMap` keys with a `ttl` that are only read. Using a key postpones its expiry, a handle, computed, or draft that outlives the expiry still refers to the key, and SSR scopes ignore `ttl`.
-- **React** — Leave no scope on the parent when React abandons a render of `ScopeProvider`.
-- **Vue** — Leave no scope on the parent after a top-level server render of `ScopeProvider`.
-- **Protocol** — Bound wire session transactions whose broadcast arrived but whose `ack` was lost, and ignore an `ack` that arrives late or twice instead of overwriting newer values, in TypeScript and Rust.
-- **Rust** — Release child scopes, subscriptions to disposed signals, resources tracked by a long-lived `Owner`, collection and store internals, and dropped `Resource`s when they end instead of when their scope does. A thread whose write changes nothing on the wire leaves no empty batch behind in a bridge or session. Disposing a queued subscription node no longer stops the subscriptions queued behind it.
