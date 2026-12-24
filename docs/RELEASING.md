@@ -71,3 +71,9 @@ The publish jobs must log both lines below (for every `@zwire/*` package); a ref
    git push origin vX.Y.Z
    ```
 4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies Spec + TS + Rust + cross-language examples, publishes all 5 `@zwire/*` packages in topological order with provenance via OIDC, publishes the workspace crates followed by the optional bridge crates (`zwire-wasm` and `zwire-serde`) via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.
+5. Deploy the documentation and preview sites, which show the released version. With the repository variables `DOCS_DEPLOY` and `PREVIEW_DEPLOY` set to `true`, the push to `main` in step 3 has done it. Otherwise run the workflows by hand:
+   ```bash
+   gh workflow run docs.yml --ref main
+   gh workflow run preview.yml --ref main
+   ```
+   Both need the `cloudflare` environment described in [`apps/docs/src/content/docs/hosting.md`](../apps/docs/src/content/docs/hosting.md). Without it, deploy locally as described there. Then check that https://zwire.studiocyf.app names the new version.
