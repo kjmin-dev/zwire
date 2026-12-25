@@ -43,7 +43,7 @@ import { captureDiagnostics, subLinkCount } from './harness.ts';
 import { loadFixtures } from './svelte-fixtures.ts';
 
 // Started with the `browser` + `development` conditions, so dev-compiled components are valid
-const { components, box } = await loadFixtures('client', true);
+const { components, devtoolsPanel, box } = await loadFixtures('client', true);
 
 interface Mounted {
   readonly el: HTMLElement;
@@ -615,6 +615,28 @@ try {
       await failView.destroy();
       await assert.rejects(() => useSuspenseResource(failRes, { scope: susScope }), /down/);
       disposeScope(susScope);
+    }
+
+    // DevtoolsPanel.svelte: forwards includeValues and editable for inline primitive editing
+    {
+      const dtScope = createScope();
+      const dtView = provided(dtScope, devtoolsPanel, { includeValues: true, editable: true });
+      const editableCount = atom(10, { scope: dtScope, label: 'SvelteCount' });
+      editableCount.set(11);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const shadow = dtView.el.querySelector('.zwire-devtools')!.shadowRoot!;
+      const card = [...shadow.querySelectorAll<HTMLButtonElement>('.node')].find((n) =>
+        n.textContent?.includes('SvelteCount'),
+      )!;
+      card.click();
+      const form = shadow.querySelector<HTMLFormElement>('aside form.editor')!;
+      const input = form.querySelector<HTMLInputElement>('input')!;
+      assert.strictEqual(input.value, '11');
+      input.value = '33';
+      form.dispatchEvent(new window.Event('submit', { cancelable: true }) as unknown as Event);
+      assert.strictEqual(editableCount.get(), 33);
+      await dtView.destroy();
+      disposeScope(dtScope);
     }
   }
 

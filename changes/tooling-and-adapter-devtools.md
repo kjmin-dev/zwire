@@ -1,0 +1,2 @@
+- **Tooling** — Upgrade the TypeScript workspace and documentation site compiler to `tsrs@7.1.0` GA and `typescript@7.1.2`.
+- **UI Adapters** — Forward the `editable` option through `DevtoolsPanel` in `@zwire/{react,vue,solid,svelte}/devtools` and `useDevtools` in `@zwire/react/devtools`.

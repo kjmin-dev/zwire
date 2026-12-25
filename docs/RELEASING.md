@@ -71,9 +71,13 @@ The publish jobs must log both lines below (for every `@zwire/*` package); a ref
    git push origin vX.Y.Z
    ```
 4. [`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically verifies Spec + TS + Rust + cross-language examples, publishes all 5 `@zwire/*` packages in topological order with provenance via OIDC, publishes the workspace crates followed by the optional bridge crates (`zwire-wasm` and `zwire-serde`) via `rust-lang/crates-io-auth-action@v1` (auto-revoked on job exit), and creates the GitHub Release.
-5. Deploy the documentation and preview sites, which show the released version. With the repository variables `DOCS_DEPLOY` and `PREVIEW_DEPLOY` set to `true`, the push to `main` in step 3 has done it. Otherwise run the workflows by hand:
+5. Deploy the documentation and preview sites, which show the released version. With the repository variables `DOCS_DEPLOY` and `PREVIEW_DEPLOY` set to `true` (and the `cloudflare` environment secrets configured), the push to `main` in step 3 deploys both automatically. Otherwise trigger the workflows manually or deploy locally via Wrangler:
    ```bash
+   # GitHub Actions (requires the `cloudflare` environment secrets; pass `-f deploy=false` for a build-only dry run)
    gh workflow run docs.yml --ref main
    gh workflow run preview.yml --ref main
+
+   # Local build, verification, and Wrangler deploy for both sites
+   mise run deploy:sites
    ```
-   Both need the `cloudflare` environment described in [`apps/docs/src/content/docs/hosting.md`](../apps/docs/src/content/docs/hosting.md). Without it, deploy locally as described there. Then check that https://zwire.studiocyf.app names the new version.
+   See [`apps/docs/src/content/docs/hosting.md`](../apps/docs/src/content/docs/hosting.md) for configuring the `cloudflare` environment and enabling automatic pushes (`gh variable set DOCS_DEPLOY --body true && gh variable set PREVIEW_DEPLOY --body true`). Then check that https://zwire.studiocyf.app names the new version.

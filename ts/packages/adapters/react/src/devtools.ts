@@ -47,17 +47,18 @@ export function useDevtools(options?: UseDevtoolsOptions): DevtoolsControl {
   const enabled = options?.enabled ?? true;
   const maxEvents = options?.maxEvents;
   const includeValues = options?.includeValues;
+  const editable = options?.editable;
   const activeRef = useRef<DevtoolsHandle | undefined>(undefined);
 
   useEffect(() => {
     if (!enabled) return undefined;
-    const handle = attachDevtools(scope, { maxEvents, includeValues });
+    const handle = attachDevtools(scope, { maxEvents, includeValues, editable });
     activeRef.current = handle;
     return () => {
       activeRef.current = undefined;
       handle.dispose();
     };
-  }, [scope, enabled, maxEvents, includeValues]);
+  }, [scope, enabled, maxEvents, includeValues, editable]);
 
   return useMemo<DevtoolsControl>(
     () => ({
@@ -82,11 +83,12 @@ export function DevtoolsPanel(props: DevtoolsPanelProps): ReactElement {
     const panel = mountDevtools(host, scope, {
       maxEvents: props.maxEvents,
       includeValues: props.includeValues,
+      editable: props.editable,
     });
     return () => {
       panel.dispose();
     };
-  }, [host, scope, props.maxEvents, props.includeValues]);
+  }, [host, scope, props.maxEvents, props.includeValues, props.editable]);
 
   return createElement('div', {
     ref: setHost,

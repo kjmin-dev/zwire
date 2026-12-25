@@ -7,6 +7,7 @@ import {
   useCollectionTopK,
 } from '@zwire/solid/collections';
 import { HydrationBoundary, useHydrate, useSyncBridge } from '@zwire/solid/protocol';
+import { DevtoolsPanel } from '@zwire/solid/devtools';
 import { hydratable, type StatePatch, type SyncAdapter } from '@zwire/core/protocol';
 import { useResource, useSuspenseResource } from '@zwire/solid/resource';
 import { resource } from '@zwire/core/resource';
@@ -622,6 +623,36 @@ try {
       syncView.dispose();
       assert.strictEqual(disconnects, 2);
       disposeScope(syncScope);
+    }
+
+    // DevtoolsPanel: forwards includeValues and editable for inline primitive editing
+    {
+      const dtScope = createScope();
+      const dtView = mount(() =>
+        createComponent(ScopeProvider, {
+          scope: dtScope,
+          get children(): SolidElement {
+            return createComponent(DevtoolsPanel, { includeValues: true, editable: true });
+          },
+        }),
+      );
+      flush();
+      const editableCount = atom(8, { scope: dtScope, label: 'SolidCount' });
+      editableCount.set(9);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const shadow = dtView.el.querySelector('.zwire-devtools')!.shadowRoot!;
+      const card = [...shadow.querySelectorAll<HTMLButtonElement>('.node')].find((n) =>
+        n.textContent?.includes('SolidCount'),
+      )!;
+      card.click();
+      const form = shadow.querySelector<HTMLFormElement>('aside form.editor')!;
+      const input = form.querySelector<HTMLInputElement>('input')!;
+      assert.strictEqual(input.value, '9');
+      input.value = '27';
+      form.dispatchEvent(new window.Event('submit', { cancelable: true }) as unknown as Event);
+      assert.strictEqual(editableCount.get(), 27);
+      dtView.dispose();
+      disposeScope(dtScope);
     }
   }
 

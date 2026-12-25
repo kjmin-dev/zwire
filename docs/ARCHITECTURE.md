@@ -100,5 +100,5 @@ Both `ts/packages/core/src/core/scope.ts` and `rust/crates/zwire-core/src/intern
 ## 6. TypeScript Compiler Pipeline (`tsrs` + `tsc` Parity & `.d.ts` Rewrite)
 
 - Source files use explicit `.ts` relative specifiers for native TypeScript execution on Node 26+ and Bun 1.3+, with `"rewriteRelativeImportExtensions": true` and `"isolatedDeclarations": true`.
-- Because both `tsrs@7.1.0-beta.tsrs9` and stock `tsc` preserve `.ts` specifiers in emitted `.d.ts` files, `ts/scripts/build.ts` runs `ts/scripts/rewrite-dts-extensions.ts` immediately after `tsrs` emit.
+- Because both `tsrs@7.1.0` and stock `tsc` preserve `.ts` specifiers in emitted `.d.ts` files, `ts/scripts/build.ts` runs `ts/scripts/rewrite-dts-extensions.ts` immediately after `tsrs` emit.
 - `ts/scripts/verify-dist.ts` continuously enforces producer parity (`tsc --emitDeclarationOnly` matching `tsrs` file sets and exported symbol surfaces across all 5 packages) and consumer parity (`NodeNext` + `Bundler` typechecks under both `tsrs` and `tsc` for both a `@zwire/core`-only consumer and a full adapter consumer).

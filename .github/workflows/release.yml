@@ -137,6 +137,17 @@ jobs:
           node ./examples/wasm-orderbook/build.mjs
           node ./examples/wasm-orderbook/smoke.mjs
 
+      - name: Verify Vue, Solid, and Svelte order boards
+        run: |
+          node ./examples/adapter-orders/build.mjs
+          node ./examples/adapter-orders/smoke.mjs
+
+      - name: Verify documentation site build
+        env:
+          DOCS_SITE: https://zwire.studiocyf.app
+          PREVIEW_SITE: https://preview.zwire.studiocyf.app
+        run: mise run check:site
+
       - name: Upload verified release artifacts
         uses: actions/upload-artifact@v7
         with:

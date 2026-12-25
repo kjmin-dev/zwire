@@ -75,6 +75,7 @@ export const DevtoolsPanel: DefineSetupFnComponent<DevtoolsPanelProps> =
         const panel = mountDevtools(el, toRaw(toValue(source)), {
           maxEvents: props.maxEvents,
           includeValues: props.includeValues,
+          editable: props.editable,
         });
         onCleanup(() => {
           panel.dispose();
@@ -82,5 +83,8 @@ export const DevtoolsPanel: DefineSetupFnComponent<DevtoolsPanelProps> =
       });
       return () => h('div', { ref: host });
     },
-    { name: 'DevtoolsPanel', props: ['scope', 'maxEvents', 'includeValues'] },
+    {
+      name: 'DevtoolsPanel',
+      props: { scope: null, maxEvents: Number, includeValues: Boolean, editable: Boolean },
+    },
   );
