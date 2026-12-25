@@ -21,7 +21,7 @@ const isKo = lang === "ko";
       }
     </p>
     <div class="zw-track-card__links">
-      <a href="/typescript/core/">{isKo ? "코어 패키지" : "@zwire/core"} →</a>
+      <a href={isKo ? "/ko/typescript/core/" : "/typescript/core/"}>{isKo ? "코어 패키지" : "@zwire/core"} →</a>
       <a href="/typescript/react/">{isKo ? "UI 어댑터" : "UI Adapters"} →</a>
       <a href="/reference/ts-core/">{isKo ? "TS API 레퍼런스" : "TS API"} →</a>
     </div>
@@ -41,7 +41,7 @@ const isKo = lang === "ko";
       }
     </p>
     <div class="zw-track-card__links">
-      <a href="/rust/overview/">{isKo ? "Rust 개요" : "zwire Facade"} →</a>
+      <a href={isKo ? "/ko/rust/overview/" : "/rust/overview/"}>{isKo ? "Rust 개요" : "zwire Facade"} →</a>
       <a href="/reference/rust/">{isKo ? "Rust API 레퍼런스" : "Rust API"} →</a>
       <a href="https://docs.rs/zwire" rel="noopener noreferrer">docs.rs ↗</a>
     </div>

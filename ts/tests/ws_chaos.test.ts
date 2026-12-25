@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { createScope, disposeScope } from '../packages/core/src/index.ts';
-import { createQueryCollection } from '../packages/core/src/collections/index.ts';
+import {
+  createQueryCollection,
+  createTransactionalCollection,
+} from '../packages/core/src/collections/index.ts';
 import {
   ReplayLog,
   createWireSession,
@@ -11,6 +14,7 @@ import {
   type WireFrame,
 } from '../packages/core/src/protocol/index.ts';
 import { createWebSocketFrameAdapter } from '../packages/core/src/protocol/transports/index.ts';
+import { createObjectStore } from '../packages/core/src/store/index.ts';
 import { createOptimisticLayer } from '../packages/core/src/tx/index.ts';
 
 function xorshift32(seed: number): () => number {
@@ -394,5 +398,196 @@ export async function test29WsFaultInjectionChaos(): Promise<void> {
     cliSession.dispose();
     disposeScope(cliScope);
     disposeScope(srvScope);
+  }
+
+  // Scenario 3: Multi-seed 64-bit BigInt WireSeq + TransactionalCollection + ObjectStore
+  // fieldDeltas + bare ack / nack collections + mid-stream server log: sessionId restart
+  for (const seed of [0x13579bdf, 0x2468ace0, 0x55aa33cc]) {
+    const srvScope1 = createScope();
+    const cliScope = createScope();
+    const rand = xorshift32(seed);
+
+    interface ChaosRow {
+      id: string;
+      price: number;
+    }
+
+    const srvBal1 = hydratable('balance', 1000, { scope: srvScope1 });
+    const cliBal = hydratable('balance', 1000, { scope: cliScope });
+    const srvPrefs1 = hydratable(
+      createObjectStore<{ theme: string; limit: number }>(srvScope1, {
+        theme: 'light',
+        limit: 10,
+      }),
+      'prefs',
+    );
+    const cliPrefs = hydratable(
+      createObjectStore<{ theme: string; limit: number }>(cliScope, {
+        theme: 'light',
+        limit: 10,
+      }),
+      'prefs',
+    );
+    const srvCol1 = createQueryCollection<ChaosRow, string>({
+      scope: srvScope1,
+      getId: (r) => r.id,
+      compare: (a, b) => b.price - a.price || a.id.localeCompare(b.id),
+    });
+    const cliCol = createTransactionalCollection<ChaosRow, string>({
+      scope: cliScope,
+      getId: (r) => r.id,
+      compare: (a, b) => b.price - a.price || a.id.localeCompare(b.id),
+    });
+
+    const broker = createChaosBroker(seed);
+    let cliSession!: ReturnType<typeof createWireSession>;
+    const wsAdapter = createWebSocketFrameAdapter({
+      url: `ws://chaos.test/v5-restart-${seed}`,
+      initialDelayMs: 2,
+      maxDelayMs: 6,
+      open: broker.openSocket,
+    });
+
+    const highStart = 9_007_199_254_740_995n;
+    const replayLog1 = new ReplayLog(24, highStart);
+    const srvSession1 = createWireSession(srvScope1, broker.serverAdapter, {
+      role: 'server',
+      peerId: 'srv-v5',
+      sessionId: `srv-1-${seed}`,
+      replayLog: replayLog1,
+      fieldDeltas: true,
+      collections: { orders: srvCol1 },
+    });
+    cliSession = createWireSession(cliScope, wsAdapter, {
+      role: 'client',
+      peerId: 'cli-v5',
+      fieldDeltas: true,
+      collections: { orders: cliCol },
+    });
+
+    await until(() => cliSession.state === 'ready', `seed ${seed}: initial handshake`);
+    assert.strictEqual(cliSession.lastAppliedSeq, highStart);
+
+    broker.policy.dropProb = 0.25;
+    broker.policy.dupProb = 0.2;
+    broker.policy.reorderProb = 0.25;
+
+    for (let step = 1; step <= 18; step++) {
+      srvBal1.set(1000 + step * 5);
+      if (step % 3 === 0) {
+        srvPrefs1.setKey('limit', 10 + step);
+        srvPrefs1.setKey('theme', step % 2 === 0 ? 'dark' : 'light');
+      }
+      const id = `r_${Math.floor(rand() * 8)}`;
+      if (rand() < 0.25) {
+        srvCol1.delete(id);
+      } else {
+        srvCol1.upsert({ id, price: Math.floor(rand() * 500) });
+      }
+      if (step === 9) {
+        broker.dropSocket();
+      }
+      await tick(2);
+    }
+
+    broker.policy.dropProb = 0;
+    broker.policy.dupProb = 0;
+    broker.policy.reorderProb = 0;
+    await until(() => broker.activeSocket?.readyState === 1, `seed ${seed}: socket open`);
+    broker.flushHeld();
+    if (cliSession.lastAppliedSeq !== replayLog1.headSeq) {
+      cliSession.resume();
+    }
+
+    await until(
+      () =>
+        cliSession.state === 'ready' &&
+        cliSession.lastAppliedSeq === replayLog1.headSeq &&
+        cliBal.get() === srvBal1.get() &&
+        JSON.stringify(cliCol.getTopK(10)) === JSON.stringify(srvCol1.getTopK(10)),
+      `seed ${seed}: convergence before restart`,
+    );
+    assert.strictEqual(typeof cliSession.lastAppliedSeq, 'bigint');
+    assert.deepStrictEqual(cliPrefs.get(), srvPrefs1.get());
+
+    // Bare ack commits client-sent value; nack with corrective collection reverts & repairs
+    const optBare = createOptimisticLayer(cliScope);
+    const bareTarget = cliBal.get() + 77;
+    optBare.update(cliBal, () => bareTarget);
+    const bareSent = cliSession.sendOptimistic(optBare, [{ key: 'balance', value: bareTarget }]);
+    srvSession1.ack(bareSent.txId);
+    await bareSent.ack;
+    assert.strictEqual(cliBal.get(), bareTarget);
+
+    const optNack = createOptimisticLayer(cliScope);
+    cliCol.upsert({ id: 'ghost_row', price: 9999 }, optNack);
+    const nackSent = cliSession.sendOptimistic(optNack, [{ key: 'balance', value: 1 }]);
+    srvSession1.nack(nackSent.txId, 'CONFLICT', {
+      reason: 'repaired',
+      collections: [
+        {
+          collection: 'orders',
+          op: 'upsert',
+          item: { id: 'repaired_row', price: 777 },
+          origin: 'remote',
+          txId: `srv_repair_${seed}`,
+        },
+      ],
+    });
+    await assert.rejects(() => nackSent.ack, /repaired/);
+    assert.strictEqual(cliCol.get('ghost_row'), undefined);
+    assert.strictEqual(cliCol.get('repaired_row')?.price, 777);
+
+    // Server restarts with a fresh ReplayLog at seq 0n and new sessionId while client holds
+    // an active optimistic layer across reconnect.
+    const inflight = createOptimisticLayer(cliScope);
+    inflight.update(cliBal, (b) => b - 40);
+
+    srvSession1.dispose();
+    const srvScope2 = createScope();
+    const srvBal2 = hydratable('balance', 3000 + (seed & 0xff), { scope: srvScope2 });
+    const srvPrefs2 = hydratable(
+      createObjectStore<{ theme: string; limit: number }>(srvScope2, {
+        theme: 'midnight',
+        limit: 99,
+      }),
+      'prefs',
+    );
+    const srvCol2 = createQueryCollection<ChaosRow, string>({
+      scope: srvScope2,
+      getId: (r) => r.id,
+      compare: (a, b) => b.price - a.price || a.id.localeCompare(b.id),
+    });
+    srvCol2.upsert({ id: 'epoch2_top', price: 888 });
+
+    const srvSession2 = createWireSession(srvScope2, broker.serverAdapter, {
+      role: 'server',
+      peerId: 'srv-v5',
+      sessionId: `srv-2-${seed}`,
+      replayLog: new ReplayLog(24, 0n),
+      fieldDeltas: true,
+      collections: { orders: srvCol2 },
+    });
+
+    broker.dropSocket();
+    await until(
+      () =>
+        cliSession.state === 'ready' &&
+        cliSession.lastAppliedSeq === 0 &&
+        cliBal.get() === srvBal2.get() - 40,
+      `seed ${seed}: epoch 2 snapshot recovery with active optimistic layer`,
+    );
+    assert.deepStrictEqual(cliPrefs.get(), srvPrefs2.get());
+    assert.deepStrictEqual(cliCol.getTopK(5), srvCol2.getTopK(5));
+
+    inflight.revert();
+    assert.strictEqual(cliBal.get(), srvBal2.get());
+    assert.deepStrictEqual(dehydrate(cliScope), dehydrate(srvScope2));
+
+    cliSession.dispose();
+    srvSession2.dispose();
+    disposeScope(cliScope);
+    disposeScope(srvScope1);
+    disposeScope(srvScope2);
   }
 }

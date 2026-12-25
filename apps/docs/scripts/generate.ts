@@ -123,7 +123,7 @@ const siteLinks: LinkRule[] = [
   [/\]\((?:\.\.\/)*spec\/protocol\.md(#[^)]+)?\)/g, "](/protocol/specification/$1)"],
   // Links between guides, which are siblings, or from elsewhere to docs/guides/.
   [
-    /\]\((?:(?:\.\.\/)*(?:docs\/)?guides\/)?(collections|migration-v0\d|optimistic-tx|scopes-and-ssr|stores-optics-resources|wire-and-sync)\.md(#[^)]+)?\)/g,
+    /\]\((?:(?:\.\.\/)*(?:docs\/)?guides\/)?(collections|migration-v0\d|optimistic-tx|scopes-and-ssr|server-and-edge-sync|stores-optics-resources|wire-and-sync)\.md(#[^)]+)?\)/g,
     "](/guides/$1/$2)",
   ],
   [/\]\((?:\.\.\/)*spec\/wire\.schema\.json\)/g, `](${SPEC_PATH}/wire.schema.json)`],
@@ -362,6 +362,13 @@ for (const [index, entry] of [
     title: "Wire Protocol & Cross-Language Sync",
     description:
       "Out-of-order SSR hydration, coalesced echo-safe SyncBridge, browser transports, WASM transport, and lossless 64-bit integer transfer.",
+  },
+  {
+    source: "docs/guides/server-and-edge-sync.md",
+    path: "server-and-edge-sync",
+    title: "Server & Edge Wire v5 Patterns",
+    description:
+      "Production patterns connecting Rust SyncWireSession (axum WebSockets) and Edge ReactiveScope authorities (Cloudflare Durable Objects, SSE) to browser clients.",
   },
   {
     source: "docs/guides/migration-v06.md",

@@ -245,6 +245,30 @@ export function useCollectionSyncBridge(
   };
 }
 
+function observeAdapter(raw: WireFrameAdapter, onActivity: () => void): WireFrameAdapter {
+  return {
+    send: (frame) => raw.send(frame),
+    subscribe: (onFrame) =>
+      raw.subscribe((frame) => {
+        try {
+          onFrame(frame);
+        } finally {
+          onActivity();
+        }
+      }),
+    onReconnect: raw.onReconnect
+      ? (cb) =>
+          raw.onReconnect!(() => {
+            try {
+              cb();
+            } finally {
+              onActivity();
+            }
+          })
+      : undefined,
+  };
+}
+
 /** Attaches a lifecycle-bound Wire Protocol v5 `WireSession` inside a Solid reactive owner. */
 export function useWireSession(
   adapter: WireFrameAdapterInput,
@@ -281,7 +305,7 @@ export function useWireSession(
         syncSignals();
         return undefined;
       }
-      const session = createWireSession(scope, resolved, {
+      const session = createWireSession(scope, observeAdapter(resolved, syncSignals), {
         ...options,
         onReady(c, headSeq) {
           syncSignals();

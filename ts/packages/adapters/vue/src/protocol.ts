@@ -212,6 +212,30 @@ export function useCollectionSyncBridge(
   };
 }
 
+function observeAdapter(raw: WireFrameAdapter, onActivity: () => void): WireFrameAdapter {
+  return {
+    send: (frame) => raw.send(frame),
+    subscribe: (onFrame) =>
+      raw.subscribe((frame) => {
+        try {
+          onFrame(frame);
+        } finally {
+          onActivity();
+        }
+      }),
+    onReconnect: raw.onReconnect
+      ? (cb) =>
+          raw.onReconnect!(() => {
+            try {
+              cb();
+            } finally {
+              onActivity();
+            }
+          })
+      : undefined,
+  };
+}
+
 /** Attaches a lifecycle-bound Wire Protocol v5 `WireSession` inside `setup()` or an effect scope. */
 export function useWireSession(
   adapter: WireFrameAdapterInput,
@@ -237,25 +261,29 @@ export function useWireSession(
       syncRefs();
       return;
     }
-    const session = createWireSession(toRaw(toValue(source)), toRaw(rawAdapter), {
-      ...options,
-      onReady(caps, headSeq) {
-        syncRefs();
-        options?.onReady?.(caps, headSeq);
+    const session = createWireSession(
+      toRaw(toValue(source)),
+      observeAdapter(toRaw(rawAdapter), syncRefs),
+      {
+        ...options,
+        onReady(caps, headSeq) {
+          syncRefs();
+          options?.onReady?.(caps, headSeq);
+        },
+        onGap(expected, received) {
+          syncRefs();
+          options?.onGap?.(expected, received);
+        },
+        onProtocolError(frame) {
+          syncRefs();
+          options?.onProtocolError?.(frame);
+        },
+        onHeartbeatTimeout() {
+          syncRefs();
+          options?.onHeartbeatTimeout?.();
+        },
       },
-      onGap(expected, received) {
-        syncRefs();
-        options?.onGap?.(expected, received);
-      },
-      onProtocolError(frame) {
-        syncRefs();
-        options?.onProtocolError?.(frame);
-      },
-      onHeartbeatTimeout() {
-        syncRefs();
-        options?.onHeartbeatTimeout?.();
-      },
-    });
+    );
     active = session;
     syncRefs();
     onCleanup(() => {

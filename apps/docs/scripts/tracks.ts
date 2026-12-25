@@ -30,6 +30,7 @@ export const TRACKS: readonly TrackMeta[] = [
     badge: "npm",
     eyebrow: { en: "TypeScript · @zwire/* · npm", ko: "TypeScript · @zwire/* · npm" },
     href: "/typescript/core/",
+    koHref: "/ko/typescript/core/",
   },
   {
     id: "rust",
@@ -37,6 +38,7 @@ export const TRACKS: readonly TrackMeta[] = [
     badge: "crates.io",
     eyebrow: { en: "Rust · zwire · crates.io · #![no_std]", ko: "Rust · zwire · crates.io · #![no_std]" },
     href: "/rust/overview/",
+    koHref: "/ko/rust/overview/",
   },
   {
     id: "protocol",
@@ -44,6 +46,7 @@ export const TRACKS: readonly TrackMeta[] = [
     badge: "RFC-8259",
     eyebrow: { en: "Wire Protocol & Architecture", ko: "와이어 프로토콜 & 아키텍처" },
     href: "/protocol/specification/",
+    koHref: "/ko/protocol/specification/",
   },
 ] as const;
 

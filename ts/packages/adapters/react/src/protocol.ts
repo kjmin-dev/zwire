@@ -249,6 +249,30 @@ export function useCollectionSyncBridge(
   );
 }
 
+function observeAdapter(raw: WireFrameAdapter, onActivity: () => void): WireFrameAdapter {
+  return {
+    send: (frame) => raw.send(frame),
+    subscribe: (onFrame) =>
+      raw.subscribe((frame) => {
+        try {
+          onFrame(frame);
+        } finally {
+          onActivity();
+        }
+      }),
+    onReconnect: raw.onReconnect
+      ? (cb) =>
+          raw.onReconnect!(() => {
+            try {
+              cb();
+            } finally {
+              onActivity();
+            }
+          })
+      : undefined,
+  };
+}
+
 /** Attaches a lifecycle-bound Wire Protocol v5 `WireSession` to the active scope. */
 export function useWireSession(
   adapter: WireFrameAdapterInput,
@@ -271,29 +295,44 @@ export function useWireSession(
     const resolved = typeof adapter === 'function' ? adapter() : adapter;
     const opts = optsRef.current;
     const bump = (): void => setTick((n) => n + 1);
-    const session = createWireSession(scope, resolved, {
+    let lastState: WireSessionState | undefined;
+    let lastSeq: WireSeq | undefined;
+    let lastRtt: number | undefined;
+    const syncState = (): void => {
+      const s = activeRef.current;
+      if (s === undefined) return;
+      if (s.state !== lastState || s.lastAppliedSeq !== lastSeq || s.lastRttMs !== lastRtt) {
+        lastState = s.state;
+        lastSeq = s.lastAppliedSeq;
+        lastRtt = s.lastRttMs;
+        bump();
+      }
+    };
+    const session = createWireSession(scope, observeAdapter(resolved, syncState), {
       ...opts,
       onReady(caps, headSeq) {
-        bump();
+        syncState();
         optsRef.current?.onReady?.(caps, headSeq);
       },
       onGap(expected, received) {
-        bump();
+        syncState();
         optsRef.current?.onGap?.(expected, received);
       },
       onProtocolError(frame) {
-        bump();
+        syncState();
         optsRef.current?.onProtocolError?.(frame);
       },
       onHeartbeatTimeout() {
-        bump();
+        syncState();
         optsRef.current?.onHeartbeatTimeout?.();
       },
     });
     activeRef.current = session;
+    syncState();
     return () => {
       activeRef.current = undefined;
       session.dispose();
+      bump();
     };
   }, [scope, adapter, enabled]);
 

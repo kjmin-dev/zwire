@@ -1119,7 +1119,7 @@ async function testClientHooksWithDom(): Promise<void> {
             createElement(
               'span',
               { id: 'ext-summary' },
-              `${total}:${groups.get('buy')?.length ?? 0}:${session.state}`,
+              `${total}:${groups.get('buy')?.length ?? 0}:${session.state}:${String(session.lastAppliedSeq)}`,
             ),
             createElement(DevtoolsPanel, { scope: extScope }),
           );
@@ -1132,7 +1132,10 @@ async function testClientHooksWithDom(): Promise<void> {
             createElement(ScopeProvider, { scope: extScope }, createElement(ExtendedView)),
           );
         });
-        assert.strictEqual(extContainer.querySelector('#ext-summary')?.textContent, '35:2:idle');
+        assert.strictEqual(
+          extContainer.querySelector('#ext-summary')?.textContent,
+          '35:2:handshaking:0',
+        );
         assert.ok(sentFrames.some((f) => f.type === 'hello'));
         await act(async () => {
           deliverFrame?.({
@@ -1176,7 +1179,17 @@ async function testClientHooksWithDom(): Promise<void> {
         dtContainer.remove();
         disposeScope(dtScope);
 
-        assert.strictEqual(extContainer.querySelector('#ext-summary')?.textContent, '50:3:ready');
+        assert.strictEqual(extContainer.querySelector('#ext-summary')?.textContent, '50:3:ready:1');
+        await act(async () => {
+          deliverFrame?.({
+            v: 5,
+            type: 'patch',
+            txId: 'srv_seq_2',
+            seq: 2,
+            patches: [],
+          });
+        });
+        assert.strictEqual(extContainer.querySelector('#ext-summary')?.textContent, '50:3:ready:2');
         assert.strictEqual(pushedCols.length, 1);
         assert.ok(dtRef !== undefined && dtRef.toMermaid().startsWith('graph LR'));
         await act(async () => extRoot.unmount());

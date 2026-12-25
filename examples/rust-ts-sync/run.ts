@@ -341,6 +341,171 @@ async function main(): Promise<void> {
       disposeScope(v5Scope);
     }
 
+    // 8. Multi-threaded Rust SyncScope + SyncWireSession phase:
+    //    64-bit WireSeq (> Number.MAX_SAFE_INTEGER), bare ack commit, nack_with_collections,
+    //    deleted-key resurrection, and log: sessionId restart snapshot recovery with active layer
+    child.stdin.write('CMD:START_V5_SYNC\n');
+    const syncReadyLine = await nextLine();
+    assert.strictEqual(syncReadyLine, 'V5_SYNC_READY');
+
+    const v5SyncScope = createScope();
+    let v5SyncSession: ReturnType<typeof createWireSession> | undefined;
+    try {
+      const syncBalance = hydratable<number>('balance', 1000, { scope: v5SyncScope });
+      const syncDeskTag = hydratable<string | undefined>('desk_tag', 'open', {
+        scope: v5SyncScope,
+      });
+      interface SyncOrder {
+        id: string;
+        price: number;
+      }
+      const syncOrders = createTransactionalCollection<SyncOrder, string>({
+        scope: v5SyncScope,
+        getId: (o) => o.id,
+        compare: (a, b) => b.price - a.price || a.id.localeCompare(b.id),
+      });
+
+      const syncDeleted: string[] = [];
+      let deliverV5Sync: ((frame: WireFrame) => void) | undefined;
+
+      v5SyncSession = createWireSession(
+        v5SyncScope,
+        {
+          send(frame) {
+            child.stdin.write(`V5_SYNC:${encodeFrame(frame)}\n`);
+          },
+          subscribe(onFrame) {
+            deliverV5Sync = onFrame;
+            return () => {
+              deliverV5Sync = undefined;
+            };
+          },
+        },
+        {
+          role: 'client',
+          collections: { orders: syncOrders },
+          onDelete: (key) => syncDeleted.push(key),
+        },
+      );
+
+      const nextV5SyncFrame = async (): Promise<WireFrame> => {
+        const line = await nextLine();
+        assert.ok(line.startsWith('V5_SYNC:'), `Expected V5_SYNC line, got: ${line}`);
+        return decodeFrame(line.slice('V5_SYNC:'.length));
+      };
+
+      // 8a. Handshake with log:rust-sync-epoch-1 and 64-bit BigInt head seq
+      const syncWelcome = await nextV5SyncFrame();
+      assert.strictEqual(syncWelcome.type, 'welcome');
+      assert.strictEqual(syncWelcome.sessionId, 'log:rust-sync-epoch-1');
+      assert.strictEqual(syncWelcome.seq, 9_007_199_254_740_995n);
+      deliverV5Sync!(syncWelcome);
+      assert.strictEqual(v5SyncSession.state, 'ready');
+      assert.strictEqual(v5SyncSession.lastAppliedSeq, 9_007_199_254_740_995n);
+
+      // 8b. Multi-threaded Rust SyncScope + SyncReactiveCollection commits with 64-bit WireSeq
+      child.stdin.write('V5_SYNC_CMD:MT_COMMIT\n');
+      const mtFrame1 = await nextV5SyncFrame();
+      const mtFrame2 = await nextV5SyncFrame();
+      assert.strictEqual(mtFrame1.type, 'patch');
+      assert.strictEqual(mtFrame2.type, 'patch');
+      assert.strictEqual(mtFrame1.seq, 9_007_199_254_740_996n);
+      assert.strictEqual(mtFrame2.seq, 9_007_199_254_740_997n);
+      deliverV5Sync!(mtFrame1);
+      deliverV5Sync!(mtFrame2);
+      assert.strictEqual(syncBalance.get(), 1600);
+      assert.deepStrictEqual(
+        syncOrders.getTopK(5).map((o) => o.id),
+        ['mt_1'],
+      );
+      assert.strictEqual(v5SyncSession.lastAppliedSeq, 9_007_199_254_740_997n);
+
+      // 8c. Bare ack (no patches) commits client-sent optimistic values at 64-bit ack.seq
+      const optBare = createOptimisticLayer(v5SyncScope);
+      optBare.update(syncBalance, (b) => b + 200); // 1600 -> 1800
+      const { txId: bareTxId, ack: bareAck } = v5SyncSession.sendOptimistic(optBare, [
+        { key: 'balance', value: 1800 },
+      ]);
+      child.stdin.write(`V5_SYNC_CMD:BARE_ACK:${bareTxId}\n`);
+      const bareAckFrame = await nextV5SyncFrame();
+      assert.strictEqual(bareAckFrame.type, 'ack');
+      assert.strictEqual(bareAckFrame.patches, undefined);
+      assert.strictEqual(bareAckFrame.seq, 9_007_199_254_740_998n);
+      deliverV5Sync!(bareAckFrame);
+      assert.strictEqual((await bareAck).type, 'ack');
+      assert.strictEqual(syncBalance.get(), 1800);
+      assert.strictEqual(dehydrate(v5SyncScope).balance, 1800);
+      assert.strictEqual(v5SyncSession.lastAppliedSeq, 9_007_199_254_740_998n);
+
+      // 8d. nack_with_collections reverts local optimistic layer and applies corrective collection
+      const optReject = createOptimisticLayer(v5SyncScope);
+      optReject.update(syncBalance, () => 500);
+      syncOrders.upsert({ id: 'bad_order', price: 999 }, optReject);
+      const { txId: rejectTxId, ack: rejectAck } = v5SyncSession.sendOptimistic(optReject, [
+        { key: 'balance', value: 500 },
+      ]);
+      assert.strictEqual(syncBalance.get(), 500);
+      assert.deepStrictEqual(
+        syncOrders.getTopK(5).map((o) => o.id),
+        ['bad_order', 'mt_1'],
+      );
+      child.stdin.write(`V5_SYNC_CMD:NACK_COL:${rejectTxId}\n`);
+      const nackColFrame = await nextV5SyncFrame();
+      assert.strictEqual(nackColFrame.type, 'nack');
+      const rejectAssert = assert.rejects(rejectAck, { code: 'CONFLICT' });
+      deliverV5Sync!(nackColFrame);
+      await rejectAssert;
+      assert.strictEqual(syncBalance.get(), 1800);
+      assert.deepStrictEqual(
+        syncOrders.getTopK(5).map((o) => o.id),
+        ['auth_1', 'mt_1'],
+      );
+
+      // 8e. Deleted-key tombstone followed by write resurrection in dehydrate()
+      child.stdin.write('V5_SYNC_CMD:DELETE_THEN_RESURRECT\n');
+      const delFrame = await nextV5SyncFrame();
+      const resFrame = await nextV5SyncFrame();
+      deliverV5Sync!(delFrame);
+      assert.deepStrictEqual(syncDeleted, ['desk_tag']);
+      assert.strictEqual(Object.hasOwn(dehydrate(v5SyncScope), 'desk_tag'), false);
+      deliverV5Sync!(resFrame);
+      assert.strictEqual(syncDeskTag.get(), 'reopened');
+      assert.strictEqual(dehydrate(v5SyncScope).desk_tag, 'reopened');
+
+      // 8f. Server restarts with new log: sessionId -> snapshot recovery rebases active client layer
+      const inflightHold = createOptimisticLayer(v5SyncScope);
+      inflightHold.update(syncBalance, (b) => b - 75); // 1800 -> 1725
+      assert.strictEqual(syncBalance.get(), 1725);
+
+      child.stdin.write('V5_SYNC_CMD:RESTART_EPOCH_2\n');
+      const epoch2Ready = await nextLine();
+      assert.strictEqual(epoch2Ready, 'V5_SYNC_EPOCH2_READY');
+
+      // Client reconnects with its old high 64-bit lastAppliedSeq and old log:rust-sync-epoch-1
+      v5SyncSession.handshake(v5SyncSession.lastAppliedSeq);
+      const e2Welcome = await nextV5SyncFrame();
+      const e2Snapshot = await nextV5SyncFrame();
+      assert.strictEqual(e2Welcome.type, 'welcome');
+      assert.strictEqual(e2Welcome.sessionId, 'log:rust-sync-epoch-2');
+      assert.strictEqual(e2Welcome.resumed, false);
+      assert.strictEqual(e2Snapshot.type, 'snapshot');
+      deliverV5Sync!(e2Welcome);
+      deliverV5Sync!(e2Snapshot);
+
+      assert.strictEqual(v5SyncSession.lastAppliedSeq, 0);
+      assert.strictEqual(syncBalance.get(), 2425); // 2500 - 75 rebased cleanly!
+      assert.strictEqual(syncDeskTag.get(), 'epoch2');
+      assert.deepStrictEqual(
+        syncOrders.getTopK(5).map((o) => o.id),
+        ['e2_1'],
+      );
+      inflightHold.revert();
+      assert.strictEqual(syncBalance.get(), 2500);
+    } finally {
+      v5SyncSession?.dispose();
+      disposeScope(v5SyncScope);
+    }
+
     child.stdin.write('CMD:QUIT\n');
     child.stdin.end();
 
@@ -349,7 +514,7 @@ async function main(): Promise<void> {
     });
     assert.strictEqual(exitCode, 0, `Rust server exited with code ${String(exitCode)}`);
     console.log(
-      `examples/rust-ts-sync passed: Rust zwire <-> TS @zwire/core v4 + v5 (hello/welcome, resume, ACK/NACK, tombstone, field deltas, CollectionPatch) verified (${summary.get()}).`,
+      `examples/rust-ts-sync passed: Rust zwire <-> TS @zwire/core v4 + v5 + SyncWireSession (64-bit WireSeq, bare ack, nack collections, resurrection, log: restart recovery) verified (${summary.get()}).`,
     );
   } finally {
     if (clientScope !== undefined) {
