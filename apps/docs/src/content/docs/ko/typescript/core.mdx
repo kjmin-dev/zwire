@@ -1,0 +1,65 @@
+---
+title: "@zwire/core"
+description: "제로 의존성·트리쉐이킹 TypeScript 반응형 코어(@zwire/core)와 선택적 서브패스(/tx, /collections, /protocol, /store, /optics, /resource, /devtools) 및 4개 UI 어댑터 개요입니다."
+sidebar:
+  order: 1
+---
+
+import InstallTabs from "../../../../components/InstallTabs.astro";
+
+`@zwire/core`는 모듈 전역 가변 상태가 없고 외부 런타임 의존성이 0개인 TypeScript 반응형 상태 엔진입니다. 엄격한 **2계층 스타 토폴로지**를 따라 코어와 확장 서브패스가 5개의 지연 슬롯으로만 연결되므로 사용하지 않는 서브패스는 **0 B**로 트리쉐이킹됩니다.
+
+## 설치
+
+<InstallTabs packages="@zwire/core" />
+
+프레임워크 어댑터는 별도 패키지로 제공합니다:
+
+- [`@zwire/react`](/typescript/react/) — React 18/19 Compiler 안전 훅 & `SelectorStabilizer`
+- [`@zwire/vue`](/typescript/vue/) — Vue 3.5+ read-through `customRef` & `ScopeProvider`
+- [`@zwire/solid`](/typescript/solid/) — Solid 2 read-through accessor & 오너 스코프 구독
+- [`@zwire/svelte`](/typescript/svelte/) — Svelte 5.7+ `createSubscriber` 반응형 ref & `ScopeProvider.svelte`
+
+## 서브패스 구성
+
+| 엔트리 포인트 | 역할 |
+| :--- | :--- |
+| `@zwire/core` | `ReactiveScope`, `atom`, `computed`, `effect`, `watch`, `subscribe`, `batch`, `scoped`, `createRoot` / `Owner`, `NotReady`, `shallowEqual` |
+| `@zwire/core/tx` | 자동 리베이스 `createOptimisticLayer`, `runOptimistic`, 읽기 집합 검증 STM `createDraft` |
+| `@zwire/core/collections` | `O(1)` Top-K 경계 가지치기 `createCollection`, `createQueryCollection`, `createTransactionalCollection`, `createAggregate`, `createGroupBy` |
+| `@zwire/core/protocol` | 순서 무관 `hydratable`/`dehydrate`/`hydrate`, `createSyncBridge`, `createCollectionSyncBridge`, Wire Protocol v5 `createWireSession` & `ReplayLog` |
+| `@zwire/core/protocol/transports` | `createWebSocketFrameAdapter`, `createEventSourceFrameAdapter`, `createBroadcastChannelFrameAdapter`, `createLocalStorageAdapter`, `createIndexedDbAdapter` |
+| `@zwire/core/protocol/wasm` | `zwire-wasm` 브라우저 연결(`connectWasm`, `connectWasmSession`, `inspectWasmGraph`) |
+| `@zwire/core/store` | 지연 CoW `createObjectStore`, `createDeepStore`, `createSelector`, `createProjection`, `reconcile` |
+| `@zwire/core/optics` | `createAtomMap`(LRU + TTL), 양방향 `focus()`, `lens()` |
+| `@zwire/core/resource` | `NotReady` 연동 지연 `resource()`(`retry`, `keepPreviousData`), `isPending`, `resolve` |
+| `@zwire/core/devtools` | `attachDevtools`, `createInspectableScope`, Shadow DOM `mountDevtools` |
+
+모든 UI 어댑터는 동일한 미러 서브패스(`/tx`, `/collections`, `/resource`, `/protocol`, `/devtools`)를 1:1로 제공합니다.
+
+## 빠른 시작
+
+```ts
+import { atom, batch, computed, createScope, disposeScope } from '@zwire/core';
+import { createOptimisticLayer } from '@zwire/core/tx';
+
+const scope = createScope();
+const balance = atom(1000, { scope });
+const display = computed(() => `$${balance.get()}`, { scope });
+
+const hold = createOptimisticLayer(scope);
+hold.update(balance, (b) => b - 150); // UI: $850
+
+// 동시 서버 업데이트 -> 활성 레이어 자동 리베이스
+batch(() => balance.set(1500), scope); // UI: $1350
+
+hold.settle(() => balance.set(1350)); // 무깜빡임 원자적 확정
+console.log(display.get()); // "$1350"
+disposeScope(scope);
+```
+
+## 더 알아보기
+
+- [TypeScript Core API 레퍼런스](/reference/ts-core/) · [확장 서브패스 API](/reference/ts-extensions/) · [UI 어댑터 API](/reference/ts-adapters/)
+- [ADR-002: 어댑터 인체공학 설계](/architecture/adr-002/)
+- [V8 / JSC 정밀 벤치마크 및 번들 예산](/architecture/benchmarks/)

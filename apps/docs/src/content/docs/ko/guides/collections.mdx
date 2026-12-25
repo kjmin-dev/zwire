@@ -1,0 +1,68 @@
+---
+title: "증분 Top-K 컬렉션"
+description: "TypeScript와 Rust에서 결정적 키 타이브레이킹과 O(1) Top-K 경계 가지치기를 제공하는 2레벨 청크 정렬 블록 인덱스를 안내합니다."
+sidebar:
+  order: 3
+---
+
+import Demo from "../../../../components/Demo.astro";
+
+매 업데이트마다 파생 셀렉터 안에서 수만 개의 행을 통째로 정렬하면 CPU를 낭비하고, 화면에 보이는 Top-K 행이 바뀌지 않았는데도 불필요한 리렌더를 유발합니다.
+
+`@zwire/core/collections`와 `zwire-collections`는 결정적 키 타이브레이킹과 **`O(1)` Top-K 경계 가지치기**를 갖춘 **2레벨 청크 정렬 블록 인덱스**(`BLOCK_TARGET = 128`, 분할 `> 256`, 병합 `< 32`)를 제공합니다.
+
+## 라이브 데모
+
+브라우저에서 1만~5만 행 컬렉션을 빌드하고 1,000회의 무작위 행 업데이트를 적용해 `O(1)` 경계 가지치기가 Top-5 리더보드를 마이크로초 미만 평균 지연으로 유지하는 모습을 확인하세요:
+
+<Demo name="topk-churn" title="5만 행 Top-K 경계 가지치기 라이브 데모" />
+
+## TypeScript (`@zwire/core/collections`)
+
+`createCollection`은 안정적인 ID(`getId`)와 사용자 비교자(`compare`)로 행을 인덱싱하며, 동점 항목도 항상 결정적인 전순서(total order)를 갖도록 키 타이브레이킹을 자동 결합합니다:
+
+```ts
+import { createScope, effect } from '@zwire/core';
+import { createCollection } from '@zwire/core/collections';
+
+interface Order {
+  id: number;
+  price: number;
+  qty: number;
+}
+
+const scope = createScope();
+const bids = createCollection<Order, number>({
+  scope,
+  getId: (o) => o.id,
+  compare: (a, b) => b.price - a.price,
+});
+
+bids.insert({ id: 1, price: 100, qty: 10 });
+bids.insert({ id: 2, price: 120, qty: 5 });
+
+const top5 = bids.topK(5);
+effect(() => {
+  console.log('Top bids:', top5.get());
+}, { scope });
+
+// Top-5 경계 밖의 행을 업데이트하면 O(1)에 가지치기되어 `top5`를 깨우지 않습니다!
+bids.upsert({ id: 99, price: 42, qty: 1 });
+```
+
+### 쿼리 · 집계 · 트랜잭션 컬렉션
+
+- **`createQueryCollection`**: 정렬 인덱스 위에 필터링·슬라이싱 범위 뷰(`range(offset, limit, { filter })`)와 행별 시그널(`getSignal`, `hasSignal`)을 제공합니다.
+- **`createTransactionalCollection`**: `@zwire/core/tx` 옵티미스틱 레이어 및 STM 드래프트와 통합되어 미확정 편집을 증분 오버레이로 반영합니다.
+- **`createAggregate` / `createGroupBy`**: 정렬된 전체 행에 대한 반응형 집계와 그룹화 시그널을 제공합니다.
+- **`subscribeChanges(listener)`**: 리스너나 뷰 구독자가 재진입 쓰기를 수행하더라도 커밋 순서대로 변경 피드를 전달하므로, 피드를 적용하는 복제본이 항상 라이브 컬렉션으로 수렴합니다.
+- **UI 어댑터 훅**: `@zwire/{react,vue,solid,svelte}/collections`에서 `useCollectionTopK`, `useCollectionRange`, `useCollectionItem`, `useCollectionHas`, `useCollectionSize`, `useCollectionIndexedSize`, `useCollectionAggregate`, `useCollectionGroupBy`를 제공합니다.
+
+## Rust (`zwire-collections` & `zwire`)
+
+Rust는 독립형 `#![no_std]` 자료구조(`Collection`, `BTreeSet<(S, K, u32)>` 기반 `KeyedCollection`)와 `zwire` 퍼사드의 스코프 통합 반응형 래퍼를 모두 제공합니다:
+
+- **`ReactiveCollection` / `PureReactiveCollection`**: 단일 스레드 `Scope` 바인딩 컬렉션(`PureReactiveCollection`은 5만 행 upsert + Top-50 기준 `171.9 ns/op`).
+- **`TransactionalCollection` / `SyncTransactionalCollection`**: 옵티미스틱 확정 내부 편집을 함께 커밋하거나 롤백합니다. `SyncOptimisticLayer` 확정 시 읽은 행이 다른 스레드에서 변경되면 `DraftError::StmConflict`를 반환합니다. STM `Draft`는 편집한 행만 커밋합니다.
+- **`subscribe_changes(listener)`**: 멀티스레드 및 재진입 쓰기 환경에서도 커밋 순서대로 변경을 전달합니다. `Sync` 컬렉션에서는 이미 전달 중인 스레드가 그사이 커밋된 변경을 이어서 전달하므로 리스너가 작성자 스레드와 다른 스레드에서 실행될 수 있습니다. 쓰기 중 리스너가 필요로 하는 락을 잡지 마세요.
+- **`SyncReactiveCollection` / `SyncPureReactiveCollection`**: 스레드 안전 `SyncScope` 컬렉션(4스레드 경합 시 `535.7 ns/op`). `RwLock` 아래에서 인덱스를 변경하고 락을 해제한 뒤 `sync_publish_external_versioned`로 버전이 부여된 불변 스냅샷을 게시해 데드락 없이 단조 일관성을 보장합니다.

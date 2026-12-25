@@ -57,3 +57,5 @@ JavaScript `Number` loses precision outside `±(2^53 - 1)` (`±9,007,199,254,740
 
 - **`zwire-wasm`** (`bridges/wasm`): `wasm-bindgen` transport exposing `WireScope` to JS/TS with `connectWasm(scope, peer)`.
 - **`zwire-serde`** (`bridges/serde`): `#![no_std]` `serde` bridge for serializing/deserializing `WireValue` and `StatePatch` with existing Serde ecosystems.
+
+For complete Rust (`axum` WebSockets), Cloudflare Durable Objects, and SSE + HTTP POST deployment patterns, see [Server & Edge Wire Protocol v5 Patterns](server-and-edge-sync.md).

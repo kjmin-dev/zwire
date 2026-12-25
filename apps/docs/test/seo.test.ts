@@ -187,11 +187,16 @@ test("jsonLdForPage emits TechArticle and BreadcrumbList for inner pages", () =>
   ]);
 });
 
-test("translatedKoPaths discovers real Korean pages including generated ADR-001", async () => {
+test("translatedKoPaths discovers real Korean pages including guides, tracks, and ADR-001", async () => {
   const paths = await translatedKoPaths(join(import.meta.dirname, "../src/content/docs"));
   assert.equal(paths.has("/ko/"), true);
   assert.equal(paths.has("/ko/getting-started/"), true);
   assert.equal(paths.has("/ko/why-zwire/"), true);
   assert.equal(paths.has("/ko/architecture/adr-001/"), true);
-  assert.equal(paths.has("/ko/guides/optimistic-tx/"), false);
+  assert.equal(paths.has("/ko/guides/optimistic-tx/"), true);
+  assert.equal(paths.has("/ko/guides/server-and-edge-sync/"), true);
+  assert.equal(paths.has("/ko/typescript/core/"), true);
+  assert.equal(paths.has("/ko/rust/overview/"), true);
+  assert.equal(paths.has("/ko/protocol/specification/"), true);
+  assert.equal(paths.has("/ko/project/releasing/"), false);
 });

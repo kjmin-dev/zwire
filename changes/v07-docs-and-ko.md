@@ -1,0 +1,1 @@
+- **Docs** — Add the Server & Edge Wire Protocol v5 guide (`axum` WebSockets, Cloudflare Durable Objects, and SSE + HTTP command split) and expand Korean (`/ko/`) documentation across all core guides and ecosystem track entry pages.

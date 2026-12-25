@@ -32,6 +32,7 @@ const RUST_CRATE_READMES = [
   'rust/crates/zwire-protocol/README.md',
   'bridges/wasm/README.md',
   'bridges/serde/README.md',
+  'apps/docs/src/content/docs/ko/rust/overview.md',
 ] as const;
 
 const TOML_FENCE_RE = /(```toml\n)([\s\S]*?)(\n```)/g;

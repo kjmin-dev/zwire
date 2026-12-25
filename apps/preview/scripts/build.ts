@@ -106,17 +106,17 @@ function renderHubHtml(): string {
       <a class="card" href="/adapter-orders/vue/">
         <span class="tag">Vue 3.5 + @zwire/vue</span>
         <h2>Vue Order Board</h2>
-        <p>Per-scope state, SSR hydration, lazy resource, overlapping optimistic actions, and incremental Top-3 list.</p>
+        <p>Per-scope state, SSR hydration, Wire v5 session rebase, lazy resource, Top-K/aggregate/groupBy, and DevTools panel.</p>
       </a>
       <a class="card" href="/adapter-orders/solid/">
         <span class="tag">Solid 2 + @zwire/solid</span>
         <h2>Solid Order Board</h2>
-        <p>The identical order board model bound through read-through Solid 2 accessors and owner-scoped subscriptions.</p>
+        <p>The identical order board model bound through Solid 2 accessors, Wire v5 session, collection analytics, and DevTools.</p>
       </a>
       <a class="card" href="/adapter-orders/svelte/">
         <span class="tag">Svelte 5 + @zwire/svelte</span>
         <h2>Svelte Order Board</h2>
-        <p>The identical order board model bound through Svelte 5 <code>createSubscriber</code> reactive refs.</p>
+        <p>The identical order board model bound through Svelte 5 reactive refs, Wire v5 session, collection analytics, and DevTools.</p>
       </a>
     </section>
   </main>

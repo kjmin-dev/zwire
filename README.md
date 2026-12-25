@@ -130,6 +130,7 @@ zwire/
 - **[Architecture Specification](docs/ARCHITECTURE.md)** — 3-layer star topology, 5 lazy slots, TS & Rust invariants
 - **[Complete API Reference](docs/API.md)** — the `@zwire/core` subpaths, 4 UI adapters, and the `zwire*` Rust crates
 - **[Wire Protocol Specification](spec/protocol.md)** — canonical JSON rules, `i64`/`u64` boundaries, hydration, and `StatePatch`
+- **[Server & Edge Wire v5 Patterns](docs/guides/server-and-edge-sync.md)** — Rust `axum` WebSockets, Cloudflare Durable Objects, and SSE + HTTP command split recipes
 - **[Cross-Engine Benchmarks](docs/BENCHMARKS.md)** — 15-run isolated V8 (`Node v26`) & JSC (`Bun 1.3`) measurements
 - **[Rust 1.100 Guidelines](docs/RUST-1.100-GUIDELINES.md)** — Clippy baseline, `no_std`, and concurrency patterns
 - **[Releasing Guide](docs/RELEASING.md)** — OIDC Trusted Publishing for npm and crates.io

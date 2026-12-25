@@ -257,6 +257,30 @@ export function useCollectionSyncBridge(
   };
 }
 
+function observeAdapter(raw: WireFrameAdapter, onActivity: () => void): WireFrameAdapter {
+  return {
+    send: (frame) => raw.send(frame),
+    subscribe: (onFrame) =>
+      raw.subscribe((frame) => {
+        try {
+          onFrame(frame);
+        } finally {
+          onActivity();
+        }
+      }),
+    onReconnect: raw.onReconnect
+      ? (cb) =>
+          raw.onReconnect!(() => {
+            try {
+              cb();
+            } finally {
+              onActivity();
+            }
+          })
+      : undefined,
+  };
+}
+
 /** Attaches a lifecycle-bound Wire Protocol v5 `WireSession` to the active scope. */
 export function useWireSession(
   adapter: WireFrameAdapterInput,
@@ -266,6 +290,8 @@ export function useWireSession(
   let active: WireSessionHandle | undefined;
   let currentAdapter: WireFrameAdapter | undefined;
   let currentEnabled = false;
+  let lastState: WireSessionState = 'idle';
+  let lastSeq: WireSeq = 0;
   let notify: (() => void) | undefined;
   const track = createSubscriber((update) => {
     notify = update;
@@ -273,6 +299,16 @@ export function useWireSession(
       notify = undefined;
     };
   });
+
+  const syncActivity = (): void => {
+    const nextState = active?.state ?? 'idle';
+    const nextSeq = active?.lastAppliedSeq ?? 0;
+    if (nextState !== lastState || nextSeq !== lastSeq) {
+      lastState = nextState;
+      lastSeq = nextSeq;
+      notify?.();
+    }
+  };
 
   const sync = (): void => {
     const enabled = options?.enabled === undefined ? true : read(options.enabled);
@@ -283,26 +319,36 @@ export function useWireSession(
     active?.dispose();
     active = undefined;
     if (enabled && resolved !== undefined) {
-      active = createWireSession(scope, resolved, {
+      active = createWireSession(scope, observeAdapter(resolved, syncActivity), {
         ...options,
         onReady(caps, headSeq) {
+          lastState = active?.state ?? 'idle';
+          lastSeq = active?.lastAppliedSeq ?? 0;
           notify?.();
           options?.onReady?.(caps, headSeq);
         },
         onGap(expected, received) {
+          lastState = active?.state ?? 'idle';
+          lastSeq = active?.lastAppliedSeq ?? 0;
           notify?.();
           options?.onGap?.(expected, received);
         },
         onProtocolError(frame) {
+          lastState = active?.state ?? 'idle';
+          lastSeq = active?.lastAppliedSeq ?? 0;
           notify?.();
           options?.onProtocolError?.(frame);
         },
         onHeartbeatTimeout() {
+          lastState = active?.state ?? 'idle';
+          lastSeq = active?.lastAppliedSeq ?? 0;
           notify?.();
           options?.onHeartbeatTimeout?.();
         },
       });
     }
+    lastState = active?.state ?? 'idle';
+    lastSeq = active?.lastAppliedSeq ?? 0;
     notify?.();
   };
 

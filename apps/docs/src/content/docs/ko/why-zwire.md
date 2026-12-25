@@ -5,7 +5,7 @@ description: 제로 글로벌 스코프, 자동 리베이스 옵티미스틱 레
 
 현대의 인터랙티브 애플리케이션은 브라우저(React, Vue, Solid, Svelte), SSR 엣지 워커, Rust 서버 또는 브라우저 내 Rust WebAssembly 엔진 등 여러 런타임을 동시에 넘나듭니다. 대부분의 상태 관리 라이브러리는 경계마다 서로 다른 멘탈 모델, 수동 롤백 로직, 비효율적인 전체 정렬, 임시 JSON 동기화 코드를 요구합니다.
 
-`zwire`는 하나의 **3계층 스타 토폴로지 반응형 아키텍처**를 **TypeScript(`@zwire/*`)**와 **Rust(`zwire`)**에 동일하게 구현하고, 언어 중립적 JSON 와이어 명세([Wire Protocol v5](/protocol/specification/))와 교차 언어 적합성 스위트([`conformance.json`](/spec/v5/conformance.json))로 정합성을 검증합니다.
+`zwire`는 하나의 **3계층 스타 토폴로지 반응형 아키텍처**를 **TypeScript(`@zwire/*`)**와 **Rust(`zwire`)**에 동일하게 구현하고, 언어 중립적 JSON 와이어 명세([Wire Protocol v5](/ko/protocol/specification/))와 교차 언어 적합성 스위트([`conformance.json`](/spec/v5/conformance.json))로 정합성을 검증합니다.
 
 ## 핵심 차별점
 

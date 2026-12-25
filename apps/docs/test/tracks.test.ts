@@ -44,8 +44,11 @@ test("trackHref respects Korean translated entry points when available", () => {
   assert.equal(trackHref("guides"), "/why-zwire/");
   assert.equal(trackHref("guides", "ko"), "/ko/why-zwire/");
   assert.equal(trackHref("ts"), "/typescript/core/");
+  assert.equal(trackHref("ts", "ko"), "/ko/typescript/core/");
   assert.equal(trackHref("rust"), "/rust/overview/");
+  assert.equal(trackHref("rust", "ko"), "/ko/rust/overview/");
   assert.equal(trackHref("protocol"), "/protocol/specification/");
+  assert.equal(trackHref("protocol", "ko"), "/ko/protocol/specification/");
 });
 
 test("trackAccentCss emits distinct ecosystem accents for TypeScript and Rust", () => {
