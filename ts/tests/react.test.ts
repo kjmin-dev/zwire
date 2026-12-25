@@ -1144,6 +1144,38 @@ async function testClientHooksWithDom(): Promise<void> {
           });
           book.upsert({ id: 4, side: 'buy', qty: 15 });
         });
+        const dtScope = createScope();
+        const dtContainer = win.document.createElement('div');
+        win.document.body.appendChild(dtContainer);
+        const dtRoot = createRoot(dtContainer as unknown as Element);
+        await act(async () => {
+          dtRoot.render(
+            createElement(
+              ScopeProvider,
+              { scope: dtScope },
+              createElement(DevtoolsPanel, { includeValues: true, editable: true }),
+            ),
+          );
+        });
+        const editableCount = atom(6, { scope: dtScope, label: 'ReactCount' });
+        editableCount.set(7);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        const shadow = (dtContainer.querySelector('.zwire-devtools') as unknown as HTMLElement)
+          .shadowRoot!;
+        const card = [...shadow.querySelectorAll<HTMLButtonElement>('.node')].find((n) =>
+          n.textContent?.includes('ReactCount'),
+        )!;
+        card.click();
+        const form = shadow.querySelector<HTMLFormElement>('aside form.editor')!;
+        const input = form.querySelector<HTMLInputElement>('input')!;
+        assert.strictEqual(input.value, '7');
+        input.value = '42';
+        form.dispatchEvent(new win.Event('submit', { cancelable: true }) as unknown as Event);
+        assert.strictEqual(editableCount.get(), 42);
+        await act(async () => dtRoot.unmount());
+        dtContainer.remove();
+        disposeScope(dtScope);
+
         assert.strictEqual(extContainer.querySelector('#ext-summary')?.textContent, '50:3:ready');
         assert.strictEqual(pushedCols.length, 1);
         assert.ok(dtRef !== undefined && dtRef.toMermaid().startsWith('graph LR'));

@@ -187,3 +187,14 @@ run = "pnpm --filter @zwire/deploy exec wrangler deploy --cwd ../../apps/docs"
 [tasks."deploy:preview"]
 description = "Deploy apps/preview/dist to Cloudflare Workers; build first with mise run preview:build"
 run = "pnpm --filter @zwire/deploy exec wrangler deploy --cwd ../../apps/preview"
+
+[tasks."deploy:sites"]
+description = "Build, verify, and deploy both zwire.studiocyf.app and preview.zwire.studiocyf.app locally via Wrangler"
+run = """
+DOCS_SITE=https://zwire.studiocyf.app PREVIEW_SITE=https://preview.zwire.studiocyf.app mise run check:site
+mise run build:ts
+DOCS_SITE=https://zwire.studiocyf.app mise run preview:build
+pnpm --filter @zwire/preview test
+mise run deploy:docs
+mise run deploy:preview
+"""

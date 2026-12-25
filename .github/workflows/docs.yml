@@ -18,6 +18,11 @@ name: Docs
 #   - All actions are pinned to full commit SHAs.
 on:
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy built artifact to Cloudflare Workers (set false for build-only dry run)
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths:
@@ -72,6 +77,7 @@ jobs:
   deploy:
     name: Deploy
     needs: build
+    if: github.event_name != 'workflow_dispatch' || inputs.deploy
     runs-on: ubuntu-latest
     environment: cloudflare
     env:

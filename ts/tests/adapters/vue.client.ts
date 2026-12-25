@@ -7,6 +7,7 @@ import {
   useCollectionTopK,
 } from '@zwire/vue/collections';
 import { HydrationBoundary, useHydrate, useSyncBridge } from '@zwire/vue/protocol';
+import { DevtoolsPanel } from '@zwire/vue/devtools';
 import { useResource, useSuspenseResource } from '@zwire/vue/resource';
 import { resource } from '@zwire/core/resource';
 import type { StatePatch, SyncAdapter } from '@zwire/core/protocol';
@@ -859,6 +860,34 @@ try {
       assert.strictEqual(failView.el.textContent, 'failed:down');
       failView.unmount();
       disposeScope(susScope);
+    }
+
+    // DevtoolsPanel: forwards includeValues and editable for inline primitive editing
+    {
+      const dtScope = createScope();
+      const dtView = mountInto({
+        render: () =>
+          h(ScopeProvider, { scope: dtScope }, () =>
+            h(DevtoolsPanel, { includeValues: true, editable: true }),
+          ),
+      });
+      await nextTick();
+      const editableCount = atom(4, { scope: dtScope, label: 'VueCount' });
+      editableCount.set(5);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      const shadow = dtView.el.querySelector('.zwire-devtools')!.shadowRoot!;
+      const card = [...shadow.querySelectorAll<HTMLButtonElement>('.node')].find((n) =>
+        n.textContent?.includes('VueCount'),
+      )!;
+      card.click();
+      const form = shadow.querySelector<HTMLFormElement>('aside form.editor')!;
+      const input = form.querySelector<HTMLInputElement>('input')!;
+      assert.strictEqual(input.value, '5');
+      input.value = '19';
+      form.dispatchEvent(new window.Event('submit', { cancelable: true }) as unknown as Event);
+      assert.strictEqual(editableCount.get(), 19);
+      dtView.unmount();
+      disposeScope(dtScope);
     }
   }
 

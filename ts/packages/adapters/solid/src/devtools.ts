@@ -72,6 +72,7 @@ export function DevtoolsPanel(props: DevtoolsPanelProps): HTMLDivElement {
   const panel = mountDevtools(host, scope, {
     maxEvents: props.maxEvents,
     includeValues: props.includeValues,
+    editable: props.editable,
   });
   onCleanup(() => {
     panel.dispose();

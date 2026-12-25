@@ -46,7 +46,13 @@ mise run preview:dev     # http://localhost:4173
 
 `apps/docs/wrangler.jsonc` and `apps/preview/wrangler.jsonc` serve each app's `dist/` directory as **Cloudflare Workers Static Assets**. Because no Worker script executes on requests, traffic does not count against the free plan's daily Worker request limit.
 
-To deploy locally after authenticating with `wrangler login`:
+To deploy locally after authenticating with `wrangler login`, run the unified task:
+
+```sh
+mise run deploy:sites
+```
+
+Or deploy each site individually:
 
 ```sh
 DOCS_SITE=https://zwire.studiocyf.app PREVIEW_SITE=https://preview.zwire.studiocyf.app mise run check:site
@@ -64,8 +70,12 @@ The GitHub Actions workflows `.github/workflows/docs.yml` and `.github/workflows
 3. Add repository variables:
    - `DOCS_SITE`: `https://zwire.studiocyf.app`
    - `PREVIEW_SITE`: `https://preview.zwire.studiocyf.app`
-4. Run the **Docs** and **Preview** workflows manually once via **Actions → Run workflow**.
-5. To deploy automatically on pushes to `main`, set repository variables `DOCS_DEPLOY` and `PREVIEW_DEPLOY` to `true`.
+4. Run the **Docs** and **Preview** workflows manually once via **Actions → Run workflow** (pass `-f deploy=false` with `gh workflow run` for a build-only rehearsal before secrets are configured).
+5. To deploy automatically on pushes to `main`, enable both repository variables:
+   ```sh
+   gh variable set DOCS_DEPLOY --body true
+   gh variable set PREVIEW_DEPLOY --body true
+   ```
 
 ### Minimal Cloudflare API token permissions
 

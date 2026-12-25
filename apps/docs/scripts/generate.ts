@@ -235,7 +235,7 @@ async function splitApiReference() {
       path: "ts-adapters",
       title: "TypeScript: UI Adapters",
       description:
-        "API reference for @zwire/react, @zwire/vue, @zwire/solid, and @zwire/svelte plus mirror /tx, /collections, /resource, and /protocol subpaths.",
+        "API reference for @zwire/react, @zwire/vue, @zwire/solid, and @zwire/svelte plus mirror /tx, /collections, /resource, /protocol, and /devtools subpaths.",
       take: ["7. UI Framework Adapter Packages"],
     },
     {
@@ -400,7 +400,7 @@ for (const [index, entry] of [
     path: "react",
     title: "@zwire/react",
     description:
-      "React 18/19 Compiler-safe hooks, concurrent-abort-safe SelectorStabilizer, and mirror /tx, /collections, /resource, /protocol subpaths.",
+      "React 18/19 Compiler-safe hooks, concurrent-abort-safe SelectorStabilizer, and mirror /tx, /collections, /resource, /protocol, and /devtools subpaths.",
   },
   {
     source: "ts/packages/adapters/vue/README.md",
@@ -601,7 +601,7 @@ await docPage("docs/BENCHMARKS.md", "architecture/benchmarks.md", {
 await docPage("docs/ADR-002-adapter-ergonomics.md", "architecture/adr-002.md", {
   title: "ADR-002: Adapter Ergonomics",
   description:
-    "Adapter dependency rule, mirror subpaths (/tx, /collections, /resource, /protocol), hook conventions, and per-flow APIs.",
+    "Adapter dependency rule, mirror subpaths (/tx, /collections, /resource, /protocol, /devtools), hook conventions, and per-flow APIs.",
   order: 3,
 });
 

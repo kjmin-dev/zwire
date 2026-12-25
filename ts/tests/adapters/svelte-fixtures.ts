@@ -263,6 +263,7 @@ export type FixtureName = keyof typeof COMPONENTS;
 
 export interface Fixtures {
   readonly components: Readonly<Record<FixtureName, Component<any>>>;
+  readonly devtoolsPanel: Component<any>;
   readonly box: <T>(initial: T) => Box<T>;
 }
 
@@ -306,13 +307,32 @@ export async function loadFixtures(generate: 'client' | 'server', dev: boolean):
     }
     await load('ScopeProvider', compiledProvider.js.code);
 
+    const devtoolsPanelSrc = fs
+      .readFileSync(
+        fileURLToPath(import.meta.resolve('@zwire/svelte/DevtoolsPanel.svelte')),
+        'utf8',
+      )
+      .replace('./devtools.js', `${ADAPTER_URL}/devtools`);
+    const compiledDevtoolsPanel = compile(devtoolsPanelSrc, {
+      generate,
+      dev,
+      filename: 'DevtoolsPanel.svelte',
+    });
+    if (compiledDevtoolsPanel.warnings.length > 0) {
+      throw new Error(
+        `DevtoolsPanel.svelte emitted Svelte compiler warnings: ${compiledDevtoolsPanel.warnings.map((w) => w.code).join(', ')}`,
+      );
+    }
+    const devtoolsPanel = (await load('DevtoolsPanel', compiledDevtoolsPanel.js.code))
+      .default as Component<any>;
+
     const components = {} as Record<FixtureName, Component<any>>;
     for (const name of Object.keys(COMPONENTS) as FixtureName[]) {
       const source = COMPONENTS[name].replaceAll('$ADAPTER', ADAPTER_URL);
       const { js } = compile(source, { generate, dev, filename: `${name}.svelte` });
       components[name] = (await load(name, js.code)).default as Component<any>;
     }
-    return { components, box: stateModule.box as Fixtures['box'] };
+    return { components, devtoolsPanel, box: stateModule.box as Fixtures['box'] };
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
   }
