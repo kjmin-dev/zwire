@@ -1,1 +1,0 @@
-- **WASM** — Deliver state and collection batches directly through `WireScope.setBatchSink` in `connectWasm`, preserving manual pulls and compatibility with older notification and polling peers.
