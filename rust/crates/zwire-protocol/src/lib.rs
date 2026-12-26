@@ -7,15 +7,20 @@
 
 extern crate alloc;
 
+mod authority;
+mod authority_state;
 mod collection;
 #[cfg(feature = "derive")]
 mod derive;
 mod external;
 mod frame;
 mod inspector;
+mod outbox;
 mod session;
 mod session_state;
 mod ssr;
+#[cfg(feature = "sync")]
+mod sync_authority;
 mod sync_bridge;
 #[cfg(feature = "sync")]
 mod sync_collection;
@@ -24,12 +29,21 @@ mod sync_session;
 #[cfg(feature = "sync")]
 mod threaded;
 mod wire;
+pub use authority::{
+    WireAuthority, WireAuthorityOptions, WirePeer, WireTransaction, create_wire_authority,
+};
+pub use authority_state::SharedFrame;
 #[cfg(feature = "sync")]
 pub use collection::SyncCollectionBridgeTarget;
 pub use collection::{
     CollectionBridgeTarget, CollectionPatch, CollectionPatchOp, CollectionSyncAdapter,
     CollectionSyncBridge, CollectionSyncBridgeOptions, CollectionWireDelta,
     coalesce_collection_deltas, create_collection_sync_bridge,
+};
+#[cfg(feature = "sync")]
+pub use sync_authority::{
+    SyncWireAuthority, SyncWireAuthorityOptions, SyncWirePeer, SyncWireTransaction,
+    create_sync_wire_authority,
 };
 #[cfg(feature = "sync")]
 pub use sync_collection::{

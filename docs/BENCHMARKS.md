@@ -113,7 +113,8 @@ Adapter subpaths (`@zwire/<fw>/tx`, `/collections`, `/resource`, `/protocol`) im
 | `@zwire/core/collections (export *)` | 34,939 | 11,471 | 13,887 | +6,993 | 7,000 delta |
 | `@zwire/core/protocol { hydratable, dehydrate, hydrate }` | 9,793 | 3,646 | 7,621 | +727 | 1,500 delta |
 | `@zwire/core/protocol { createSyncBridge }` | 15,200 | 5,696 | 9,696 | +2,802 | 3,500 delta |
-| `@zwire/core/protocol (export *)` | 42,533 | 14,221 | 17,643 | +10,749 | 10,900 delta |
+| `@zwire/core/protocol (export *)` | 47,297 | 15,836 | 19,222 | +12,328 | 12,400 delta |
+| `@zwire/core/protocol/authority` | 31,744 | 10,739 | 14,710 | +7,816 | 8,000 delta |
 | `@zwire/core/store { createObjectStore }` | 21,020 | 7,389 | 9,544 | +2,650 | 3,500 delta |
 | `@zwire/core/store { createDeepStore }` | 21,205 | 7,386 | 9,522 | +2,628 | 3,500 delta |
 | `@zwire/core/optics` | 19,582 | 6,916 | 9,346 | +2,452 | 2,500 delta |
@@ -133,14 +134,31 @@ Adapter subpaths (`@zwire/<fw>/tx`, `/collections`, `/resource`, `/protocol`) im
 | `@zwire/vue/resource` | 6,023 | 2,404 | 8,704 | +540 | 650 delta |
 | `@zwire/solid/resource` | 5,500 | 2,279 | 8,577 | +413 | 650 delta |
 | `@zwire/svelte/resource` | 5,973 | 2,451 | 8,767 | +603 | 650 delta |
-| `@zwire/react/protocol` | 33,986 | 11,758 | 18,386 | +743 | 1,200 delta |
-| `@zwire/vue/protocol` | 33,418 | 11,799 | 18,419 | +776 | 1,200 delta |
-| `@zwire/solid/protocol` | 33,580 | 11,710 | 18,295 | +652 | 1,200 delta |
-| `@zwire/svelte/protocol` | 40,125 | 13,839 | 18,283 | +640 | 1,200 delta |
+| `@zwire/react/protocol` | 39,119 | 13,470 | 20,142 | +920 | 1,200 delta |
+| `@zwire/vue/protocol` | 38,318 | 13,443 | 20,094 | +872 | 1,200 delta |
+| `@zwire/solid/protocol` | 38,480 | 13,342 | 19,976 | +754 | 1,200 delta |
+| `@zwire/svelte/protocol` | 45,327 | 15,557 | 20,055 | +833 | 1,200 delta |
 | `@zwire/react/devtools` | 35,893 | 13,321 | 15,985 | +270 | 700 delta |
 | `@zwire/vue/devtools` | 36,039 | 13,429 | 16,106 | +391 | 700 delta |
 | `@zwire/solid/devtools` | 35,795 | 13,301 | 15,972 | +257 | 700 delta |
 | `@zwire/svelte/devtools` | 38,164 | 14,162 | 16,035 | +320 | 700 delta |
+
+The budget of `@zwire/core/protocol (export *)` rose from 10,900 B to 12,400 B with the exactly-once retries of wire sessions (keeping unanswered writes, showing them on top of older commits, and rebasing the lost ones). Only `createWireSession` contains them; the hydration and `createSyncBridge` bundles did not grow. The authority is an entry point of its own, because browsers do not need it.
+
+### Server fan-out (`createWireAuthority`)
+
+Run `node ./bench/wire_fanout_bench.ts` from `ts/`. It compares an authority with one server session per client on a shared `ReplayLog`. CPU time of the process per commit, best of 9 rounds, every frame encoded, Node 26.14.0 on an 8-core Apple Silicon machine under other load:
+
+| Clients | Server | Log entries per commit | Frames per commit | CPU per commit |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | session per client | 1 | 1 | 3.81 µs |
+| 1 | `createWireAuthority` | 1 | 1 | 3.99 µs |
+| 50 | session per client | 50 | 50 | 242 µs |
+| 50 | `createWireAuthority` | 1 | 50 | 3.87 µs |
+| 1,000 | session per client | 1,000 | 1,000 | 6,640 µs |
+| 1,000 | `createWireAuthority` | 1 | 1,000 | 22.5 µs |
+
+The remaining growth is one call of the transport per client. A session per client also needs a shared log to be numbered consistently, which it is not here: each client sees gaps and asks for a replay, which the table does not include. In Rust the same comparison gives 181 µs against 2.8 µs for 50 clients of a `SyncScope`, and 3,739 µs against 15.0 µs for 1,000.
 
 ---
 

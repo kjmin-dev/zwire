@@ -80,6 +80,10 @@ export interface WireSessionControl {
   readonly lastAppliedSeq: Readonly<Ref<WireSeq>>;
   readonly lastRttMs: number | undefined;
   readonly pendingCount: number;
+  /** Sent transactions without an answer yet. Not reactive on its own. */
+  readonly unansweredCount: number;
+  /** Sends all of them again. After a reconnect this happens by itself. */
+  resend(): void;
   handshake(afterSeq?: WireSeq): void;
   resume(afterSeq?: WireSeq): void;
   ping(): void;
@@ -305,6 +309,12 @@ export function useWireSession(
     },
     get pendingCount(): number {
       return active?.pendingCount ?? 0;
+    },
+    get unansweredCount(): number {
+      return active?.unansweredCount ?? 0;
+    },
+    resend(): void {
+      active?.resend();
     },
     handshake(afterSeq?: WireSeq): void {
       active?.handshake(afterSeq);

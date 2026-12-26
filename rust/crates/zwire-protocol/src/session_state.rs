@@ -5,10 +5,12 @@ use alloc::borrow::{Cow, ToOwned};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::collection::CollectionPatch;
-use crate::frame::{WireCapability, WireFrame};
+use crate::collection::{CollectionPatch, CollectionPatchOp};
+use crate::frame::{WireCapability, WireFrame, negotiate_capabilities};
+use crate::outbox::{Outbox, Released, Row, Sent};
 use crate::session::{ReplayLog, ReplayResult, WireSessionState};
 use crate::sync_bridge::{MAX_SENT_TX_IDS, PatchOp, PatchOrigin, PendingLocalPatch, StatePatch};
 use crate::wire::WireValue;
@@ -34,8 +36,6 @@ struct NewerValues {
 struct InFlight<S: ?Sized> {
     order: u64,
     settlement: Option<Box<S>>,
-    /// Confirmed as sent by a plain ack; emptied once the sequenced broadcast has been applied.
-    patches: Vec<StatePatch>,
     keys: BTreeSet<String>,
     newer: BTreeMap<String, NewerValues>,
     /// Settled at this LSN, whose own frame may still arrive.
@@ -47,8 +47,10 @@ struct InFlight<S: ?Sized> {
 /// What to write for one inbound `patch`, `ack`, or `nack`.
 pub(crate) struct Delivery<'a, S: ?Sized> {
     pub(crate) patches: Vec<Cow<'a, StatePatch>>,
-    pub(crate) collections: Vec<&'a CollectionPatch>,
+    pub(crate) collections: Vec<Cow<'a, CollectionPatch>>,
     pub(crate) settlement: Option<Box<S>>,
+    /// Plain writes that are settled by it, and whether they were refused.
+    pub(crate) plain: Option<(Arc<Sent>, bool)>,
     /// Send order of the transaction being settled.
     order: Option<u64>,
     /// Transaction ids to remember as received.
@@ -92,6 +94,12 @@ pub(crate) struct SessionState<S: ?Sized> {
     /// The peer's log is not the one we followed: no sequenced frame applies before a snapshot.
     awaiting_snapshot: bool,
     in_flight: BTreeMap<String, InFlight<S>>,
+    outbox: Outbox,
+    offers_retry: bool,
+    /// Whether the peer confirms plain writes, once it is known.
+    confirms: Option<bool>,
+    /// What was sent before the last handshake waits for the stream to catch up.
+    resend_due: bool,
     next_order: u64,
     sent_tx_ids: VecDeque<String>,
     received_tx_ids: VecDeque<String>,
@@ -147,11 +155,13 @@ pub(crate) fn unsent<'p>(
     out
 }
 
-/// Leaves out of `patches` what is unsent, or `newer` according to `is_newer`.
+/// Leaves out of `patches` what is unsent, unanswered plain writes in `held`, or `newer` according
+/// to `is_newer`.
 fn under_newer<'a>(
     newer: Option<&BTreeMap<String, NewerValues>>,
     patches: impl IntoIterator<Item = Cow<'a, StatePatch>>,
     unsent: &BTreeMap<String, Unsent>,
+    held: Option<&Outbox>,
     is_newer: impl Fn(&NewerMark) -> bool,
 ) -> Vec<Cow<'a, StatePatch>> {
     let mut out = Vec::new();
@@ -166,6 +176,16 @@ fn under_newer<'a>(
             .filter(|(_, mark)| is_newer(mark))
             .map(|(f, mark)| (f, mark.value.as_ref()))
             .collect();
+        let key = patch.key.clone();
+        let mut hidden = false;
+        for sent in held.into_iter().flat_map(|held| held.over(&key)) {
+            hidden |= sent.op != PatchOp::Fields;
+            over.extend(sent.fields.iter().map(|(f, v)| (f, Some(v))));
+            over.extend(sent.deletes.iter().map(|f| (f, None)));
+        }
+        if hidden {
+            continue;
+        }
         match unsent.get(&patch.key) {
             Some(Unsent::Whole) => continue,
             Some(Unsent::Fields(fields)) => {
@@ -198,8 +218,36 @@ fn under_newer<'a>(
     out
 }
 
+/// Leaves out inbound changes of rows that unanswered plain writes changed.
+fn rows_under<'a>(
+    held: &Outbox,
+    rows: impl IntoIterator<Item = (&'a CollectionPatch, Option<&'a String>)>,
+) -> Vec<Cow<'a, CollectionPatch>> {
+    let mut out = Vec::new();
+    for (patch, id) in rows {
+        if held.hides_row(&patch.collection, id) {
+            continue;
+        }
+        out.push(Cow::Borrowed(patch));
+        if patch.op == CollectionPatchOp::Clear {
+            let kept = held.held_rows(&patch.collection);
+            out.extend(kept.into_iter().map(Cow::Owned));
+        }
+    }
+    out
+}
+
+/// Pairs inbound row changes with their ids, which are only known if some rows are held.
+fn with_ids<'a>(
+    rows: &'a [CollectionPatch],
+    ids: &'a [Option<String>],
+) -> impl Iterator<Item = (&'a CollectionPatch, Option<&'a String>)> {
+    let ids = ids.iter().map(Option::as_ref);
+    rows.iter().zip(ids.chain(core::iter::repeat(None)))
+}
+
 impl<S: ?Sized> SessionState<S> {
-    pub(crate) const fn new(initial_seq: u64, log_id: Option<String>) -> Self {
+    pub(crate) fn new(initial_seq: u64, log_id: Option<String>, offers_retry: bool) -> Self {
         Self {
             state: WireSessionState::Idle,
             negotiated: Vec::new(),
@@ -212,6 +260,10 @@ impl<S: ?Sized> SessionState<S> {
             head_seq: None,
             awaiting_snapshot: false,
             in_flight: BTreeMap::new(),
+            outbox: Outbox::default(),
+            offers_retry,
+            confirms: None,
+            resend_due: false,
             next_order: 0,
             sent_tx_ids: VecDeque::new(),
             received_tx_ids: VecDeque::new(),
@@ -228,6 +280,7 @@ impl<S: ?Sized> SessionState<S> {
     pub(crate) fn close(&mut self) -> impl Sized + use<S> {
         self.state = WireSessionState::Closed;
         self.gap_buffer.clear();
+        self.outbox.clear();
         core::mem::take(&mut self.in_flight)
     }
 
@@ -244,11 +297,15 @@ impl<S: ?Sized> SessionState<S> {
     /// Starts a handshake and returns the `hello`'s `afterSeq` and `sessionId`.
     pub(crate) fn begin_handshake(
         &mut self,
-        after_seq: Option<u64>,
+        mut after_seq: Option<u64>,
     ) -> (Option<u64>, Option<String>) {
         self.state = WireSessionState::Handshaking;
         // A request made on the previous connection may never be answered.
         self.resume_requested_for = None;
+        if self.outbox.begin_handshake() {
+            self.awaiting_snapshot = true;
+            after_seq = None;
+        }
         self.hello_seq = after_seq.unwrap_or_else(|| self.resume_point());
         // Only a client that never followed a log has nothing to resume from.
         let resumes = after_seq.is_some() || self.hello_seq > 0 || self.head_seq.is_some();
@@ -279,6 +336,8 @@ impl<S: ?Sized> SessionState<S> {
         session_id: Option<&str>,
         resumed: Option<bool>,
     ) -> Option<WireFrame> {
+        self.resend_due = negotiated.contains(&WireCapability::Retry);
+        self.set_confirms(self.resend_due);
         self.negotiated = negotiated;
         self.head_seq = Some(seq);
         let known = self.log_id.as_deref().filter(|id| is_log(id));
@@ -305,6 +364,83 @@ impl<S: ?Sized> SessionState<S> {
         None
     }
 
+    fn set_confirms(&mut self, confirms: bool) {
+        self.confirms = Some(confirms);
+        if !confirms {
+            self.outbox.drop_plain();
+        }
+    }
+
+    #[cfg(feature = "sync")]
+    /// Prepares for threads that write while another one applies a frame.
+    pub(crate) const fn shared(mut self) -> Self {
+        self.outbox.is_shared = true;
+        self
+    }
+
+    /// Notices a peer that does not confirm plain writes. An authority introduces itself before it
+    /// sends anything but answers.
+    pub(crate) fn hear(&mut self, frame: &WireFrame) {
+        use WireFrame::{Ack, Nack, Welcome};
+        if self.confirms.is_none() && !matches!(frame, Welcome { .. } | Ack { .. } | Nack { .. }) {
+            self.set_confirms(false);
+        }
+    }
+
+    /// Whether to keep plain writes until they are confirmed. Assumed while the peer may still
+    /// introduce itself.
+    fn retries(&self) -> bool {
+        self.confirms
+            .unwrap_or(self.offers_retry && self.state == WireSessionState::Handshaking)
+    }
+
+    /// Whether the ids of inbound rows matter.
+    pub(crate) fn holds_rows(&self) -> bool {
+        self.outbox.holds_rows()
+    }
+
+    pub(crate) fn unanswered_count(&self) -> usize {
+        self.outbox.len()
+    }
+
+    /// What was sent before the last handshake, once the stream has caught up with the head that the
+    /// peer announced.
+    pub(crate) fn due_resends(&mut self) -> Vec<WireFrame> {
+        if self.resend_due
+            && self.state == WireSessionState::Ready
+            && self
+                .head_seq
+                .is_none_or(|head| self.last_applied_seq >= head)
+        {
+            self.resend(false)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Frames of unanswered transactions to send again.
+    pub(crate) fn resend(&mut self, all: bool) -> Vec<WireFrame> {
+        self.resend_due = false;
+        // The broadcast was the commit, and the answer that would have followed is lost.
+        let completed = &mut self.completed_tx_ids;
+        self.in_flight.retain(|tx_id, tx| {
+            if tx.broadcast {
+                remember(completed, tx_id);
+            }
+            !tx.broadcast
+        });
+        let again = self.outbox.resend(all).into_iter();
+        again
+            .map(|(tx_id, sent, plain)| WireFrame::Patch {
+                tx_id,
+                seq: None,
+                patches: sent.patches.clone(),
+                collections: sent.rows.iter().map(|row| row.patch.clone()).collect(),
+                requires_ack: (!plain).then_some(true),
+            })
+            .collect()
+    }
+
     /// Drops everything keyed by the numbering of a log that is no longer followed.
     fn forget_log(&mut self) {
         self.acked_seq = None;
@@ -325,6 +461,39 @@ impl<S: ?Sized> SessionState<S> {
         self.awaiting_snapshot = false;
         self.resume_requested_for = None;
         self.state = WireSessionState::Ready;
+    }
+
+    /// The state of a snapshot at `seq` below the unsent and unanswered plain writes.
+    pub(crate) fn plan_snapshot(
+        &mut self,
+        seq: u64,
+        state: &BTreeMap<String, WireValue>,
+        unsent: &BTreeMap<String, Unsent>,
+    ) -> BTreeMap<String, WireValue> {
+        self.outbox.release_until(seq);
+        let mut out = state.clone();
+        if unsent.is_empty() && !self.outbox.holds_keys() {
+            return out;
+        }
+        let keys = self.outbox.held_keys().chain(unsent.keys());
+        for key in keys {
+            let Some(value) = state.get(key) else {
+                continue;
+            };
+            let patch = StatePatch::set(&**key, value.clone(), PatchOrigin::Remote, "");
+            let held = Some(&self.outbox);
+            let kept = under_newer(None, [Cow::Owned(patch)], unsent, held, |_| false);
+            match kept.into_iter().next() {
+                Some(patch) => out.insert(key.clone(), patch.into_owned().value),
+                None => out.remove(key),
+            };
+        }
+        out
+    }
+
+    /// Rows of unanswered plain writes to put back into a collection that was replaced.
+    pub(crate) fn held_rows(&self, collection: &str) -> Vec<CollectionPatch> {
+        self.outbox.held_rows(collection)
     }
 
     /// Records an applied snapshot of `keys` at `seq`.
@@ -403,11 +572,41 @@ impl<S: ?Sized> SessionState<S> {
         next
     }
 
-    /// Registers an outbound transaction of plain local writes.
-    pub(crate) fn sent_local(&mut self, tx_id: &str, patches: &[StatePatch]) {
+    #[cfg(feature = "sync")]
+    pub(crate) fn begin_writing(&mut self) {
+        self.outbox.begin_writing();
+    }
+
+    #[cfg(feature = "sync")]
+    pub(crate) fn end_writing(&mut self) {
+        self.outbox.end_writing();
+    }
+
+    #[cfg(feature = "sync")]
+    pub(crate) const fn written(&self) -> u64 {
+        self.outbox.written()
+    }
+
+    #[cfg(feature = "sync")]
+    /// Same as [`Self::sent_local`] for contents that were read when `written` was the count of
+    /// inbound writes.
+    pub(crate) fn sent_since(&mut self, tx_id: &str, sent: Sent, answerable: bool, written: u64) {
+        let before = self.outbox.len();
+        self.sent_local(tx_id, sent, answerable);
+        if self.outbox.written() != written && self.outbox.len() > before {
+            self.outbox.contend_last();
+        }
+    }
+
+    /// Registers an outbound transaction of plain local writes, which a log of our own numbers
+    /// unless `answerable`.
+    pub(crate) fn sent_local(&mut self, tx_id: &str, sent: Sent, answerable: bool) {
         remember(&mut self.sent_tx_ids, tx_id);
         let seq = self.last_applied_seq;
-        self.supersede(patches, seq, true, None);
+        self.supersede(&sent.patches, seq, true, None);
+        if answerable && self.retries() {
+            self.outbox.push(tx_id, sent, true);
+        }
     }
 
     /// Records the LSN a local replay log gave to an outbound batch.
@@ -424,8 +623,11 @@ impl<S: ?Sized> SessionState<S> {
         patches: Vec<StatePatch>,
         settlement: Box<S>,
     ) -> Option<impl Sized + use<S>> {
+        let keys = patches.iter().map(|p| p.key.clone()).collect();
         if !patches.is_empty() {
             remember(&mut self.sent_tx_ids, &tx_id);
+            let rows = Vec::new();
+            self.outbox.push(&tx_id, Sent { patches, rows }, false);
         }
         self.next_order += 1;
         self.in_flight.insert(
@@ -433,8 +635,7 @@ impl<S: ?Sized> SessionState<S> {
             InFlight {
                 order: self.next_order,
                 settlement: Some(settlement),
-                keys: patches.iter().map(|p| p.key.clone()).collect(),
-                patches,
+                keys,
                 newer: BTreeMap::new(),
                 settled_at: None,
                 broadcast: false,
@@ -508,11 +709,16 @@ impl<S: ?Sized> SessionState<S> {
         seq: Option<u64>,
         patches: &'a [StatePatch],
         collections: &'a [CollectionPatch],
+        ids: &'a [Option<String>],
         unsent: &BTreeMap<String, Unsent>,
     ) -> Delivery<'a, S> {
+        let plain = seq
+            .and_then(|_| self.outbox.release(tx_id, true))
+            .filter(|released| released.plain);
         // The LSN already identifies a sequenced frame, and a restarted peer may repeat its ids.
         // Only what an ack or nack delivered ahead of the broadcast is a replay.
         if seq.is_some()
+            && plain.is_none()
             && !self.in_flight.contains_key(tx_id)
             && contains(&self.sent_tx_ids, tx_id)
         {
@@ -528,7 +734,7 @@ impl<S: ?Sized> SessionState<S> {
         } else {
             None
         };
-        let commits = entry.is_some();
+        let commits = entry.is_some() || plain.is_some();
         let fresh = |id: &str| !contains(seen, id) && (commits || !contains(&self.sent_tx_ids, id));
         let accepted: BTreeSet<&str> = patches
             .iter()
@@ -541,17 +747,27 @@ impl<S: ?Sized> SessionState<S> {
             .filter(|p| accepted.contains(&*p.tx_id))
             .map(Cow::Borrowed);
         Delivery {
-            patches: under_newer(entry.as_ref().map(|tx| &tx.newer), state, unsent, |mark| {
-                mark.local
-            }),
-            collections: collections
-                .iter()
-                .filter(|c| accepted.contains(&*c.tx_id))
-                .collect(),
+            patches: under_newer(
+                entry.as_ref().map(|tx| &tx.newer),
+                state,
+                unsent,
+                Some(&self.outbox),
+                |mark| mark.local,
+            ),
+            collections: rows_under(
+                &self.outbox,
+                with_ids(collections, ids).filter(|(c, _)| accepted.contains(&*c.tx_id)),
+            ),
             settlement: entry.as_mut().and_then(|tx| tx.settlement.take()),
+            plain: plain.map(|released| (released.sent, false)),
             order: entry.map(|tx| tx.order),
             accepted,
         }
+    }
+
+    /// Lets a `patch` whose writes failed come again, which is not an echo then.
+    pub(crate) fn abandon_patch(&mut self, tx_id: &str) {
+        self.sent_tx_ids.retain(|id| id != tx_id);
     }
 
     /// Records a `patch` whose writes succeeded.
@@ -562,7 +778,6 @@ impl<S: ?Sized> SessionState<S> {
         if plan.order.is_some()
             && let Some(tx) = self.in_flight.get_mut(tx_id)
         {
-            tx.patches.clear();
             tx.broadcast = true;
             self.complete_unanswered();
         }
@@ -587,8 +802,8 @@ impl<S: ?Sized> SessionState<S> {
 
     /// Whether the stream has already brought what an answer brings, and maybe newer values since.
     /// It has not for an echo, for a rejected transaction, or while the frame at `seq` is missing.
-    fn is_late(&self, confirms: bool, tx_id: &str, seq: Option<u64>) -> bool {
-        if self.in_flight.contains_key(tx_id) {
+    fn is_late(&self, confirms: bool, tx_id: &str, seq: Option<u64>, plain: bool) -> bool {
+        if plain || self.in_flight.contains_key(tx_id) {
             return false;
         }
         let completed = || contains(&self.completed_tx_ids, tx_id);
@@ -606,8 +821,18 @@ impl<S: ?Sized> SessionState<S> {
         seq.is_some_and(|s| self.awaiting_snapshot || s > self.last_applied_seq.saturating_add(1))
     }
 
+    /// Whether an `ack` of plain writes overtook frames that are still missing. Its own frame brings
+    /// the outcome then, on top of the older ones.
+    pub(crate) fn defers_answer(&mut self, confirms: bool, tx_id: &str, seq: Option<u64>) -> bool {
+        confirms && self.is_ahead(seq) && seq.is_some_and(|seq| self.outbox.commits_at(tx_id, seq))
+    }
+
     /// Plans an `ack` (`confirms`) or `nack`: what the client sent, unless something newer
     /// arrived, then the authoritative payload.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the fields of the answer frames"
+    )]
     pub(crate) fn plan_answer<'a>(
         &mut self,
         confirms: bool,
@@ -615,9 +840,12 @@ impl<S: ?Sized> SessionState<S> {
         seq: Option<u64>,
         patches: &'a [StatePatch],
         collections: &'a [CollectionPatch],
+        ids: &'a [Option<String>],
         unsent: &BTreeMap<String, Unsent>,
     ) -> Delivery<'a, S> {
-        let (patches, collections) = if self.is_late(confirms, tx_id, seq) {
+        let released = self.outbox.release(tx_id, confirms);
+        let plain = released.as_ref().filter(|released| released.plain);
+        let (patches, collections) = if self.is_late(confirms, tx_id, seq, plain.is_some()) {
             (&[][..], &[][..])
         } else {
             (patches, collections)
@@ -632,30 +860,74 @@ impl<S: ?Sized> SessionState<S> {
             .iter()
             .filter(|p| accepted.contains(&*p.tx_id))
             .map(Cow::Borrowed);
+        let rows = with_ids(collections, ids).filter(|(c, _)| accepted.contains(&*c.tx_id));
         let mut entry = self.in_flight.get_mut(tx_id);
         let newer = entry.as_ref().map(|tx| &tx.newer);
-        let as_sent = entry
-            .iter()
-            .filter(|_| confirms)
-            .flat_map(|tx| &tx.patches)
-            .filter(|sent| {
-                !patches
-                    .iter()
-                    .any(|p| p.key == sent.key && p.op != PatchOp::Fields)
-            })
-            .map(|p| Cow::Owned(p.clone()));
-        let mut out = under_newer(newer, as_sent, unsent, |mark| {
-            mark.local || seq.map_or(!mark.early, |s| mark.seq >= s)
-        });
-        out.extend(under_newer(newer, payload, unsent, |mark| mark.local));
+        let is_local = |mark: &NewerMark| mark.local;
+        let held = Some(&self.outbox);
+        let unnamed = |sent: &&StatePatch| {
+            !patches
+                .iter()
+                .any(|p| p.key == sent.key && p.op != PatchOp::Fields)
+        };
+        let mut out = Vec::new();
+        let mut out_rows = Vec::new();
+        match &released {
+            // Refused, so what it hid shows again, with the other unanswered writes on top.
+            Some(Released { plain: true, .. }) if !confirms => {
+                let undone = payload.map(|p| Cow::Owned(self.outbox.under_held(&p)));
+                out = under_newer(None, undone, unsent, None, is_local);
+                let mut names = BTreeSet::new();
+                for (row, _) in rows {
+                    names.insert(&*row.collection);
+                    out_rows.push(Cow::Borrowed(row));
+                }
+                for name in names {
+                    let kept = self.outbox.held_rows(name);
+                    out_rows.extend(kept.into_iter().map(Cow::Owned));
+                }
+            }
+            released => {
+                if let Some(Released {
+                    sent,
+                    plain,
+                    overtaken,
+                }) = released
+                    && confirms
+                {
+                    if !plain {
+                        let as_sent = sent.patches.iter().filter(unnamed).cloned();
+                        out = under_newer(newer, as_sent.map(Cow::Owned), unsent, held, |mark| {
+                            mark.local || seq.map_or(!mark.early, |s| mark.seq >= s)
+                        });
+                    } else if *overtaken || self.outbox.is_shared {
+                        // A later write was committed first, and this one has replaced it.
+                        if *overtaken {
+                            let as_sent = sent.patches.iter().filter(unnamed).cloned();
+                            let as_sent = as_sent.map(Cow::Owned);
+                            out = under_newer(None, as_sent, unsent, held, is_local);
+                        }
+                        // Rows are sent as they were written, so inbound ones that another thread
+                        // wrote before that can be in their place.
+                        for Row { id, patch } in &sent.rows {
+                            let kept = rows_under(&self.outbox, [(patch, id.as_ref())]);
+                            let kept = kept.into_iter().map(|row| Cow::Owned(row.into_owned()));
+                            out_rows.extend(kept);
+                        }
+                    }
+                }
+                out.extend(under_newer(newer, payload, unsent, held, is_local));
+                out_rows.extend(rows_under(&self.outbox, rows));
+            }
+        }
         Delivery {
             patches: out,
-            collections: collections
-                .iter()
-                .filter(|c| accepted.contains(&*c.tx_id))
-                .collect(),
+            collections: out_rows,
             settlement: entry.as_mut().and_then(|tx| tx.settlement.take()),
             order: entry.map(|tx| tx.order),
+            plain: released
+                .filter(|released| released.plain)
+                .map(|released| (released.sent, !confirms)),
             accepted,
         }
     }
@@ -671,6 +943,10 @@ impl<S: ?Sized> SessionState<S> {
     pub(crate) fn commit_answer(&mut self, tx_id: &str, seq: Option<u64>, plan: &Delivery<'_, S>) {
         let at = seq.unwrap_or(self.last_applied_seq);
         self.supersede(plan.patches.iter().map(|p| &**p), at, false, plan.order);
+        if let Some((sent, false)) = &plan.plain {
+            // Transactions committed after these writes replace them now, and older ones do not.
+            self.supersede(&sent.patches, at, false, None);
+        }
         match seq {
             Some(s) if self.awaiting_snapshot || s > self.last_applied_seq => {
                 // The frame at `s`, if there is one, still brings whatever else was committed there.
@@ -693,6 +969,31 @@ impl<S: ?Sized> SessionState<S> {
             }
         }
     }
+}
+
+/// Whether default transaction ids differ between runs of the program.
+const HAS_RANDOM_IDS: bool = cfg!(all(
+    feature = "std",
+    not(all(target_family = "wasm", target_os = "unknown"))
+));
+
+/// Capabilities of a session. An authority takes known transaction ids for repeats, so they must
+/// not start over: `named` tells whether the application makes them.
+pub(crate) fn own_capabilities(mut ours: Vec<WireCapability>, named: bool) -> Vec<WireCapability> {
+    if !named && !HAS_RANDOM_IDS {
+        ours.retain(|c| *c != WireCapability::Retry);
+    }
+    ours
+}
+
+/// Capabilities to answer a `hello` with. A session does not remember what it has decided.
+pub(crate) fn answer_capabilities(
+    ours: &[WireCapability],
+    theirs: &[WireCapability],
+) -> Vec<WireCapability> {
+    let mut common = negotiate_capabilities(ours, theirs);
+    common.retain(|c| *c != WireCapability::Retry);
+    common
 }
 
 /// Tells a `sessionId` that names a log from the label older peers give to a connection.
@@ -778,12 +1079,12 @@ mod tests {
     #[test]
     fn answers_release_their_transactions_without_a_broadcast() {
         let none = BTreeMap::new();
-        let mut state = SessionState::<()>::new(0, None);
+        let mut state = SessionState::<()>::new(0, None, false);
         for seq in 1..=50 {
             let tx_id = format!("cli:{seq}");
             let sent = StatePatch::set("x", WireValue::Int(1), PatchOrigin::Local, &*tx_id);
             drop(state.track(tx_id.clone(), vec![sent], Box::new(())));
-            let plan = state.plan_answer(true, &tx_id, Some(seq), &[], &[], &none);
+            let plan = state.plan_answer(true, &tx_id, Some(seq), &[], &[], &[], &none);
             state.commit_answer(&tx_id, Some(seq), &plan);
             assert_eq!(state.last_applied_seq, seq);
             assert!(
@@ -802,7 +1103,7 @@ mod tests {
     #[test]
     fn transactions_whose_answer_is_lost_after_the_broadcast_are_bounded() {
         let none = BTreeMap::new();
-        let mut state = SessionState::<()>::new(0, None);
+        let mut state = SessionState::<()>::new(0, None, false);
         let open = StatePatch::set("y", WireValue::Int(1), PatchOrigin::Local, "open");
         drop(state.track("open".to_owned(), vec![open], Box::new(())));
         for seq in 1..=200 {
@@ -814,7 +1115,7 @@ mod tests {
                 &*tx_id,
             )];
             drop(state.track(tx_id.clone(), sent.to_vec(), Box::new(())));
-            let plan = state.plan_patch(&tx_id, Some(seq), &sent, &[], &none);
+            let plan = state.plan_patch(&tx_id, Some(seq), &sent, &[], &[], &none);
             assert!(plan.settlement.is_some());
             state.commit_patch(&tx_id, Some(seq), &plan);
         }
@@ -833,12 +1134,12 @@ mod tests {
     /// Confirms `count` transactions on `x` by their broadcasts at LSN 1, 2, ...
     fn confirmed_by_broadcast(count: u64) -> SessionState<()> {
         let none = BTreeMap::new();
-        let mut state = SessionState::<()>::new(0, None);
+        let mut state = SessionState::<()>::new(0, None, false);
         for seq in 1..=count {
             let tx_id = format!("cli:{seq}");
             let sent = [x_patch(&tx_id)];
             drop(state.track(tx_id.clone(), sent.to_vec(), Box::new(())));
-            let plan = state.plan_patch(&tx_id, Some(seq), &sent, &[], &none);
+            let plan = state.plan_patch(&tx_id, Some(seq), &sent, &[], &[], &none);
             state.commit_patch(&tx_id, Some(seq), &plan);
         }
         state
@@ -857,7 +1158,7 @@ mod tests {
             "srv:answer",
         )];
         let none = BTreeMap::new();
-        let plan = state.plan_answer(ack, tx_id, seq, &patches, &rows, &none);
+        let plan = state.plan_answer(ack, tx_id, seq, &patches, &rows, &[], &none);
         assert_eq!(plan.patches.is_empty(), plan.collections.is_empty());
         !plan.is_empty()
     }
@@ -892,19 +1193,21 @@ mod tests {
         assert!(applies(&mut state, false, "other", Some(1)));
 
         // Only an answer has accounted for LSN 4, until its frame arrives.
-        let plan = state.plan_answer(true, "other", Some(4), &[], &[], &none);
+        let plan = state.plan_answer(true, "other", Some(4), &[], &[], &[], &none);
         state.commit_answer("other", Some(4), &plan);
         assert!(applies(&mut state, true, "another", Some(4)));
         assert!(matches!(state.place(4), Position::Next));
         let frame = [x_patch("srv:4")];
-        let plan = state.plan_patch("srv:4", Some(4), &frame, &[], &none);
+        let plan = state.plan_patch("srv:4", Some(4), &frame, &[], &[], &none);
         state.commit_patch("srv:4", Some(4), &plan);
         assert!(!applies(&mut state, true, "another", Some(4)));
 
         // The broadcast of a plain write is an echo, so what the server changed is in the ack.
         let sent = [x_patch("cli:plain")];
-        state.sent_local("cli:plain", &sent);
-        let plan = state.plan_patch("cli:plain", Some(5), &sent, &[], &none);
+        let patches = sent.to_vec();
+        let rows = Vec::new();
+        state.sent_local("cli:plain", Sent { patches, rows }, true);
+        let plan = state.plan_patch("cli:plain", Some(5), &sent, &[], &[], &none);
         assert!(plan.is_empty());
         state.commit_patch("cli:plain", Some(5), &plan);
         assert!(applies(&mut state, true, "cli:plain", Some(5)));

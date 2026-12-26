@@ -8,6 +8,7 @@
       "solid-js": ["../../ts/node_modules/solid-js/types/index.d.ts"],
       "@solidjs/web": ["../../ts/node_modules/@solidjs/web/types/index.d.ts"],
       "@zwire/core": ["../../ts/packages/core/dist/index.d.ts"],
+      "@zwire/core/protocol/authority": ["../../ts/packages/core/dist/protocol/authority.d.ts"],
       "@zwire/core/protocol/transports": [
         "../../ts/packages/core/dist/protocol/transports/index.d.ts"
       ],

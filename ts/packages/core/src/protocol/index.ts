@@ -81,14 +81,14 @@ export {
   type WireSeq,
 } from './frame.ts';
 
+export { ReplayLog, type ReplaySinceResult } from './replay.ts';
+
 export {
-  ReplayLog,
   createWireSession,
   type AckOptions,
   type BindOptimisticOptions,
   type NackOptions,
   type OptimisticLayerLike,
-  type ReplaySinceResult,
   type SendErrorOptions,
   type SendOptimisticResult,
   type WireFrameAdapter,

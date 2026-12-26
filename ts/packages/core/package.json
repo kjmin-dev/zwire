@@ -50,6 +50,10 @@
       "types": "./dist/protocol/index.d.ts",
       "default": "./dist/protocol/index.js"
     },
+    "./protocol/authority": {
+      "types": "./dist/protocol/authority.d.ts",
+      "default": "./dist/protocol/authority.js"
+    },
     "./protocol/transports": {
       "types": "./dist/protocol/transports/index.d.ts",
       "default": "./dist/protocol/transports/index.js"

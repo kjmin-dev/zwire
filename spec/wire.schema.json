@@ -365,6 +365,7 @@
         "invalidStatePatches",
         "invalidWireFrames",
         "wireSessionCases",
+        "wireAuthorityCases",
         "errorRecoveryDiamond",
         "differentialFuzz"
       ],
@@ -607,6 +608,7 @@
               "role": { "enum": ["client", "server"] },
               "initial": { "$ref": "#/$defs/HydratedState" },
               "sessionId": { "type": "string", "minLength": 1 },
+              "capabilities": { "type": "array", "items": { "type": "string", "minLength": 1 } },
               "fieldDeltas": { "type": "boolean" },
               "replayLog": { "type": "integer", "minimum": 1 },
               "steps": {
@@ -653,6 +655,59 @@
                         "seq": { "type": "integer", "minimum": 0 },
                         "status": { "enum": ["ready", "resuming"] },
                         "sent": { "type": "array", "items": { "$ref": "#/$defs/WireFrame" } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "wireAuthorityCases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "initial", "steps"],
+            "properties": {
+              "name": { "type": "string" },
+              "initial": { "$ref": "#/$defs/HydratedState" },
+              "replaySize": { "type": "integer", "minimum": 1 },
+              "reject": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
+              "commit": { "type": "object", "additionalProperties": { "$ref": "#/$defs/HydratedState" } },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "minProperties": 1,
+                  "maxProperties": 1,
+                  "properties": {
+                    "write": {
+                      "type": "object", "required": ["key", "value"], "additionalProperties": false,
+                      "properties": { "key": { "type": "string" }, "value": { "$ref": "#/$defs/WireValue" } }
+                    },
+                    "connect": {
+                      "type": "object", "required": ["peer"], "additionalProperties": false,
+                      "properties": {
+                        "peer": { "type": "string" },
+                        "keys": { "type": "array", "items": { "type": "string" } }
+                      }
+                    },
+                    "disconnect": { "type": "string" },
+                    "deliver": {
+                      "type": "object", "required": ["peer", "frame"], "additionalProperties": false,
+                      "properties": { "peer": { "type": "string" }, "frame": { "$ref": "#/$defs/WireFrame" } }
+                    },
+                    "expect": {
+                      "type": "object", "additionalProperties": false,
+                      "properties": {
+                        "seq": { "type": "integer", "minimum": 0 },
+                        "state": { "$ref": "#/$defs/HydratedState" },
+                        "sent": {
+                          "type": "object",
+                          "additionalProperties": { "type": "array", "items": { "$ref": "#/$defs/WireFrame" } }
+                        }
                       }
                     }
                   }

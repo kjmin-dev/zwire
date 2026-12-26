@@ -8,6 +8,8 @@ Zero-dependency, `#![forbid(unsafe_code)]`, `#![no_std]` (`alloc`) **open state 
 - **Out-of-order Hydration (`hydratable`, `dehydrate`, `hydrate`, `dehydrate_json`, `hydrate_json`):** Serialize committed base state from a Rust scope and hydrate directly into `@zwire/core/protocol` (or vice versa), with delete-on-consume buffering for lazily registered atoms.
 - **`ExternalSource<T>` & `from_external_source()`:** First-class `F_EXTERNAL` reactive signals with unwatched snapshot polling, lazy subscription attachment, stale post-unsubscribe callback protection, and STM read-verify support.
 - **`SyncAdapter` & `SyncBridge`:** Batched local `StatePatch` emission per scope flush, key filtering, remote echo suppression, and remote patch application that automatically rebases active `zwire-tx` optimistic layers.
+- **`WireSession` / `SyncWireSession`:** Wire Protocol v5 over your transport (`WireFrameAdapter`), with resume, snapshots, optimistic settlement, and writes that are sent again until they are answered.
+- **`WireAuthority` / `SyncWireAuthority`:** One source of truth for any number of clients: one log, one encoding per commit, and every transaction decided once.
 - **`InspectorHook` & `attach_inspector()`:** Zero-cost multiplexed tracing (`WriteTraceEvent`, `ComputeTraceEvent`, `FlushTraceEvent`, `ErrorSource`).
 
 The bridge retains the latest 64 inbound and 64 outbound transaction IDs independently. The default ID generator uses a randomized per-bridge prefix on standard-library hosts with process entropy. On `no_std` or deterministic WASM hosts, configure `SyncBridgeOptions::create_tx_id` with a unique connection namespace and increasing sequence when connecting separate peers.

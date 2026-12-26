@@ -36,19 +36,25 @@ console.log(clientBalance.get()); // 1500
 
 ## 재연결, 서버 재시작, 그리고 ACK/NACK
 
-`createWireSession`(TS)과 `WireSession` / `SyncWireSession`(Rust)은 마지막으로 적용한 시퀀스 번호(`lastAppliedSeq`)부터 증분 재개합니다. 시퀀스 번호는 하나의 `ReplayLog` 안에서만 의미를 가지므로, 서버에는 로그와 수명을 함께하는 `sessionId`를 부여하세요. 서버가 새 로그로 재시작되면 재연결한 클라이언트가 관련 없는 프레임 리플레이 대신 전체 스냅샷을 받게 됩니다.
+`createWireSession`(TS)과 `WireSession` / `SyncWireSession`(Rust)은 마지막으로 적용한 시퀀스 번호(`lastAppliedSeq`)부터 증분 재개합니다. 서버에서는 스코프당 하나의 `createWireAuthority`(TS, `@zwire/core/protocol/authority`) 또는 `create_wire_authority` / `create_sync_wire_authority`(Rust)가 모든 클라이언트를 담당합니다. 커밋마다 한 번만 기록하고 한 번만 인코딩하며 로그에 이름을 붙이므로, 서버가 재시작된 뒤 돌아온 클라이언트는 관련 없는 프레임 리플레이 대신 스냅샷을 받습니다.
 
 ```ts
-const session = createWireSession(scope, adapter, {
-  role: 'server',
-  replayLog: new ReplayLog(256),
-  // 새 로그에는 새 식별자를 부여합니다(와이어에는 `log:<sessionId>`로 전송됨).
-  // 같은 로그를 공유하는 모든 세션이 동일한 ID를 사용해야 합니다.
-  sessionId: crypto.randomUUID(),
+import { createWireAuthority } from '@zwire/core/protocol/authority';
+
+const authority = createWireAuthority(scope, {
+  collections: { orders },
+  onTransaction(tx) {
+    if (isAllowed(tx)) tx.accept();
+    else tx.reject('CONFLICT', { reason: 'stale price' });
+  },
 });
+// 연결마다 호출하고, 연결이 닫히면 반환된 peer를 dispose합니다.
+const peer = authority.connect(adapter);
 ```
 
-패치 없는 `ack`는 중간에 같은 키의 더 최신 값이 도착하지 않았다면 `sendOptimistic`이 보낸 값을 그대로 확정합니다. 서버가 다른 값을 저장했거나 다른 피어가 같은 키를 동시에 쓸 수 있다면 결과 값을 `session.ack(txId, { patches })`로 함께 전달하세요. 직접 전송하고 `bindOptimistic(txId, layer)`(Rust: `bind_optimistic_layer`)로만 바인딩한 트랜잭션은 세션이 송신 내용을 모르므로 항상 `ack.patches` 또는 같은 `txId`의 시퀀스 브로드캐스트가 필요합니다. 자세한 규칙은 [Wire Protocol v5](/ko/protocol/specification/) 명세를 참고하세요.
+클라이언트는 일반 쓰기와 옵티미스틱 쓰기를 모두 권한 노드가 응답할 때까지 보관합니다. 재연결하면 먼저 최신 상태를 따라잡은 뒤 응답받지 못한 것을 다시 보내고, 권한 노드는 각각 한 번만 적용합니다. 그동안 클라이언트 자신의 일반 쓰기는 먼저 커밋된 다른 쓰기 위에 그대로 보입니다. 권한 노드가 거절하면 서버 값으로 돌아가고 `onRejected`가 호출됩니다.
+
+단일 피어용 세션(`role: 'server'`)에서 직접 응답한다면 세 가지를 지키세요. `ReplayLog`와 수명을 함께하는 `sessionId`를 부여하고, 한 스코프의 여러 세션이 로그를 공유하지 않게 하고(세션마다 모든 커밋을 기록합니다), 알맞은 패치를 보내야 합니다. 패치 없는 `ack`는 중간에 같은 키의 더 최신 값이 도착하지 않았다면 `sendOptimistic`이 보낸 값을 그대로 확정합니다. 서버가 다른 값을 저장했거나 다른 피어가 같은 키를 동시에 쓸 수 있다면 결과 값을 `session.ack(txId, { patches })`로 함께 전달하세요. 직접 전송하고 `bindOptimistic(txId, layer)`(Rust: `bind_optimistic_layer`)로만 바인딩한 트랜잭션은 세션이 송신 내용을 모르므로 항상 `ack.patches` 또는 같은 `txId`의 시퀀스 브로드캐스트가 필요합니다. 자세한 규칙은 [Wire Protocol v5](/ko/protocol/specification/) 명세를 참고하세요.
 
 ## 무손실 64비트 정수 (`i64` / `u64`)
 

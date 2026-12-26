@@ -50,6 +50,7 @@ import { test31ComputedErrors } from './computed_errors.test.ts';
 import { test34Leaks } from './leaks.test.ts';
 import { test35Scaling } from './scaling.test.ts';
 import { test36ScopeVersion } from './scope_version.test.ts';
+import { test37WireAuthority } from './wire_authority.test.ts';
 import { test32ProtocolRecovery, test33RecoverySimulation } from './protocol_recovery.test.ts';
 
 const IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
@@ -1895,6 +1896,11 @@ const SUITES: readonly Suite[] = [
     id: 36,
     name: 'Scope version: every change site is counted, external sources stay out, model fuzz',
     fn: test36ScopeVersion,
+  },
+  {
+    id: 37,
+    name: 'Wire authority: one log for all clients, exactly-once retries, refusals, model fuzz',
+    fn: test37WireAuthority,
   },
 ];
 

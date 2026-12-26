@@ -26,14 +26,16 @@ use std::thread::{self, ThreadId};
 use zwire_core::internal::{SyncOutbox, change_writer, with_sync_change_origin};
 use zwire_core::{ErrorSource, SyncCleanupFn, SyncHookGuard, SyncScope};
 
+use crate::authority_state::SharedFrame;
 use crate::collection::{
-    CollectionPatch, CollectionWireDelta, SyncCollectionBridgeTarget, local_patches,
+    CollectionPatch, CollectionWireDelta, SyncCollectionBridgeTarget, local_rows, patch_row_id,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
+use crate::outbox::Sent;
 use crate::session::{HeartbeatStatus, ReplayLog, WireSessionRole, WireSessionState};
 use crate::session_state::{
-    Delivery, HeldPanic, Position, SessionState, Unsent, is_foreign_log, log_name, replay_after,
-    unsent,
+    Delivery, HeldPanic, Position, SessionState, Unsent, answer_capabilities, is_foreign_log,
+    log_name, own_capabilities, replay_after, unsent,
 };
 use crate::sync_bridge::{PatchOp, PatchOrigin, StatePatch, materialize_pending_patches};
 use crate::sync_collection::{DeltaBatch, UnsentDeltas, flush_after_batch};
@@ -102,6 +104,11 @@ impl SyncOptimisticSettlement for SyncSettlementCallbacks {
 pub trait SyncWireFrameAdapter: Send + Sync + 'static {
     /// Sends a single v5 [`WireFrame`] to the remote peer.
     fn send(&self, frame: &WireFrame);
+    /// Sends a frame that a [`SyncWireAuthority`](crate::SyncWireAuthority) also sends to other
+    /// peers. Override it to pass on [`SharedFrame::json`], which is encoded once for all of them.
+    fn send_shared(&self, frame: &SharedFrame) {
+        self.send(frame.frame());
+    }
     /// Subscribes to inbound v5 [`WireFrame`] messages and returns a teardown closure.
     fn subscribe(&self, on_frame: Arc<dyn Fn(&WireFrame) + Send + Sync>) -> SyncCleanupFn;
 }
@@ -124,6 +131,7 @@ pub struct SyncWireSessionOptions {
     heartbeat_ms: Option<u64>,
     on_gap: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
     on_protocol_error: Option<Arc<dyn Fn(&WireFrame) + Send + Sync>>,
+    on_rejected: Option<Arc<dyn Fn(&WireFrame) + Send + Sync>>,
 }
 
 impl Default for SyncWireSessionOptions {
@@ -138,6 +146,7 @@ impl Default for SyncWireSessionOptions {
                 WireCapability::Fields,
                 WireCapability::Heartbeat,
                 WireCapability::Resume,
+                WireCapability::Retry,
                 WireCapability::Tombstone,
             ],
             auto_handshake: true,
@@ -152,6 +161,7 @@ impl Default for SyncWireSessionOptions {
             heartbeat_ms: None,
             on_gap: None,
             on_protocol_error: None,
+            on_rejected: None,
         }
     }
 }
@@ -270,6 +280,13 @@ impl SyncWireSessionOptions {
     /// Callback invoked when a sequence gap is detected (`expected_seq`, `received_seq`).
     pub fn on_gap(mut self, f: impl Fn(u64, u64) + Send + Sync + 'static) -> Self {
         self.on_gap = Some(Arc::new(f));
+        self
+    }
+
+    /// Callback invoked with the `nack` that refused plain writes. Their keys and rows have the
+    /// values of the server again.
+    pub fn on_rejected(mut self, f: impl Fn(&WireFrame) + Send + Sync + 'static) -> Self {
+        self.on_rejected = Some(Arc::new(f));
         self
     }
 
@@ -393,6 +410,25 @@ impl SyncWireSession {
         }
         let frame = lock(&self.shared).begin_resume(after_seq);
         self.adapter.send(&frame);
+    }
+
+    /// Number of transactions that were sent but not answered yet. Plain writes count if the peer
+    /// supports [`WireCapability::Retry`].
+    pub fn unanswered_count(&self) -> usize {
+        lock(&self.shared).unanswered_count()
+    }
+
+    /// Sends every unanswered transaction again, under its id. After a [`Self::handshake`] the
+    /// session does so itself if the peer supports [`WireCapability::Retry`]. Any other peer has to
+    /// recognize repeated ids.
+    pub fn resend(&self) {
+        if self.disposed.load(Ordering::Acquire) {
+            return;
+        }
+        let frames = lock(&self.shared).resend(true);
+        for frame in &frames {
+            self.adapter.send(frame);
+        }
     }
 
     /// Sends a `ping` frame stamped with `now_ms`.
@@ -661,18 +697,21 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
     options: SyncWireSessionOptions,
 ) -> SyncWireSession {
     let adapter: Arc<dyn SyncWireFrameAdapter> = Arc::new(adapter);
+    let named = options.peer_id.is_some();
     let peer_id = options.peer_id.unwrap_or_else(|| {
         let prefix = RandomState::new().hash_one(());
         format!("rs_sync_{prefix:016x}")
     });
     let own_log = options.session_id.as_deref().map(log_name);
-    let local_capabilities = options.capabilities;
+    let local_capabilities = own_capabilities(options.capabilities, options.create_tx_id.is_some());
     let role = options.role;
     let auto_handshake = options.auto_handshake;
     let filter = options.filter;
     let on_delete = options.on_delete;
     let on_gap = options.on_gap;
     let on_protocol_error = options.on_protocol_error;
+    let on_rejected = options.on_rejected;
+    let offers_retry = local_capabilities.contains(&WireCapability::Retry);
     let heartbeat_ms = options.heartbeat_ms;
     let max_gap_buffer = options.max_gap_buffer;
     let field_deltas_override = options.field_deltas;
@@ -681,15 +720,19 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
 
     let mk_tx_id: Arc<dyn Fn() -> String + Send + Sync> =
         options.create_tx_id.unwrap_or_else(|| {
-            let p = peer_id.clone();
+            // An authority recognizes repeated ids, and `peer_id` may outlive this session.
+            let p = if named {
+                format!("{peer_id}:{:08x}", RandomState::new().hash_one(()) >> 32)
+            } else {
+                peer_id.clone()
+            };
             let seq = AtomicU64::new(1);
             Arc::new(move || format!("{p}:{}", seq.fetch_add(1, Ordering::Relaxed)))
         });
 
-    let shared = Arc::new(Mutex::new(SyncSessionShared::new(
-        options.initial_seq,
-        options.session_id,
-    )));
+    let shared = Arc::new(Mutex::new(
+        SyncSessionShared::new(options.initial_seq, options.session_id, offers_retry).shared(),
+    ));
     let pending = Arc::new(Mutex::new(SyncSessionPending::default()));
     let disposed = Arc::new(AtomicBool::new(false));
     let applying_remote = Arc::new(ApplyingThreads::default());
@@ -730,6 +773,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     return;
                 }
                 let tx_id = mk_tx_id();
+                let written = lock(&shared).written();
                 let mut latest = BTreeMap::new();
                 for (key, mut queued) in (*states).clone() {
                     if let Some(scope) = &scope {
@@ -738,11 +782,16 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     latest.insert(key, queued.patch);
                 }
                 let patches = materialize_pending_patches(latest, &tx_id);
-                let col_patches = local_patches(collections, &tx_id);
-                if patches.is_empty() && col_patches.is_empty() {
+                let rows = local_rows(collections, &tx_id);
+                if patches.is_empty() && rows.is_empty() {
                     return;
                 }
-                lock(&shared).sent_local(&tx_id, &patches);
+                let col_patches: Vec<_> = rows.iter().map(|row| row.patch.clone()).collect();
+                let sent = Sent {
+                    patches: patches.clone(),
+                    rows,
+                };
+                lock(&shared).sent_since(&tx_id, sent, replay_log.is_none(), written);
                 drop(taken);
                 let frame = replay_log.as_ref().map_or_else(
                     || WireFrame::Patch {
@@ -949,10 +998,45 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             }
         };
 
+    // Ids of inbound rows, which only matter while unanswered writes hold some of them.
+    let row_ids = {
+        let shared = Arc::clone(&shared);
+        let collections = Arc::clone(&collections);
+        move |rows: &[CollectionPatch]| -> Vec<Option<String>> {
+            if rows.is_empty() || !lock(&shared).holds_rows() {
+                return Vec::new();
+            }
+            let id = |row: &CollectionPatch| {
+                let target = collections.get(&row.collection)?;
+                patch_row_id(row, |item| target.row_id(item))
+            };
+            rows.iter().map(id).collect()
+        }
+    };
+
+    // Whether a change of a single row has nothing to change anymore.
+    let is_there = {
+        let collections = Arc::clone(&collections);
+        move |row: &CollectionPatch| {
+            let Some(target) = collections.get(&row.collection) else {
+                return true;
+            };
+            match (&row.item, &row.id) {
+                (Some(item), _) => {
+                    let id = target.row_id(item);
+                    id.and_then(|id| target.read_row(&id)).as_ref() == Some(item)
+                }
+                (None, Some(id)) => target.read_row(id).is_none(),
+                (None, None) => false,
+            }
+        }
+    };
+
     let apply_patch = {
         let shared = Arc::clone(&shared);
         let pending = Arc::clone(&pending);
         let transact = transact.clone();
+        let row_ids = row_ids.clone();
         move |sc: &SyncScope, held: &mut HeldPanic, frame: &WireFrame| {
             let WireFrame::Patch {
                 tx_id,
@@ -964,15 +1048,22 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             else {
                 return;
             };
+            lock(&shared).begin_writing();
             let unsent = lock(&pending).unsent();
-            let plan = lock(&shared).plan_patch(tx_id, *seq, patches, collections, &unsent);
+            let ids = row_ids(collections);
+            let plan = lock(&shared).plan_patch(tx_id, *seq, patches, collections, &ids, &unsent);
             if plan.is_empty() && plan.settlement.is_none() {
-                lock(&shared).commit_patch(tx_id, *seq, &plan);
+                let mut st = lock(&shared);
+                st.end_writing();
+                st.commit_patch(tx_id, *seq, &plan);
                 return;
             }
             transact(sc, held, plan, true, &|plan| {
-                if let Some(plan) = plan {
-                    lock(&shared).commit_patch(tx_id, *seq, plan);
+                let mut st = lock(&shared);
+                st.end_writing();
+                match plan {
+                    Some(plan) => st.commit_patch(tx_id, *seq, plan),
+                    None => st.abandon_patch(tx_id),
                 }
             });
         }
@@ -1030,6 +1121,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             let Some(sc) = weak_sc.upgrade() else {
                 return;
             };
+            lock(&shared).hear(frame);
             let mut held = HeldPanic::default();
             let send_welcome = |capabilities: Vec<WireCapability>, resumed: Option<bool>| {
                 let seq = replay_log.as_ref().map_or_else(
@@ -1052,7 +1144,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     session_id: theirs,
                     ..
                 } => {
-                    let negotiated = negotiate_capabilities(&local_caps, capabilities);
+                    let negotiated = answer_capabilities(&local_caps, capabilities);
                     let foreign = is_foreign_log(theirs.as_ref(), own_log.as_ref());
                     let replay = after_seq.and_then(|after| {
                         if foreign {
@@ -1116,10 +1208,13 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     collections: snap_cols,
                 } => {
                     let mut committed = false;
+                    lock(&shared).begin_writing();
+                    let unsent = lock(&pending).unsent();
+                    let state_below = lock(&shared).plan_snapshot(*seq, state, &unsent);
                     held.guard(|| {
                         let _applying = applying_remote.enter();
                         sc.batch(|| {
-                            let mut filtered = state.clone();
+                            let mut filtered = state_below;
                             if let Some(f) = &filter {
                                 filtered.retain(|k, _| f(k));
                             }
@@ -1132,7 +1227,9 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                                 }
                                 if let Some(target) = collections.get(name)
                                     && let Err(err) = with_sync_change_origin(origin, || {
-                                        target.replace_snapshot(rows)
+                                        target.replace_snapshot(rows)?;
+                                        let kept = lock(&shared).held_rows(name);
+                                        kept.iter().try_for_each(|row| target.apply_patch(row))
                                     })
                                 {
                                     sc.report_extension_error(
@@ -1143,12 +1240,16 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                                     );
                                 }
                             }
-                            lock(&shared).commit_snapshot(*seq, state.keys());
+                            let mut st = lock(&shared);
+                            st.end_writing();
+                            st.commit_snapshot(*seq, state.keys());
                             committed = true;
                         });
                     });
                     if committed {
                         drain_gap(&sc, &mut held);
+                    } else {
+                        lock(&shared).end_writing();
                     }
                 }
 
@@ -1173,7 +1274,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                             // A snapshot cannot name its log, so introduce the new one first.
                             let mut caps = lock(&shared).negotiated.clone();
                             if caps.is_empty() {
-                                caps = negotiate_capabilities(&local_caps, &local_caps);
+                                caps = answer_capabilities(&local_caps, &local_caps);
                             }
                             send_welcome(caps, Some(false));
                         }
@@ -1195,8 +1296,21 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     ..
                 } => {
                     let confirms = matches!(frame, WireFrame::Ack { .. });
+                    // The answer to an open handshake closes the gap, too.
+                    let recovers = lock(&shared).state != WireSessionState::Handshaking;
+                    if lock(&shared).defers_answer(confirms, tx_id, *seq) {
+                        if let Some(seq) = seq
+                            && recovers
+                        {
+                            recover_gap(&mut held, *seq);
+                        }
+                        held.release();
+                        return;
+                    }
+                    lock(&shared).begin_writing();
                     let unsent = lock(&pending).unsent();
-                    let (ahead, plan) = {
+                    let ids = row_ids(collections.as_deref().unwrap_or(&[]));
+                    let (ahead, mut plan) = {
                         let mut st = lock(&shared);
                         let plan = st.plan_answer(
                             confirms,
@@ -1204,19 +1318,39 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                             *seq,
                             patches.as_deref().unwrap_or(&[]),
                             collections.as_deref().unwrap_or(&[]),
+                            &ids,
                             &unsent,
                         );
                         (st.is_ahead(*seq), plan)
                     };
+                    let refused = matches!(plan.plain, Some((_, true)));
+                    if confirms && collections.is_none() {
+                        // Usually nothing has replaced the rows since they were sent.
+                        plan.collections.retain(|row| !is_there(row));
+                    }
                     transact(&sc, &mut held, plan, confirms, &|plan| {
                         let mut st = lock(&shared);
+                        st.end_writing();
                         match plan {
                             Some(plan) => st.commit_answer(tx_id, *seq, plan),
                             None => st.abandon(tx_id),
                         }
                     });
+                    if refused {
+                        if let Some(cb) = &on_rejected {
+                            held.guard(|| cb(frame));
+                        } else {
+                            let nack = frame.to_json();
+                            let message = format!("zwire-protocol: refused by the server: {nack}");
+                            sc.report_extension_error(&message, ErrorSource::Effect);
+                        }
+                    }
                     match seq {
-                        Some(seq) if ahead => recover_gap(&mut held, *seq),
+                        Some(seq) if ahead => {
+                            if recovers {
+                                recover_gap(&mut held, *seq);
+                            }
+                        }
                         _ => drain_gap(&sc, &mut held),
                     }
                 }
@@ -1259,6 +1393,10 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                         );
                     }
                 }
+            }
+            let again = lock(&shared).due_resends();
+            for frame in &again {
+                adapter.send(frame);
             }
             held.release();
         }))

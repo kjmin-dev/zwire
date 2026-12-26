@@ -128,6 +128,25 @@ pub(crate) fn sync_encode_committed(
     Some((codec.encode)(val))
 }
 
+/// Whether `key` is deleted right now.
+pub(crate) fn sync_is_deleted(scope: &SyncScope, key: &str) -> bool {
+    let reg = registry(scope);
+    let deleted_at = lock(&reg).tombstones.get(key).copied();
+    let still = |(id, at)| {
+        scope.keyed_atom(key) == Some(id) && scope.keyed_base_version(key, id) == Some(at)
+    };
+    deleted_at.is_some_and(|at| at.is_none_or(still))
+}
+
+/// Encodes the committed value of `key`, unless it is unknown or deleted.
+pub(crate) fn sync_read_keyed(scope: &SyncScope, key: &str) -> Option<WireValue> {
+    let id = scope
+        .keyed_atom(key)
+        .filter(|_| !sync_is_deleted(scope, key))?;
+    let latest = scope.atom_snapshot(id).ok()?;
+    sync_encode_committed(scope, id, latest.committed())
+}
+
 /// Unsent write of an atom. Threads can observe their commits in a different order than they made
 /// them, so the value is checked against the atom when it is sent.
 #[derive(Clone)]
