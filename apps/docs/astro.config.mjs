@@ -76,7 +76,7 @@ export default defineConfig({
           details: [
             "Key facts and quick reference:",
             "",
-            "- **TypeScript packages (npm)**: `@zwire/core` (subpaths: `/tx`, `/collections`, `/protocol`, `/protocol/transports`, `/protocol/wasm`, `/store`, `/optics`, `/resource`, `/devtools`), `@zwire/react`, `@zwire/vue`, `@zwire/solid`, `@zwire/svelte` (each mirroring `/tx`, `/collections`, `/resource`, `/protocol`, `/devtools`).",
+            "- **TypeScript packages (npm)**: `@zwire/core` (subpaths: `/tx`, `/collections`, `/protocol`, `/protocol/authority`, `/protocol/transports`, `/protocol/wasm`, `/store`, `/optics`, `/resource`, `/devtools`), `@zwire/react`, `@zwire/vue`, `@zwire/solid`, `@zwire/svelte` (each mirroring `/tx`, `/collections`, `/resource`, `/protocol`, `/devtools`).",
             "- **Rust crates (crates.io)**: `zwire` (feature-gated umbrella facade), `zwire-core`, `zwire-tx`, `zwire-collections`, `zwire-protocol`, `zwire-derive`, plus optional `zwire-wasm` and `zwire-serde` bridges.",
             "- **Architecture**: Strict 2-tier star topology with five lazy extension slots; zero module-level mutable reactive state.",
             "- **Plain Markdown per page**: replace any English page's trailing `/` with `.md` (for example, `/why-zwire.md`, `/guides/optimistic-tx.md`, `/reference/ts-core.md`).",
@@ -286,6 +286,7 @@ export default defineConfig({
       alias: [
         { find: "@zwire/core/tx", replacement: `${tsCoreSrc}/tx/index.ts` },
         { find: "@zwire/core/collections", replacement: `${tsCoreSrc}/collections/index.ts` },
+        { find: "@zwire/core/protocol/authority", replacement: `${tsCoreSrc}/protocol/authority.ts` },
         { find: "@zwire/core/protocol/transports", replacement: `${tsCoreSrc}/protocol/transports/index.ts` },
         { find: "@zwire/core/protocol/wasm", replacement: `${tsCoreSrc}/protocol/wasm.ts` },
         { find: "@zwire/core/protocol", replacement: `${tsCoreSrc}/protocol/index.ts` },

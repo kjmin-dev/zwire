@@ -28,6 +28,7 @@ import InstallTabs from "../../../../components/InstallTabs.astro";
 | `@zwire/core/tx` | 자동 리베이스 `createOptimisticLayer`, `runOptimistic`, 읽기 집합 검증 STM `createDraft` |
 | `@zwire/core/collections` | `O(1)` Top-K 경계 가지치기 `createCollection`, `createQueryCollection`, `createTransactionalCollection`, `createAggregate`, `createGroupBy` |
 | `@zwire/core/protocol` | 순서 무관 `hydratable`/`dehydrate`/`hydrate`, `createSyncBridge`, `createCollectionSyncBridge`, Wire Protocol v5 `createWireSession` & `ReplayLog` |
+| `@zwire/core/protocol/authority` | 여러 클라이언트를 하나의 로그로 동기화하는 서버 권한 노드 `createWireAuthority` |
 | `@zwire/core/protocol/transports` | `createWebSocketFrameAdapter`, `createEventSourceFrameAdapter`, `createBroadcastChannelFrameAdapter`, `createLocalStorageAdapter`, `createIndexedDbAdapter` |
 | `@zwire/core/protocol/wasm` | `zwire-wasm` 브라우저 연결(`connectWasm`, `connectWasmSession`, `inspectWasmGraph`) |
 | `@zwire/core/store` | 지연 CoW `createObjectStore`, `createDeepStore`, `createSelector`, `createProjection`, `reconcile` |

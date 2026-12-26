@@ -35,7 +35,7 @@ Wire Protocol v5는 **선택적(opt-in)**이며 기존 v4 bare `StatePatch[]` �
 
 | `type` | 역할 |
 | :--- | :--- |
-| `"hello"` / `"welcome"` | 지원 기능(`ack`, `collections`, `fields`, `heartbeat`, `resume`, `tombstone`) 교집합 협상, 헤드 LSN `seq`, 로그 식별자 `sessionId`(`log:<id>`), `resumed` 여부 통지 |
+| `"hello"` / `"welcome"` | 지원 기능(`ack`, `collections`, `fields`, `heartbeat`, `resume`, `retry`, `tombstone`) 교집합 협상, 헤드 LSN `seq`, 로그 식별자 `sessionId`(`log:<id>`), `resumed` 여부 통지 |
 | `"patch"` | 선택적 단조 64비트 LSN `seq`를 포함한 `StatePatch[]` 및/또는 `CollectionPatch[]` 배치 |
 | `"snapshot"` | 지정 LSN `seq` 기준 전체 확정 상태(`state`)와 컬렉션(`collections`) 복구 프레임 |
 | `"resume"` | `afterSeq` 이후 누락된 프레임의 `ReplayLog` 리플레이 요청 |
@@ -53,5 +53,15 @@ Wire Protocol v5는 **선택적(opt-in)**이며 기존 v4 bare `StatePatch[]` �
 - 패치 없는 `ack`는 중간에 더 최신 로컬/원격 값이 도착하지 않았다면 `sendOptimistic`이 보낸 값을 그대로 커밋합니다. 서버가 다른 값을 저장했다면 `ack.patches`(또는 `ack.collections`)를 포함해야 합니다.
 - `nack`은 단일 배치에서 레이어를 되돌리고 선택적 보정 `patches`/`collections`를 적용합니다.
 - 이미 스트림에서 반영되었거나 브로드캐스트로 완료된 트랜잭션에 늦게 도착한 `ack`는 더 최신 값을 덮어쓰지 않도록 무시합니다.
+
+### 권한 노드와 재전송 (`"retry"`)
+
+`"retry"`는 권한 노드(`createWireAuthority`, `WireAuthority`, `SyncWireAuthority`)만 제안하는 capability입니다.
+
+- 권한 노드는 누가 썼는지, 연결된 클라이언트가 있는지와 무관하게 모든 커밋에 하나의 로그에서 LSN을 하나씩 부여합니다. 번호 없는 `patch`는 모두 트랜잭션으로 보고 `ack` 또는 `nack`으로 응답합니다.
+- 권한 노드는 결정을 `txId`로 기억합니다. 반복된 트랜잭션은 다시 적용하지 않고, 원래 결정과 해당 키의 **현재** 값으로 다시 응답합니다.
+- 클라이언트는 응답받지 못한 트랜잭션을 일반 쓰기까지 모두 보관합니다. 재연결 후 `welcome.seq`까지 따라잡으면 원래 순서와 `txId`로 다시 보냅니다. 그 사이 나중에 보낸 트랜잭션이 먼저 커밋되었다면 겹치는 값은 빼고 보냅니다.
+- 응답받지 못한 일반 쓰기는 먼저 커밋된 다른 값보다 우선해 보이며, `nack`을 받으면 서버 값으로 돌아갑니다.
+- `txId`는 페이지를 다시 열어도 재사용하면 안 됩니다. 난수원이 없어 이를 보장할 수 없는 클라이언트는 `"retry"`를 제안하지 않아야 합니다.
 
 관련 가이드: [와이어 프로토콜 & 교차 언어 동기화](/ko/guides/wire-and-sync/) · [서버 & 엣지 Wire Protocol v5 패턴](/ko/guides/server-and-edge-sync/)

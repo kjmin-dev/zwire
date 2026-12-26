@@ -19,7 +19,7 @@
 | `bridges/{wasm,serde}/` | Optional dependency-bearing Rust bridge crates (`zwire-wasm` via `wasm-bindgen`, `zwire-serde` via `serde`) |
 | `examples/{rust-ts-sync,wasm-orderbook,adapter-orders}/` | Live Rust ↔ TypeScript cross-language sync, React + Rust WASM order book, and Vue / Solid / Svelte order boards |
 | `apps/{docs,preview}/`, `tools/deploy/` | Astro Starlight documentation website (`zwire.studiocyf.app`), live example preview site (`preview.zwire.studiocyf.app`), and lockfile-pinned Wrangler deploy tooling |
-| `ts/tests/`, `ts/bench/`, `ts/scripts/`, `scripts/` | 27-suite Node/Bun tests, 15-run isolated benchmarks, dist & docs verifiers, monorepo release scripts |
+| `ts/tests/`, `ts/bench/`, `ts/scripts/`, `scripts/` | 37-suite Node/Bun tests, 15-run isolated benchmarks, dist & docs verifiers, monorepo release scripts |
 
 ## Core Invariants (Non-Negotiable)
 

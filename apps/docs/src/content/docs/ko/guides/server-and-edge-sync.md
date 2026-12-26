@@ -1,6 +1,6 @@
 ---
 title: "서버 & 엣지 Wire Protocol v5 패턴"
-description: "Rust SyncWireSession(axum WebSockets), Cloudflare Durable Objects, SSE + HTTP POST 커맨드 분리를 통해 브라우저 클라이언트와 Wire Protocol v5를 연결하는 실전 패턴입니다."
+description: "Rust SyncWireAuthority(axum WebSockets), Cloudflare Durable Objects, SSE + HTTP POST 커맨드 분리를 통해 브라우저 클라이언트와 Wire Protocol v5를 연결하는 실전 패턴입니다."
 sidebar:
   order: 6
 ---
@@ -11,19 +11,25 @@ sidebar:
 
 ## 1. 권한 노드(Authority) 토폴로지
 
-프로덕션 Wire Protocol v5 서버는 세 요소로 구성됩니다:
+서버는 룸/테넌트당 하나의 **권한 노드**와 클라이언트당 하나의 연결로 구성됩니다:
 
-1. **룸/테넌트당 하나의 권한 스코프:** 멀티스레드 Rust 서버에서는 `SyncScope`, TypeScript 엣지 워커(Durable Object / 액터)에서는 인스턴스별 `ReactiveScope`.
-2. **하나의 유한 `ReplayLog`와 대응하는 `sessionId`:** `session_id(...)` / `sessionId`에는 접두사 없는 식별자(`boot_id`, `crypto.randomUUID()` 등)를 전달합니다. 서버가 와이어에 자동으로 `log:<sessionId>`로 광고합니다.
-3. **연결된 클라이언트당 하나의 `SyncWireSession` / `WireSession`:** 소켓이 닫힐 때 반드시 `dispose()`로 정리합니다.
+1. **하나의 권한 스코프:** 멀티스레드 Rust 서버에서는 `SyncScope`, TypeScript 엣지 워커(Durable Object / 액터)에서는 인스턴스별 `ReactiveScope`.
+2. **그 위의 권한 노드 하나:** Rust에서는 `create_sync_wire_authority`(단일 스레드 `Scope`는 `create_wire_authority`), TypeScript에서는 `@zwire/core/protocol/authority`의 `createWireAuthority`. 스코프와 수명을 함께하며 리플레이 로그를 소유합니다.
+3. **클라이언트당 `connect(adapter)` 한 번:** 소켓이 닫힐 때 정리합니다.
 
-프로세스가 새 인메모리 `ReplayLog`로 재시작될 때마다 새 `sessionId`를 발급하면, 재연결한 클라이언트가 다른 로그임을 즉시 인식하고 관련 없는 LSN 리플레이 대신 `welcome(resumed: false)` + `snapshot`으로 안전하게 복구됩니다.
+연결마다 세션을 두는 방식에서 틀리기 쉬운 부분을 권한 노드가 처리합니다:
+
+- **모든 커밋은 한 번만 기록됩니다.** 누가 썼는지, 연결된 클라이언트가 있는지와 무관합니다. 돌아온 클라이언트는 놓친 커밋만 정확히 받고, 로그에 더 이상 없으면 스냅샷을 받습니다.
+- **커밋당 작업량이 클라이언트 수만큼 늘지 않습니다.** 번호 부여, 기록, 인코딩은 한 번만 하고 같은 텍스트를 모두에게 보냅니다.
+- **유실된 쓰기는 다시 전송되고 한 번만 적용됩니다.** 클라이언트는 일반 쓰기와 옵티미스틱 쓰기를 응답받을 때까지 보관했다가 재연결 후 다시 보내고, 권한 노드는 `txId`로 이를 알아봅니다.
+
+클라이언트는 기본 capability의 `createWireSession` / `create_wire_session`만 있으면 됩니다. 여러 클라이언트를 위해 `ReplayLog`를 공유하는 서버 세션(`role: 'server'`)을 한 스코프에 여러 개 붙이지 마세요. 세션마다 모든 커밋을 다시 기록합니다.
 
 ---
 
-## 2. Rust `axum` WebSocket 권한 서버 (`SyncScope` + `SyncWireSession`)
+## 2. Rust `axum` WebSocket 권한 서버 (`SyncWireAuthority`)
 
-Rust에서는 `tokio::sync::mpsc` 채널 위로 `SyncWireFrameAdapter`를 구현해 `SyncWireSession::send`가 반응형 커밋 도중 블로킹되지 않도록 분리합니다:
+`tokio::sync::mpsc` 채널 위로 `SyncWireFrameAdapter`를 구현합니다. `send`는 커밋 직후 로그 순서대로 한 번에 하나씩 호출되므로, 네트워크를 기다리지 말고 프레임을 넘기기만 해야 합니다:
 
 ```rust
 use std::sync::{Arc, Mutex};
@@ -36,13 +42,18 @@ use zwire::prelude::*;
 type FrameCallback = Arc<dyn Fn(&WireFrame) + Send + Sync>;
 
 struct WsFrameAdapter {
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::UnboundedSender<Arc<str>>,
     inbound: Arc<Mutex<Option<FrameCallback>>>,
 }
 
 impl SyncWireFrameAdapter for WsFrameAdapter {
     fn send(&self, frame: &WireFrame) {
-        let _ = self.tx.send(frame.to_json());
+        let _ = self.tx.send(frame.to_json().into());
+    }
+
+    // 여러 클라이언트에 보내는 프레임: 모두 같은 텍스트를 받습니다.
+    fn send_shared(&self, frame: &SharedFrame) {
+        let _ = self.tx.send(frame.json());
     }
 
     fn subscribe(&self, on_frame: FrameCallback) -> SyncCleanupFn {
@@ -54,71 +65,74 @@ impl SyncWireFrameAdapter for WsFrameAdapter {
     }
 }
 
-pub async fn handle_socket(
-    socket: WebSocket,
-    scope: SyncScope,
-    orders: SyncReactiveCollection<Order, String, fn(&Order) -> String, fn(&Order, &Order) -> core::cmp::Ordering>,
-    boot_id: String,
-) {
-    let (mut ws_sink, mut ws_stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let inbound: Arc<Mutex<Option<FrameCallback>>> = Arc::new(Mutex::new(None));
+// 룸당 한 번 생성합니다. 프로세스를 시작할 때마다 로그가 새 무작위 식별자를 갖습니다.
+pub fn create_room(scope: &SyncScope, orders: Orders) -> Arc<SyncWireAuthority> {
+    let options = SyncWireAuthorityOptions::new()
+        .replay_size(1024)
+        .bind_collection("orders", orders)
+        .on_transaction(|tx| {
+            if is_allowed(tx.patches(), tx.collections()) {
+                tx.accept();
+            } else {
+                tx.reject(WireErrorCode::Conflict, Some("stale price".into()), Some(false));
+            }
+        });
+    Arc::new(create_sync_wire_authority(scope, options))
+}
 
-    // 재시작마다 새 `boot_id`를 발급합니다(와이어에는 `log:<boot_id>`로 전송됨).
-    let mut session = create_sync_wire_session(
-        &scope,
-        WsFrameAdapter { tx, inbound: Arc::clone(&inbound) },
-        SyncWireSessionOptions::new()
-            .role(WireSessionRole::Server)
-            .peer_id("axum-authority")
-            .session_id(boot_id)
-            .replay_log(ReplayLog::new(512))
-            .field_deltas(true)
-            .bind_collection("orders", orders),
-    );
+// 클라이언트당 한 번 호출합니다.
+pub async fn handle_socket(socket: WebSocket, room: Arc<SyncWireAuthority>) {
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
+    let inbound: Arc<Mutex<Option<FrameCallback>>> = Arc::default();
+    // 드롭되면 연결이 해제됩니다.
+    let _peer = room.connect(WsFrameAdapter { tx, inbound: Arc::clone(&inbound) });
 
     let writer = tokio::spawn(async move {
         while let Some(json) = rx.recv().await {
-            if ws_sink.send(Message::Text(json.into())).await.is_err() {
+            if ws_sink.send(Message::Text((&*json).into())).await.is_err() {
                 break;
             }
         }
     });
 
-    while let Some(Ok(Message::Text(text))) = ws_stream.next().await {
+    while let Some(Ok(message)) = ws_stream.next().await {
+        let Message::Text(text) = message else { continue };
         if let Ok(frame) = WireFrame::from_json(text.as_str()) {
-            // 데드락 방지를 위해 `cb(&frame)` 호출 전에 반드시 뮤텍스를 해제합니다.
-            let cb = inbound.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(cb) = cb {
-                cb(&frame);
+            // 트랜잭션과 이펙트가 실행될 수 있으므로 호출 전에 뮤텍스를 해제합니다.
+            let on_frame = inbound.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(on_frame) = on_frame {
+                on_frame(&frame);
             }
         }
     }
-
-    session.dispose();
     writer.abort();
 }
 ```
 
-### 옵티미스틱 클라이언트 뮤테이션 검증
+클라이언트가 느려 무제한 큐가 부담된다면 유한 채널을 쓰고, 가득 차면 연결을 닫으세요. 다시 연결하면 놓친 커밋을 받습니다.
 
-클라이언트가 `requiresAck: true`인 `patch`를 보내면 `scope` 기준으로 도메인 불변 조건을 검증한 뒤 응답합니다:
+### 트랜잭션 승인과 거절
 
-- **송신 값 그대로 승인:** 서버 상태를 커밋하고 `session.ack(tx_id, Some(seq), None, None)`으로 응답하면 클라이언트가 `OptimisticLayer`를 원자적으로 확정합니다.
-- **서버 보정 값으로 승인:** 최종 확정된 `Some(patches)`(및 선택적 `Some(collections)`)를 `session.ack(...)`에 전달합니다.
-- **거절:** `session.nack_with_collections(tx_id, WireErrorCode::Conflict, Some("stale price".into()), None, Some(false), corrective_patches, corrective_collections)`로 응답하면 클라이언트가 단일 배치에서 레이어를 롤백하고 보정 값을 적용합니다.
+`on_transaction`이 없으면 공유된 키와 컬렉션의 변경을 모두 승인합니다. 지정하면 각 트랜잭션이 `SyncWireTransaction`으로 한 번씩 전달되며, 다른 스레드나 태스크로 옮겨 나중에 결정해도 됩니다:
+
+- **`tx.accept()`**: 클라이언트가 보낸 그대로 커밋합니다.
+- **`tx.accept_with(|| { … })`**: 대신 클로저가 스코프에 쓴 내용을 커밋합니다. 클라이언트는 최종 값을 받습니다.
+- **`tx.reject(code, reason, retryable)`**: 아무것도 커밋하지 않고 클라이언트를 현재 값으로 되돌립니다. 트랜잭션을 그냥 드롭해도 같습니다.
+
+거절된 옵티미스틱 트랜잭션은 해당 레이어로, 거절된 일반 쓰기는 `on_rejected` / `onRejected`로 클라이언트에 알려집니다.
+
+일부 키만 읽고 쓰게 하려면 `room.connect_filtered(adapter, filter)`로 연결하세요. 권한이 같은 클라이언트끼리 하나의 `filter`를 공유하면 인코딩된 프레임도 공유합니다.
 
 ---
 
-## 3. Cloudflare Workers & Durable Objects (`ReactiveScope` + `createWireSession`)
+## 3. Cloudflare Workers & Durable Objects (`createWireAuthority`)
 
-Cloudflare Durable Object의 단일 스레드 액터 격리는 `ReactiveScope` + `ReplayLog`와 1:1로 대응됩니다. `dehydrate(scope)`로 확정 상태를 체크포인트하고, 축출(eviction) 후 콜드 `ReplayLog`로 기동될 때마다 새 `sessionId`를 생성하세요:
+Durable Object는 단일 스레드 액터이므로 `ReactiveScope`와 그 권한 노드에 1:1로 대응됩니다. `dehydrate(scope)`로 확정 상태를 체크포인트하세요. 축출된 액터는 새 권한 노드, 즉 새 로그로 깨어나므로 돌아온 클라이언트가 스냅샷을 받습니다:
 
 ```ts
 import { createScope, disposeScope, type ReactiveScope } from '@zwire/core';
 import {
-  ReplayLog,
-  createWireSession,
   decodeFrame,
   dehydrate,
   encodeFrame,
@@ -126,54 +140,46 @@ import {
   hydrate,
   type HydratedState,
   type WireFrame,
-  type WireSessionHandle,
 } from '@zwire/core/protocol';
+import { createWireAuthority, type WireAuthorityHandle } from '@zwire/core/protocol/authority';
 
 export class RoomAuthority {
   private readonly scope: ReactiveScope;
-  private readonly replayLog = new ReplayLog(256);
-  // 새 인메모리 ReplayLog마다 새 sessionId 발급(와이어에는 `log:<id>`로 광고됨).
-  private readonly logId = crypto.randomUUID();
-  private readonly sessions = new Map<WebSocket, WireSessionHandle>();
+  private readonly authority: WireAuthorityHandle;
 
   constructor(initialSnapshot?: HydratedState) {
     this.scope = createScope();
     if (initialSnapshot) hydrate(this.scope, initialSnapshot);
-    hydratable('balance', 1000, { scope: this.scope });
+    const balance = hydratable('balance', 1000, { scope: this.scope });
+    // 기본값으로 새 로그 이름을 만듭니다. 축출 후 재시작에 맞는 동작입니다.
+    this.authority = createWireAuthority(this.scope, {
+      onTransaction(tx) {
+        const next = tx.patches.find((p) => p.key === 'balance')?.value;
+        if (typeof next === 'number' && next < 0) tx.reject('CONFLICT', { reason: 'overdrawn' });
+        else if (typeof next === 'number') tx.accept(() => balance.set(Math.min(next, 5000)));
+        else tx.accept();
+      },
+    });
   }
 
   attachSocket(ws: WebSocket): void {
     let onFrame: ((frame: WireFrame) => void) | undefined;
-    const session = createWireSession(
-      this.scope,
-      {
-        send(frame) {
-          if (ws.readyState === WebSocket.OPEN) ws.send(encodeFrame(frame));
-        },
-        subscribe(listener) {
-          onFrame = listener;
-          return () => {
-            onFrame = undefined;
-          };
-        },
+    const peer = this.authority.connect({
+      send(frame) {
+        // 이 프레임을 받는 모든 클라이언트에 대해 한 번만 인코딩됩니다.
+        if (ws.readyState === WebSocket.OPEN) ws.send(encodeFrame(frame));
       },
-      {
-        role: 'server',
-        peerId: 'room-do',
-        sessionId: this.logId,
-        replayLog: this.replayLog,
-        fieldDeltas: true,
+      subscribe(listener) {
+        onFrame = listener;
+        return () => {
+          onFrame = undefined;
+        };
       },
-    );
-
-    this.sessions.set(ws, session);
+    });
     ws.addEventListener('message', (ev) => {
       if (typeof ev.data === 'string') onFrame?.(decodeFrame(ev.data));
     });
-    ws.addEventListener('close', () => {
-      this.sessions.delete(ws);
-      session.dispose();
-    });
+    ws.addEventListener('close', () => peer.dispose());
   }
 
   checkpoint(): HydratedState {
@@ -181,14 +187,13 @@ export class RoomAuthority {
   }
 
   dispose(): void {
-    for (const session of this.sessions.values()) session.dispose();
-    this.sessions.clear();
+    this.authority.dispose();
     disposeScope(this.scope);
   }
 }
 ```
 
-브라우저에서는 `@zwire/core/protocol/transports`의 `createWebSocketFrameAdapter`와 `@zwire/{react,vue,solid,svelte}/protocol`의 `useWireSession`을 연결합니다. `autoResume`이 기본 `true`이므로 재연결 시 `hello(afterSeq, sessionId)`가 자동 전송되며, 액터가 유지된 경우 `ReplayLog`에서 누락 프레임만 증분 리플레이되고, 축출 후 재시작된 경우 진행 중인 `OptimisticLayer`를 유지한 채 `snapshot` 위로 자동 리베이스됩니다.
+브라우저에서는 `@zwire/core/protocol/transports`의 `createWebSocketFrameAdapter`와 `@zwire/{react,vue,solid,svelte}/protocol`의 `useWireSession`을 연결합니다. `autoResume`이 기본 `true`이므로 재연결 시 `hello(afterSeq, sessionId)`를 자동으로 보내 누락 프레임이나 스냅샷을 받고, 이어서 응답받지 못한 트랜잭션을 다시 보냅니다. `session.unansweredCount`로 아직 응답받지 못한 트랜잭션 수를 알 수 있어 "저장 중…" 표시에 쓸 수 있습니다.
 
 ---
 
@@ -217,16 +222,17 @@ const session = createWireSession(scope, adapter, {
 });
 ```
 
-서버는 SSE 스트림으로 `data: <WireFrame JSON>\n\n`을 전송하고, `POST` 엔드포인트에서 커맨드를 검증한 뒤 시퀀스 `patch` 또는 `ack`/`nack` 프레임을 브로드캐스트합니다.
+서버에서는 이벤트 스트림마다 어댑터를 하나씩 `connect`합니다. `send`는 `data: <WireFrame JSON>\n\n`을 쓰고, 해당 클라이언트의 `POST` 프레임은 어댑터가 `subscribe`에서 받은 리스너로 전달합니다.
 
 ---
 
 ## 5. 프로덕션 체크리스트
 
-- **로그 항목을 잃은 뒤 `sessionId` 재사용 금지:** 재시작한 서버가 이미 전송한 `ReplayLog` 프레임을 그대로 복원하지 못한다면 반드시 새 `sessionId`를 발급해 클라이언트가 `snapshot`으로 복구되도록 하세요.
-- **연결 끊김 시간에 맞춘 `ReplayLog` 크기 산정:** 모바일 일시 단절 시 스냅샷 재전송을 피할 만큼 충분히 크게 잡되, 윈도우 밖 `afterSeq`는 자동으로 `snapshot` 폴백됩니다.
+- **필요 없이 `logId` / `log_id`를 지정하지 않기:** 무작위 기본값 덕분에 프로세스를 시작할 때마다 새 로그가 되어 돌아온 클라이언트가 `snapshot`으로 복구됩니다. 이미 보낸 프레임을 하나도 잃지 않고 상태와 `initialSeq`를 복원할 때만 식별자를 유지하세요.
+- **"한 번만 적용"은 프로세스가 살아 있는 동안만 보장:** 권한 노드는 결정을 메모리에 기억합니다(`historySize`, 기본 8192개 트랜잭션). 서버가 비정상 종료되어 응답이 유실되면 클라이언트는 새 권한 노드에 트랜잭션을 다시 보내고, 새 권한 노드는 이를 다시 결정합니다. 이것이 문제라면 상태와 함께 `txId`를 저장하고 `onTransaction`에서 확인하세요. 변경은 값을 대입하는 방식이므로, 그 사이 다른 쪽이 같은 키를 바꾸지 않았다면 반복해도 문제가 없습니다.
+- **연결 끊김 시간에 맞춘 리플레이 로그 크기 산정:** 모바일 일시 단절 시 스냅샷 재전송을 피할 만큼 `replaySize`(기본 커밋 1024개)를 크게 잡되, 윈도우 밖 `afterSeq`는 자동으로 `snapshot` 폴백됩니다.
 - **64비트 `WireSeq` (`number | bigint`) 무손실 유지:** 서버가 `2^53 - 1`을 초과하는 64비트 DB/Snowflake LSN을 사용한다면 `lastAppliedSeq`를 `Number(...)`로 강제 변환하지 마세요.
-- **피어별 `txId` 네임스페이스 분리:** 에코 억제가 피어 간 충돌하지 않도록 `createTxId`에 피어 고유 접두사(`cli_<peer>_<n>`, `srv_<n>`)를 부여하세요.
+- **같은 `txId`를 두 번 쓰지 않기:** 권한 노드는 이미 아는 `txId`를 재전송으로 보고 적용하지 않습니다. 기본 ID는 고유합니다. `createTxId`를 직접 지정한다면 사용자·기기 이름과 페이지를 열 때마다 처음부터 세는 카운터만으로는 부족하며, 세션마다 무작위 값을 포함해야 합니다.
 - **Rust 콜백 중 뮤텍스 점유 금지:** `on_frame(&frame)` 호출이나 `SyncScope` 쓰기 전에 반드시 `Arc` 리스너를 복제하고 `MutexGuard`를 해제하세요.
 
 관련 문서: [와이어 프로토콜 & 교차 언어 동기화](/ko/guides/wire-and-sync/), [옵티미스틱 레이어 & STM Draft](/ko/guides/optimistic-tx/), [Wire Protocol v5](/ko/protocol/specification/).

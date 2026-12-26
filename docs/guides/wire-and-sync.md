@@ -31,19 +31,25 @@ console.log(clientBalance.get()); // 1500
 
 ## Reconnects, restarts, and acknowledgements
 
-`createWireSession` (TS) and `WireSession` / `SyncWireSession` (Rust) resume from the last sequence number they applied. A number only has a meaning within one `ReplayLog`, so give the server a `sessionId` that lives and dies with its log. After a restart with a new log, returning clients then get a snapshot instead of a replay of unrelated frames.
+`createWireSession` (TS) and `WireSession` / `SyncWireSession` (Rust) resume from the last sequence number they applied. On the server, one `createWireAuthority` (TS, `@zwire/core/protocol/authority`) or `create_wire_authority` / `create_sync_wire_authority` (Rust) per scope serves all clients. It logs every commit once, encodes it once, and names its log, so that clients which return after a restart get a snapshot instead of a replay of unrelated frames.
 
 ```ts
-const session = createWireSession(scope, adapter, {
-  role: 'server',
-  replayLog: new ReplayLog(256),
-  // New log, new identity. Share it between all sessions on this log, and persist both together if
-  // the log survives restarts.
-  sessionId: crypto.randomUUID(),
+import { createWireAuthority } from '@zwire/core/protocol/authority';
+
+const authority = createWireAuthority(scope, {
+  collections: { orders },
+  onTransaction(tx) {
+    if (isAllowed(tx)) tx.accept();
+    else tx.reject('CONFLICT', { reason: 'stale price' });
+  },
 });
+// For each connection. Dispose the returned peer when it closes.
+const peer = authority.connect(adapter);
 ```
 
-An `ack` without patches commits exactly what `sendOptimistic` sent, unless a newer value for the same key arrived in the meantime. If the server stored something else, or if others write the same keys concurrently, pass the resulting values: `session.ack(txId, { patches })`. A transaction that you send yourself and only bind with `bindOptimistic(txId, layer)` always needs those patches (or a sequenced broadcast under the same `txId`): the session never saw what was sent, so a plain `ack` removes the layer and commits nothing. The [protocol specification](../../spec/protocol.md) lists the precise rules.
+A client keeps every write, plain or optimistic, until the authority has answered it. After a reconnect it catches up first and then sends the unanswered ones again, and the authority applies each of them once. Until then the client's own plain writes stay visible on top of what others have committed before them. If the authority refuses one, its value comes back and `onRejected` is called.
+
+If you answer transactions yourself, on a session for a single peer (`role: 'server'`), three rules matter. Give it a `sessionId` that lives and dies with its `ReplayLog`. Do not share that log between several sessions on one scope: each would log every commit. And send the right patches: an `ack` without patches commits exactly what `sendOptimistic` sent, unless a newer value for the same key arrived in the meantime. If the server stored something else, or if others write the same keys concurrently, pass the resulting values: `session.ack(txId, { patches })`. A transaction that you send yourself and only bind with `bindOptimistic(txId, layer)` always needs those patches (or a sequenced broadcast under the same `txId`): the session never saw what was sent, so a plain `ack` removes the layer and commits nothing. The [protocol specification](../../spec/protocol.md) lists the precise rules.
 
 ## Lossless 64-bit integers (`i64` / `u64`)
 

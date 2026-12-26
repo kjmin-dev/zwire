@@ -6,19 +6,25 @@
 
 ## 1. Authority Topology
 
-A production Wire Protocol v5 authority has three pieces:
+A server is one **authority** per room or tenant, and one connection per client:
 
-1. **One authoritative scope per room/tenant:** `SyncScope` in multi-threaded Rust servers, or one `ReactiveScope` per Durable Object / actor in TypeScript edge workers.
-2. **One bounded `ReplayLog` and matching `sessionId`:** Pass an unprefixed identifier such as `boot_id` or `crypto.randomUUID()` to `session_id(...)` / `sessionId`. The server automatically advertises it on the wire as `log:<sessionId>`.
-3. **One `SyncWireSession` / `WireSession` per connected client** attached to that scope (or sharing a single log broadcast fan-out), disposed cleanly when the socket closes.
+1. **One authoritative scope:** a `SyncScope` in multi-threaded Rust servers, or one `ReactiveScope` per Durable Object / actor in TypeScript edge workers.
+2. **One authority on it:** `create_sync_wire_authority` (`create_wire_authority` for a single-threaded `Scope`) in Rust, or `createWireAuthority` from `@zwire/core/protocol/authority` in TypeScript. It lives as long as the scope and owns the replay log.
+3. **One `connect(adapter)` per client**, disposed when the socket closes.
 
-When a process restarts with a fresh in-memory `ReplayLog`, generating a new `sessionId` guarantees returning clients see a foreign `log:` identity and receive `welcome(resumed: false)` + `snapshot` instead of replaying unrelated sequence numbers.
+The authority takes care of what is easy to get wrong with one session per connection:
+
+- **Every commit is logged once**, whoever made it and whether or not anybody is connected. A client that was away gets exactly the commits it missed, or a snapshot if those are not in the log anymore.
+- **The work per commit does not multiply with the clients:** it is numbered, logged, and encoded once, and the same text goes to all of them.
+- **Lost writes are sent again and applied once.** Clients keep every write, plain or optimistic, until the authority has answered it, and repeat the unanswered ones after a reconnect. The authority recognizes them by `txId`.
+
+A client needs nothing but `createWireSession` / `create_wire_session` with its default capabilities. Do not attach server sessions (`role: 'server'`) with a shared `ReplayLog` to one scope to serve several clients: each of them would log every commit again.
 
 ---
 
-## 2. Rust `axum` WebSocket Authority (`SyncScope` + `SyncWireSession`)
+## 2. Rust `axum` WebSocket Authority (`SyncWireAuthority`)
 
-In Rust, implement `SyncWireFrameAdapter` over a bounded/unbounded channel (`tokio::sync::mpsc`) so `SyncWireSession::send` never blocks inside a reactive commit:
+Implement `SyncWireFrameAdapter` over a channel (`tokio::sync::mpsc`). `send` runs right after a commit, one call at a time and in the order of the log, so it has to hand the frame over and must not wait for the network:
 
 ```rust,ignore
 use std::sync::{Arc, Mutex};
@@ -31,13 +37,18 @@ use zwire::prelude::*;
 type FrameCallback = Arc<dyn Fn(&WireFrame) + Send + Sync>;
 
 struct WsFrameAdapter {
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::UnboundedSender<Arc<str>>,
     inbound: Arc<Mutex<Option<FrameCallback>>>,
 }
 
 impl SyncWireFrameAdapter for WsFrameAdapter {
     fn send(&self, frame: &WireFrame) {
-        let _ = self.tx.send(frame.to_json());
+        let _ = self.tx.send(frame.to_json().into());
+    }
+
+    // Frames for several clients: all of them get the same text.
+    fn send_shared(&self, frame: &SharedFrame) {
+        let _ = self.tx.send(frame.json());
     }
 
     fn subscribe(&self, on_frame: FrameCallback) -> SyncCleanupFn {
@@ -49,71 +60,74 @@ impl SyncWireFrameAdapter for WsFrameAdapter {
     }
 }
 
-pub async fn handle_socket(
-    socket: WebSocket,
-    scope: SyncScope,
-    orders: SyncReactiveCollection<Order, String, fn(&Order) -> String, fn(&Order, &Order) -> core::cmp::Ordering>,
-    boot_id: String,
-) {
-    let (mut ws_sink, mut ws_stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let inbound: Arc<Mutex<Option<FrameCallback>>> = Arc::new(Mutex::new(None));
+// Once per room. The log gets a new random identity with each start of the process.
+pub fn create_room(scope: &SyncScope, orders: Orders) -> Arc<SyncWireAuthority> {
+    let options = SyncWireAuthorityOptions::new()
+        .replay_size(1024)
+        .bind_collection("orders", orders)
+        .on_transaction(|tx| {
+            if is_allowed(tx.patches(), tx.collections()) {
+                tx.accept();
+            } else {
+                tx.reject(WireErrorCode::Conflict, Some("stale price".into()), Some(false));
+            }
+        });
+    Arc::new(create_sync_wire_authority(scope, options))
+}
 
-    // Each restart allocates a new `boot_id` (emitted on the wire as `log:<boot_id>`).
-    let mut session = create_sync_wire_session(
-        &scope,
-        WsFrameAdapter { tx, inbound: Arc::clone(&inbound) },
-        SyncWireSessionOptions::new()
-            .role(WireSessionRole::Server)
-            .peer_id("axum-authority")
-            .session_id(boot_id)
-            .replay_log(ReplayLog::new(512))
-            .field_deltas(true)
-            .bind_collection("orders", orders),
-    );
+// Once per client.
+pub async fn handle_socket(socket: WebSocket, room: Arc<SyncWireAuthority>) {
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
+    let inbound: Arc<Mutex<Option<FrameCallback>>> = Arc::default();
+    // Disconnects when it is dropped.
+    let _peer = room.connect(WsFrameAdapter { tx, inbound: Arc::clone(&inbound) });
 
     let writer = tokio::spawn(async move {
         while let Some(json) = rx.recv().await {
-            if ws_sink.send(Message::Text(json.into())).await.is_err() {
+            if ws_sink.send(Message::Text((&*json).into())).await.is_err() {
                 break;
             }
         }
     });
 
-    while let Some(Ok(Message::Text(text))) = ws_stream.next().await {
+    while let Some(Ok(message)) = ws_stream.next().await {
+        let Message::Text(text) = message else { continue };
         if let Ok(frame) = WireFrame::from_json(text.as_str()) {
-            // Release the mutex before invoking `cb(&frame)` to stay deadlock-free.
-            let cb = inbound.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(cb) = cb {
-                cb(&frame);
+            // Release the mutex before the call: it may run transactions and effects.
+            let on_frame = inbound.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(on_frame) = on_frame {
+                on_frame(&frame);
             }
         }
     }
-
-    session.dispose();
     writer.abort();
 }
 ```
 
-### Validating optimistic client mutations
+Use a bounded channel and close the connection when it is full if clients may be too slow for an unbounded queue. They get what they missed when they return.
 
-When a client sends a `patch` with `requiresAck: true`, validate the business invariant against `scope` before deciding:
+### Deciding on transactions
 
-- **Accepted as sent:** commit the authoritative change and reply with `session.ack(tx_id, Some(seq), None, None)` so the client settles its `OptimisticLayer` atomically.
-- **Accepted with server-adjusted values:** pass the authoritative `Some(patches)` (and optional `Some(collections)`) to `session.ack(...)`.
-- **Rejected:** reply with `session.nack_with_collections(tx_id, WireErrorCode::Conflict, Some("stale price".into()), None, Some(false), corrective_patches, corrective_collections)` so the client reverts its optimistic layer and converges in one batch.
+Without `on_transaction` every change of a shared key or collection is accepted. With it, each transaction is handed over once as a `SyncWireTransaction`, which may be moved to another thread or task and decided later:
+
+- **`tx.accept()`** commits what the client sent.
+- **`tx.accept_with(|| { … })`** commits what the closure writes to the scope instead. The client gets the resulting values.
+- **`tx.reject(code, reason, retryable)`** commits nothing, and the client goes back to the current values. Dropping the transaction does the same.
+
+A client is told about refused optimistic transactions through their layer, and about refused plain writes through `on_rejected` / `onRejected`.
+
+To show or accept only some keys, connect the client with `room.connect_filtered(adapter, filter)`. Share one `filter` between the clients with the same rights, so that they share the encoded frames, too.
 
 ---
 
-## 3. Cloudflare Workers & Durable Objects (`ReactiveScope` + `createWireSession`)
+## 3. Cloudflare Workers & Durable Objects (`createWireAuthority`)
 
-Cloudflare Durable Objects provide single-threaded actor isolation that maps 1:1 to a `ReactiveScope` and `ReplayLog`. Persist committed state with `dehydrate(scope)` and allocate a fresh `sessionId` whenever an evicted actor wakes with a cold `ReplayLog`:
+A Durable Object is a single-threaded actor, which maps 1:1 to a `ReactiveScope` with its authority. Persist committed state with `dehydrate(scope)`. An evicted actor wakes up with a new authority and thereby a new log, so that returning clients get a snapshot:
 
 ```ts
 import { createScope, disposeScope, type ReactiveScope } from '@zwire/core';
 import {
-  ReplayLog,
-  createWireSession,
   decodeFrame,
   dehydrate,
   encodeFrame,
@@ -121,54 +135,46 @@ import {
   hydrate,
   type HydratedState,
   type WireFrame,
-  type WireSessionHandle,
 } from '@zwire/core/protocol';
+import { createWireAuthority, type WireAuthorityHandle } from '@zwire/core/protocol/authority';
 
 export class RoomAuthority {
   private readonly scope: ReactiveScope;
-  private readonly replayLog = new ReplayLog(256);
-  // New in-memory ReplayLog => new sessionId (advertised as `log:<id>` on the wire).
-  private readonly logId = crypto.randomUUID();
-  private readonly sessions = new Map<WebSocket, WireSessionHandle>();
+  private readonly authority: WireAuthorityHandle;
 
   constructor(initialSnapshot?: HydratedState) {
     this.scope = createScope();
     if (initialSnapshot) hydrate(this.scope, initialSnapshot);
-    hydratable('balance', 1000, { scope: this.scope });
+    const balance = hydratable('balance', 1000, { scope: this.scope });
+    // Names a new log by default, which is right after an eviction.
+    this.authority = createWireAuthority(this.scope, {
+      onTransaction(tx) {
+        const next = tx.patches.find((p) => p.key === 'balance')?.value;
+        if (typeof next === 'number' && next < 0) tx.reject('CONFLICT', { reason: 'overdrawn' });
+        else if (typeof next === 'number') tx.accept(() => balance.set(Math.min(next, 5000)));
+        else tx.accept();
+      },
+    });
   }
 
   attachSocket(ws: WebSocket): void {
     let onFrame: ((frame: WireFrame) => void) | undefined;
-    const session = createWireSession(
-      this.scope,
-      {
-        send(frame) {
-          if (ws.readyState === WebSocket.OPEN) ws.send(encodeFrame(frame));
-        },
-        subscribe(listener) {
-          onFrame = listener;
-          return () => {
-            onFrame = undefined;
-          };
-        },
+    const peer = this.authority.connect({
+      send(frame) {
+        // Encoded once for all clients that get this frame.
+        if (ws.readyState === WebSocket.OPEN) ws.send(encodeFrame(frame));
       },
-      {
-        role: 'server',
-        peerId: 'room-do',
-        sessionId: this.logId,
-        replayLog: this.replayLog,
-        fieldDeltas: true,
+      subscribe(listener) {
+        onFrame = listener;
+        return () => {
+          onFrame = undefined;
+        };
       },
-    );
-
-    this.sessions.set(ws, session);
+    });
     ws.addEventListener('message', (ev) => {
       if (typeof ev.data === 'string') onFrame?.(decodeFrame(ev.data));
     });
-    ws.addEventListener('close', () => {
-      this.sessions.delete(ws);
-      session.dispose();
-    });
+    ws.addEventListener('close', () => peer.dispose());
   }
 
   checkpoint(): HydratedState {
@@ -176,14 +182,13 @@ export class RoomAuthority {
   }
 
   dispose(): void {
-    for (const session of this.sessions.values()) session.dispose();
-    this.sessions.clear();
+    this.authority.dispose();
     disposeScope(this.scope);
   }
 }
 ```
 
-On the browser side, pair this with `createWebSocketFrameAdapter` (`@zwire/core/protocol/transports`) and `useWireSession` (`@zwire/{react,vue,solid,svelte}/protocol`). Because `autoResume` defaults to `true`, a reconnecting client sends `hello(afterSeq, sessionId)` automatically: if the Durable Object stayed warm, missing frames replay incrementally from `ReplayLog`; if it evicted and restarted with a new `logId`, the client receives `welcome(resumed: false)` + `snapshot` while keeping in-flight `OptimisticLayer` edits rebased on top.
+On the browser side, pair this with `createWebSocketFrameAdapter` (`@zwire/core/protocol/transports`) and `useWireSession` (`@zwire/{react,vue,solid,svelte}/protocol`). Because `autoResume` defaults to `true`, a reconnecting client sends `hello(afterSeq, sessionId)` by itself, gets the missing frames or a snapshot, and then repeats what was not answered. `session.unansweredCount` tells how many transactions are still on their way, for example to show "saving…".
 
 ---
 
@@ -212,16 +217,17 @@ const session = createWireSession(scope, adapter, {
 });
 ```
 
-Server endpoints emit `data: <WireFrame JSON>\n\n` on the SSE stream and validate `POST` frames before broadcasting sequenced `patch` or `ack`/`nack` replies down the stream.
+On the server, `connect` one adapter per event stream whose `send` writes `data: <WireFrame JSON>\n\n`, and pass the frames of the `POST` requests of that client to the listener the adapter got in `subscribe`.
 
 ---
 
 ## 5. Production Checklist
 
-- **Never reuse a `sessionId` after losing log entries:** If a restarted process cannot restore the exact `ReplayLog` frames that were already sent, generate a new `sessionId` so returning clients always recover via `snapshot`.
-- **Size `ReplayLog` to your disconnect window:** A larger buffer avoids `snapshot` transfers after brief mobile drops; evicted `afterSeq` requests fall back to `snapshot` automatically.
+- **Do not set `logId` / `log_id` without need:** The random default gives every start of the process a new log, so that returning clients recover by `snapshot`. Keep the identity only if you also restore the state and `initialSeq` without losing a frame that was already sent.
+- **Exactly once ends with the process:** The authority remembers its decisions in memory (`historySize`, 8192 transactions by default). A client whose answer got lost because the server crashed repeats its transaction to the new authority, which decides it again. If that matters, store the `txId`s together with the state and check them in `onTransaction`. The changes set values, so repeating one does no harm unless somebody else has changed the same key in between.
+- **Size the replay log to your disconnect window:** A larger `replaySize` (1024 commits by default) avoids `snapshot` transfers after brief mobile drops; evicted `afterSeq` requests fall back to `snapshot` automatically.
 - **Keep `WireSeq` lossless (`number | bigint`):** Do not coerce `lastAppliedSeq` or `ReplayLog` sequence numbers with `Number(...)` if your server initializes LSNs from 64-bit database/Snowflake counters above `2^53 - 1`.
-- **Namespace `txId` per peer:** Configure `createTxId` with a peer-unique prefix (e.g. `cli_<peer>_<n>`, `srv_<n>`) so outbound echo suppression never collides across peers.
+- **Never use a `txId` twice:** The authority takes a known one for a repeat and does not apply it. The default ids are unique. A custom `createTxId` needs something random per session, not only a user or device name and a counter that starts over with every page load.
 - **Never hold mutexes across callbacks in Rust:** Always clone `Arc` listeners and drop `MutexGuard` before invoking `on_frame(&frame)` or mutating `SyncScope`.
 
 See also: [Wire Protocol & Cross-Language Sync](wire-and-sync.md), [Optimistic Layers & STM Drafts](optimistic-tx.md), and the [Wire Protocol v5](../../spec/protocol.md) specification.
