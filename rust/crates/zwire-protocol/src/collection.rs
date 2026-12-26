@@ -18,6 +18,7 @@ use zwire_core::internal::{
 };
 use zwire_core::{CleanupFn, ErrorSource, Scope};
 
+use crate::outbox::Row;
 use crate::sync_bridge::{MAX_SENT_TX_IDS, PatchOrigin};
 use crate::wire::{JsonError, WireError, WireValue};
 
@@ -352,6 +353,15 @@ pub trait CollectionBridgeTarget: 'static {
     fn snapshot_wire(&self) -> Vec<WireValue>;
     /// Replaces all rows from a `snapshot` frame payload.
     fn replace_snapshot(&self, rows: &[WireValue]) -> Result<(), WireError>;
+    /// Wire id of the row that `item` encodes. By default its field `id`.
+    fn row_id(&self, item: &WireValue) -> Option<WireValue> {
+        item.as_object()?.get("id").cloned()
+    }
+    /// The row that has the wire id `id` now. Searches a snapshot by default.
+    fn read_row(&self, id: &WireValue) -> Option<WireValue> {
+        let mut rows = self.snapshot_wire().into_iter();
+        rows.find(|row| self.row_id(row).as_ref() == Some(id))
+    }
     /// Whether `subscribe_changes` itself leaves out what the subscribing bridge wrote through
     /// `apply_patch` and `replace_snapshot` (see `change_origin` in `zwire_core::internal`), no
     /// matter when it delivers the change.
@@ -377,6 +387,15 @@ pub trait SyncCollectionBridgeTarget: Send + Sync + 'static {
     fn snapshot_wire(&self) -> Vec<WireValue>;
     /// Replaces all rows from a `snapshot` frame payload.
     fn replace_snapshot(&self, rows: &[WireValue]) -> Result<(), WireError>;
+    /// Wire id of the row that `item` encodes. By default its field `id`.
+    fn row_id(&self, item: &WireValue) -> Option<WireValue> {
+        item.as_object()?.get("id").cloned()
+    }
+    /// The row that has the wire id `id` now. Searches a snapshot by default.
+    fn read_row(&self, id: &WireValue) -> Option<WireValue> {
+        let mut rows = self.snapshot_wire().into_iter();
+        rows.find(|row| self.row_id(row).as_ref() == Some(id))
+    }
     /// Whether `subscribe_changes` itself leaves out what the subscribing bridge wrote through
     /// `apply_patch` and `replace_snapshot` (see `change_origin` in `zwire_core::internal`), no
     /// matter when and on which thread it delivers the change.
@@ -388,25 +407,54 @@ pub trait SyncCollectionBridgeTarget: Send + Sync + 'static {
     }
 }
 
+/// Coalesced changes of one transaction with the ids of their rows.
+pub(crate) fn local_rows(
+    entries: BTreeMap<String, Vec<CollectionWireDelta>>,
+    tx_id: &str,
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (name, deltas) in entries {
+        for delta in coalesce_collection_deltas(&deltas) {
+            let (name, origin, tx_id) = (name.clone(), PatchOrigin::Local, tx_id.to_owned());
+            rows.push(match delta {
+                CollectionWireDelta::Upsert { id, item } => Row {
+                    id: Some(id.to_json()),
+                    patch: CollectionPatch::upsert(name, item, origin, tx_id),
+                },
+                CollectionWireDelta::Delete(id) => Row {
+                    id: Some(id.to_json()),
+                    patch: CollectionPatch::delete(name, id, origin, tx_id),
+                },
+                CollectionWireDelta::Clear => Row {
+                    id: None,
+                    patch: CollectionPatch::clear(name, origin, tx_id),
+                },
+            });
+        }
+    }
+    rows
+}
+
 /// Coalesced patches for the local changes of one transaction.
 pub(crate) fn local_patches(
     entries: BTreeMap<String, Vec<CollectionWireDelta>>,
     tx_id: &str,
 ) -> Vec<CollectionPatch> {
-    let mut patches = Vec::new();
-    for (name, deltas) in entries {
-        for delta in coalesce_collection_deltas(&deltas) {
-            let (name, origin, tx_id) = (name.clone(), PatchOrigin::Local, tx_id.to_owned());
-            patches.push(match delta {
-                CollectionWireDelta::Upsert { item, .. } => {
-                    CollectionPatch::upsert(name, item, origin, tx_id)
-                }
-                CollectionWireDelta::Delete(id) => CollectionPatch::delete(name, id, origin, tx_id),
-                CollectionWireDelta::Clear => CollectionPatch::clear(name, origin, tx_id),
-            });
-        }
-    }
-    patches
+    let rows = local_rows(entries, tx_id).into_iter();
+    rows.map(|row| row.patch).collect()
+}
+
+/// Id of the row that `patch` changes, in canonical JSON. `row_id` finds the one of an item.
+pub(crate) fn patch_row_id(
+    patch: &CollectionPatch,
+    row_id: impl FnOnce(&WireValue) -> Option<WireValue>,
+) -> Option<String> {
+    let id = match patch.op {
+        CollectionPatchOp::Upsert => row_id(patch.item.as_ref()?)?,
+        CollectionPatchOp::Delete => return Some(patch.id.as_ref()?.to_json()),
+        CollectionPatchOp::Clear => return None,
+    };
+    Some(id.to_json())
 }
 
 /// Transport adapter exchanging [`CollectionPatch`] batches on a single-threaded [`Scope`].

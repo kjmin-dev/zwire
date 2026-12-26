@@ -737,6 +737,15 @@ where
             })
     }
 
+    fn row_id(&self, item: &zwire_protocol::WireValue) -> Option<zwire_protocol::WireValue> {
+        let row = T::from_wire(item).ok()?;
+        Some((self.id)(&row).to_wire())
+    }
+
+    fn read_row(&self, id: &zwire_protocol::WireValue) -> Option<zwire_protocol::WireValue> {
+        Some(self.get(&K::from_wire(id).ok()?)?.to_wire())
+    }
+
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
         self.get_range(0, usize::MAX)
             .into_iter()

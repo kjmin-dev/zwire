@@ -20,12 +20,15 @@ use zwire_core::internal::{
 };
 use zwire_core::{Atom, CleanupFn, ErrorSource, HookGuard, NodeId, Scope};
 
+use crate::authority_state::SharedFrame;
 use crate::collection::{
-    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, local_patches,
+    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, local_rows, patch_row_id,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
+use crate::outbox::Sent;
 use crate::session_state::{
-    Delivery, HeldPanic, Position, SessionState, is_foreign_log, log_name, replay_after, unsent,
+    Delivery, HeldPanic, Position, SessionState, answer_capabilities, is_foreign_log, log_name,
+    own_capabilities, replay_after, unsent,
 };
 use crate::ssr::{WireRegistry, dehydrate, delete_keyed, hydrate};
 use crate::sync_bridge::{
@@ -246,6 +249,11 @@ impl OptimisticSettlement for SettlementCallbacks {
 pub trait WireFrameAdapter: 'static {
     /// Sends a single v5 [`WireFrame`] to the remote peer.
     fn send(&self, frame: &WireFrame);
+    /// Sends a frame that a [`WireAuthority`](crate::WireAuthority) also sends to other peers.
+    /// Override it to pass on [`SharedFrame::json`], which is encoded once for all of them.
+    fn send_shared(&self, frame: &SharedFrame) {
+        self.send(frame.frame());
+    }
     /// Subscribes to inbound v5 [`WireFrame`] messages and returns a teardown closure.
     fn subscribe(&self, on_frame: Box<dyn Fn(&WireFrame)>) -> CleanupFn;
 }
@@ -271,6 +279,7 @@ pub struct WireSessionOptions {
     heartbeat_ms: Option<u64>,
     on_gap: Option<Rc<dyn Fn(u64, u64)>>,
     on_protocol_error: Option<Rc<dyn Fn(&WireFrame)>>,
+    on_rejected: Option<Rc<dyn Fn(&WireFrame)>>,
 }
 
 impl Default for WireSessionOptions {
@@ -285,6 +294,7 @@ impl Default for WireSessionOptions {
                 WireCapability::Fields,
                 WireCapability::Heartbeat,
                 WireCapability::Resume,
+                WireCapability::Retry,
                 WireCapability::Tombstone,
             ],
             auto_handshake: true,
@@ -302,6 +312,7 @@ impl Default for WireSessionOptions {
             heartbeat_ms: None,
             on_gap: None,
             on_protocol_error: None,
+            on_rejected: None,
         }
     }
 }
@@ -438,6 +449,13 @@ impl WireSessionOptions {
         self
     }
 
+    /// Callback invoked with the `nack` that refused plain writes. Their keys and rows have the
+    /// values of the server again.
+    pub fn on_rejected(mut self, f: impl Fn(&WireFrame) + 'static) -> Self {
+        self.on_rejected = Some(Rc::new(f));
+        self
+    }
+
     /// Callback invoked on inbound `WireFrame::Error` frames.
     pub fn on_protocol_error(mut self, f: impl Fn(&WireFrame) + 'static) -> Self {
         self.on_protocol_error = Some(Rc::new(f));
@@ -544,6 +562,25 @@ impl WireSession {
         }
         let frame = self.shared.borrow_mut().begin_resume(after_seq);
         self.adapter.send(&frame);
+    }
+
+    /// Number of transactions that were sent but not answered yet. Plain writes count if the peer
+    /// supports [`WireCapability::Retry`].
+    pub fn unanswered_count(&self) -> usize {
+        self.shared.borrow().unanswered_count()
+    }
+
+    /// Sends every unanswered transaction again, under its id. After a [`Self::handshake`] the
+    /// session does so itself if the peer supports [`WireCapability::Retry`]. Any other peer has to
+    /// recognize repeated ids.
+    pub fn resend(&self) {
+        if self.disposed.get() {
+            return;
+        }
+        let frames = self.shared.borrow_mut().resend(true);
+        for frame in &frames {
+            self.adapter.send(frame);
+        }
     }
 
     /// Sends a `ping` frame stamped with `now_ms`.
@@ -812,6 +849,34 @@ impl Drop for WireSession {
     }
 }
 
+/// A name that is random where there is a source of randomness.
+pub(crate) fn random_name(prefix: &str) -> String {
+    core::cfg_select! {
+        feature = "std" => {
+            use core::hash::BuildHasher;
+            use std::hash::RandomState;
+            format!("{prefix}_{:016x}", RandomState::new().hash_one(()))
+        }
+        _ => {
+            format!("{prefix}_peer")
+        }
+    }
+}
+
+/// `name` with a random suffix where there is a source of randomness.
+fn unique_prefix(name: &str) -> String {
+    core::cfg_select! {
+        feature = "std" => {
+            use core::hash::BuildHasher;
+            use std::hash::RandomState;
+            format!("{name}:{:08x}", RandomState::new().hash_one(()) >> 32)
+        }
+        _ => {
+            name.to_owned()
+        }
+    }
+}
+
 /// Connects `scope` to a v5 [`WireFrameAdapter`] with capability negotiation, monotonic `seq` +
 /// gap detection + `resume(afterSeq)`, `ack`/`nack` optimistic settlement, `ping`/`pong`, and
 /// structured `error` handling.
@@ -829,18 +894,8 @@ pub fn create_wire_session<A: WireFrameAdapter>(
         register(&reg);
     }
 
-    let peer_id = options.peer_id.unwrap_or_else(|| {
-        #[cfg(feature = "std")]
-        {
-            use core::hash::BuildHasher;
-            use std::hash::RandomState;
-            format!("rs_{:016x}", RandomState::new().hash_one(()))
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            String::from("rs_peer")
-        }
-    });
+    let named = options.peer_id.is_some();
+    let peer_id = options.peer_id.unwrap_or_else(|| random_name("rs"));
 
     let adapter: Rc<dyn WireFrameAdapter> = Rc::new(adapter);
     let filter = options.filter;
@@ -849,20 +904,28 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let collections = Rc::new(options.collections);
     let field_deltas_override = options.field_deltas;
     let on_delete = options.on_delete;
-    let local_capabilities = options.capabilities;
+    let local_capabilities = own_capabilities(options.capabilities, options.create_tx_id.is_some());
     let own_log = options.session_id.as_deref().map(log_name);
     let replay_log = options.replay_log;
     let max_gap_buffer = options.max_gap_buffer;
     let heartbeat_ms = options.heartbeat_ms;
     let on_gap = options.on_gap;
     let on_protocol_error = options.on_protocol_error;
+    let on_rejected = options.on_rejected;
+    let offers_retry = local_capabilities.contains(&WireCapability::Retry);
 
+    // An authority recognizes repeated ids, and `peer_id` may outlive this session.
+    let tx_prefix = if named {
+        unique_prefix(&peer_id)
+    } else {
+        peer_id.clone()
+    };
     let tx_seq = Rc::new(Cell::new(0u64));
     let mk_tx_id: Rc<dyn Fn() -> String> = if let Some(f) = options.create_tx_id {
         f
     } else {
         let seq = Rc::clone(&tx_seq);
-        let prefix = peer_id.clone();
+        let prefix = tx_prefix;
         Rc::new(move || {
             seq.update(|n| n + 1);
             format!("{prefix}:{}", seq.get())
@@ -872,6 +935,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
     let shared = Rc::new(RefCell::new(SessionShared::new(
         options.initial_seq,
         options.session_id,
+        offers_retry,
     )));
 
     let pending: Rc<RefCell<BTreeMap<String, PendingLocalPatch>>> =
@@ -903,11 +967,17 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             let col_entries = core::mem::take(&mut *pending_collections.borrow_mut());
             let tx_id = mk_tx_id();
             let patches = materialize_pending_patches(entries, &tx_id);
-            let col_patches = local_patches(col_entries, &tx_id);
-            if patches.is_empty() && col_patches.is_empty() {
+            let rows = local_rows(col_entries, &tx_id);
+            if patches.is_empty() && rows.is_empty() {
                 return;
             }
-            shared.borrow_mut().sent_local(&tx_id, &patches);
+            let col_patches: Vec<_> = rows.iter().map(|row| row.patch.clone()).collect();
+            let sent = Sent {
+                patches: patches.clone(),
+                rows,
+            };
+            let answerable = replay_log.is_none();
+            shared.borrow_mut().sent_local(&tx_id, sent, answerable);
             let frame = if let Some(log) = &replay_log {
                 let frame = log
                     .borrow_mut()
@@ -1139,6 +1209,22 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             }
         };
 
+    // Ids of inbound rows, which only matter while unanswered writes hold some of them.
+    let row_ids = {
+        let shared = Rc::clone(&shared);
+        let collections = Rc::clone(&collections);
+        move |rows: &[CollectionPatch]| -> Vec<Option<String>> {
+            if rows.is_empty() || !shared.borrow().holds_rows() {
+                return Vec::new();
+            }
+            let id = |row: &CollectionPatch| {
+                let target = collections.get(&row.collection)?;
+                patch_row_id(row, |item| target.row_id(item))
+            };
+            rows.iter().map(id).collect()
+        }
+    };
+
     let cleanup = {
         let weak_sc = scope.downgrade();
         let disposed = Rc::clone(&disposed);
@@ -1156,6 +1242,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             let shared = Rc::clone(&shared);
             let pending = Rc::clone(&pending);
             let transact = transact.clone();
+            let row_ids = row_ids.clone();
             move |sc: &Scope, held: &mut HeldPanic, frame: &WireFrame| {
                 let WireFrame::Patch {
                     tx_id,
@@ -1168,17 +1255,24 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     return;
                 };
                 let unsent = unsent(&*pending.borrow());
-                let plan =
-                    shared
-                        .borrow_mut()
-                        .plan_patch(tx_id, *seq, patches, collections, &unsent);
+                let ids = row_ids(collections);
+                let plan = shared.borrow_mut().plan_patch(
+                    tx_id,
+                    *seq,
+                    patches,
+                    collections,
+                    &ids,
+                    &unsent,
+                );
                 if plan.is_empty() && plan.settlement.is_none() {
                     shared.borrow_mut().commit_patch(tx_id, *seq, &plan);
                     return;
                 }
                 transact(sc, held, plan, true, &|plan| {
-                    if let Some(plan) = plan {
-                        shared.borrow_mut().commit_patch(tx_id, *seq, plan);
+                    let mut st = shared.borrow_mut();
+                    match plan {
+                        Some(plan) => st.commit_patch(tx_id, *seq, plan),
+                        None => st.abandon_patch(tx_id),
                     }
                 });
             }
@@ -1255,6 +1349,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             let Some(sc) = weak_sc.upgrade() else {
                 return;
             };
+            shared.borrow_mut().hear(frame);
             let mut held = HeldPanic::default();
             let send_welcome = |capabilities: Vec<WireCapability>, resumed: Option<bool>| {
                 let seq = replay_log.as_ref().map_or_else(
@@ -1277,7 +1372,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     session_id: theirs,
                     ..
                 } => {
-                    let negotiated = negotiate_capabilities(&local_caps, capabilities);
+                    let negotiated = answer_capabilities(&local_caps, capabilities);
                     let foreign = is_foreign_log(theirs.as_ref(), own_log.as_ref());
                     let replay = after_seq.and_then(|after| {
                         if foreign {
@@ -1341,11 +1436,13 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                     collections: snap_cols,
                 } => {
                     let mut committed = false;
+                    let unsent = unsent(&*pending.borrow());
+                    let state_below = shared.borrow_mut().plan_snapshot(*seq, state, &unsent);
                     held.guard(|| {
                         let prev = applying_remote.replace(true);
                         let _guard = DropGuard::new(prev, |p| applying_remote.set(p));
                         sc.batch(|| {
-                            hydrate(&sc, state.clone());
+                            hydrate(&sc, state_below);
                             for (name, rows) in snap_cols {
                                 if let Some(f) = &filter
                                     && !f(name)
@@ -1354,7 +1451,9 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                                 }
                                 if let Some(target) = collections.get(name)
                                     && let Err(err) = with_change_origin(&sc, origin, || {
-                                        target.replace_snapshot(rows)
+                                        target.replace_snapshot(rows)?;
+                                        let kept = shared.borrow().held_rows(name);
+                                        kept.iter().try_for_each(|row| target.apply_patch(row))
                                     })
                                 {
                                     report_error(
@@ -1395,7 +1494,7 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                             // A snapshot cannot name its log, so introduce the new one first.
                             let mut caps = shared.borrow().negotiated.clone();
                             if caps.is_empty() {
-                                caps = negotiate_capabilities(&local_caps, &local_caps);
+                                caps = answer_capabilities(&local_caps, &local_caps);
                             }
                             send_welcome(caps, Some(false));
                         }
@@ -1417,6 +1516,19 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                 } => {
                     let confirms = matches!(frame, WireFrame::Ack { .. });
                     let unsent = unsent(&*pending.borrow());
+                    let ids = row_ids(collections.as_deref().unwrap_or(&[]));
+                    // The answer to an open handshake closes the gap, too.
+                    let recovers = shared.borrow().state != WireSessionState::Handshaking;
+                    let defers = shared.borrow_mut().defers_answer(confirms, tx_id, *seq);
+                    if defers {
+                        if let Some(seq) = seq
+                            && recovers
+                        {
+                            recover_gap(&mut held, *seq);
+                        }
+                        held.release();
+                        return;
+                    }
                     let (ahead, plan) = {
                         let mut st = shared.borrow_mut();
                         let plan = st.plan_answer(
@@ -1425,10 +1537,12 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                             *seq,
                             patches.as_deref().unwrap_or(&[]),
                             collections.as_deref().unwrap_or(&[]),
+                            &ids,
                             &unsent,
                         );
                         (st.is_ahead(*seq), plan)
                     };
+                    let refused = matches!(plan.plain, Some((_, true)));
                     transact(&sc, &mut held, plan, confirms, &|plan| {
                         let mut st = shared.borrow_mut();
                         match plan {
@@ -1436,8 +1550,21 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                             None => st.abandon(tx_id),
                         }
                     });
+                    if refused {
+                        if let Some(cb) = &on_rejected {
+                            held.guard(|| cb(frame));
+                        } else {
+                            let nack = frame.to_json();
+                            let message = format!("zwire-protocol: refused by the server: {nack}");
+                            report_error(&sc, &message, ErrorSource::Effect);
+                        }
+                    }
                     match seq {
-                        Some(seq) if ahead => recover_gap(&mut held, *seq),
+                        Some(seq) if ahead => {
+                            if recovers {
+                                recover_gap(&mut held, *seq);
+                            }
+                        }
                         _ => drain_gap(&sc, &mut held),
                     }
                 }
@@ -1481,6 +1608,10 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                         );
                     }
                 }
+            }
+            let again = shared.borrow_mut().due_resends();
+            for frame in &again {
+                adapter.send(frame);
             }
             held.release();
         }))

@@ -803,12 +803,85 @@ fn run_session_cases<P: SessionPeer>(new_peer: impl Fn(&BTreeMap<String, WireVal
     }
 }
 
+/// What the peer of a session case supports.
+fn capabilities(case: &BTreeMap<String, WireValue>) -> Vec<WireCapability> {
+    let Some(names) = case.get("capabilities") else {
+        return vec![WireCapability::Ack, WireCapability::Resume];
+    };
+    let names = names.as_array().unwrap().iter();
+    names
+        .map(|name| WireCapability::parse(name.as_str().unwrap()).unwrap())
+        .collect()
+}
+
+/// One authority under test, driven by `wireAuthorityCases`.
+trait AuthorityUnderTest {
+    fn write(&self, key: &str, value: WireValue);
+    fn connect(&mut self, peer: &str, keys: Option<Vec<String>>);
+    fn disconnect(&mut self, peer: &str);
+    fn deliver(&self, peer: &str, frame: &WireFrame);
+    fn state(&self) -> BTreeMap<String, WireValue>;
+    fn seq(&self) -> u64;
+    fn take_sent(&self) -> BTreeMap<String, Vec<WireValue>>;
+}
+
+fn run_authority_cases<A: AuthorityUnderTest>(new: impl Fn(&BTreeMap<String, WireValue>) -> A) {
+    let root = WireValue::from_json(SPEC_JSON).unwrap();
+    for case in root.as_object().unwrap()["wireAuthorityCases"]
+        .as_array()
+        .unwrap()
+    {
+        let case = case.as_object().unwrap();
+        let name = case["name"].as_str().unwrap();
+        let mut authority = new(case);
+        for (i, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let at = format!("{name}, step {i}");
+            let step = step.as_object().unwrap();
+            let part = |name| step.get(name).map(|part| part.as_object().unwrap());
+            if let Some(write) = part("write") {
+                authority.write(write["key"].as_str().unwrap(), write["value"].clone());
+            }
+            if let Some(connect) = part("connect") {
+                let keys = connect.get("keys").map(|keys| {
+                    let keys = keys.as_array().unwrap().iter();
+                    keys.map(|key| key.as_str().unwrap().to_owned()).collect()
+                });
+                authority.connect(connect["peer"].as_str().unwrap(), keys);
+            }
+            if let Some(peer) = step.get("disconnect") {
+                authority.disconnect(peer.as_str().unwrap());
+            }
+            if let Some(deliver) = part("deliver") {
+                let frame = WireFrame::from_json(&deliver["frame"].to_json()).unwrap();
+                authority.deliver(deliver["peer"].as_str().unwrap(), &frame);
+            }
+            let Some(expected) = part("expect") else {
+                continue;
+            };
+            if let Some(seq) = expected.get("seq") {
+                assert_eq!(authority.seq(), u64::from_wire(seq).unwrap(), "{at}");
+            }
+            if let Some(state) = expected.get("state") {
+                assert_eq!(&authority.state(), state.as_object().unwrap(), "{at}");
+            }
+            if let Some(expected) = expected.get("sent") {
+                let mut sent = authority.take_sent();
+                for (peer, frames) in expected.as_object().unwrap() {
+                    let sent = sent.remove(peer).unwrap_or_default();
+                    assert_eq!(sent, frames.as_array().unwrap(), "{at}, {peer}");
+                }
+            }
+        }
+    }
+}
+
 const fn add_int(value: &WireValue, add: i64) -> WireValue {
     WireValue::Int(value.as_i64().unwrap() + add)
 }
 
 mod local_session {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     type OnFrame = Rc<dyn Fn(&WireFrame)>;
 
@@ -851,7 +924,7 @@ mod local_session {
                 WireSessionRole::Server
             })
             .peer_id(id)
-            .capabilities(vec![WireCapability::Ack, WireCapability::Resume])
+            .capabilities(capabilities(case))
             .auto_handshake(false)
             .create_tx_id(move || {
                 tx_seq.set(tx_seq.get() + 1);
@@ -933,6 +1006,130 @@ mod local_session {
     fn conformance_wire_session_cases() {
         run_session_cases(new_peer);
     }
+
+    #[derive(Clone)]
+    struct Line {
+        peer: String,
+        sent: Arc<Mutex<BTreeMap<String, Vec<WireValue>>>>,
+        on_frame: Rc<RefCell<Option<OnFrame>>>,
+    }
+    impl WireFrameAdapter for Line {
+        fn send(&self, frame: &WireFrame) {
+            let json = WireValue::from_json(&frame.to_json()).unwrap();
+            let mut sent = self.sent.lock().unwrap();
+            sent.entry(self.peer.clone()).or_default().push(json);
+        }
+        fn subscribe(&self, on_frame: Box<dyn Fn(&WireFrame)>) -> zwire::core::CleanupFn {
+            *self.on_frame.borrow_mut() = Some(Rc::from(on_frame));
+            Box::new(|| {})
+        }
+    }
+
+    struct Server {
+        scope: Scope,
+        atoms: BTreeMap<String, Atom<WireValue>>,
+        authority: WireAuthority,
+        peers: BTreeMap<String, (WirePeer, Line)>,
+        sent: Arc<Mutex<BTreeMap<String, Vec<WireValue>>>>,
+    }
+
+    fn new_server(case: &BTreeMap<String, WireValue>) -> Server {
+        let scope = Scope::new();
+        let atoms: BTreeMap<String, _> = case["initial"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| {
+                let atom = hydratable(&scope, key.clone(), value.clone());
+                (key.clone(), atom)
+            })
+            .collect();
+        let part = |name| case.get(name).and_then(WireValue::as_object).cloned();
+        let reject = part("reject").unwrap_or_default();
+        let commit = part("commit").unwrap_or_default();
+        let (writer, targets) = (scope.clone(), atoms.clone());
+        let tx_seq = Cell::new(0);
+        let mut options = WireAuthorityOptions::new()
+            .log_id("1")
+            .peer_id("srv")
+            .capabilities(vec![
+                WireCapability::Ack,
+                WireCapability::Resume,
+                WireCapability::Retry,
+            ])
+            .create_tx_id(move || {
+                tx_seq.set(tx_seq.get() + 1);
+                format!("srv:{}", tx_seq.get())
+            })
+            .on_transaction(move |tx| {
+                if let Some(code) = reject.get(tx.tx_id()) {
+                    let code = WireErrorCode::parse(code.as_str().unwrap()).unwrap();
+                    tx.reject(code, None, None);
+                } else if let Some(values) = commit.get(tx.tx_id()) {
+                    let values = values.as_object().unwrap().clone();
+                    let (scope, atoms) = (writer.clone(), targets.clone());
+                    tx.accept_with(move || {
+                        for (key, value) in values {
+                            scope.set(atoms[&key], value);
+                        }
+                    });
+                } else {
+                    tx.accept();
+                }
+            });
+        if let Some(size) = case.get("replaySize") {
+            options = options.replay_size(usize::try_from(size.as_i64().unwrap()).unwrap());
+        }
+        Server {
+            authority: create_wire_authority(&scope, options),
+            scope,
+            atoms,
+            peers: BTreeMap::new(),
+            sent: Arc::default(),
+        }
+    }
+
+    impl AuthorityUnderTest for Server {
+        fn write(&self, key: &str, value: WireValue) {
+            self.scope.set(self.atoms[key], value);
+        }
+        fn connect(&mut self, peer: &str, keys: Option<Vec<String>>) {
+            let line = Line {
+                peer: peer.to_owned(),
+                sent: Arc::clone(&self.sent),
+                on_frame: Rc::default(),
+            };
+            let handle = match keys {
+                None => self.authority.connect(line.clone()),
+                Some(keys) => {
+                    let sees = move |key: &str| keys.iter().any(|k| k == key);
+                    self.authority.connect_filtered(line.clone(), Rc::new(sees))
+                }
+            };
+            self.peers.insert(peer.to_owned(), (handle, line));
+        }
+        fn disconnect(&mut self, peer: &str) {
+            self.peers.remove(peer);
+        }
+        fn deliver(&self, peer: &str, frame: &WireFrame) {
+            let on_frame = self.peers[peer].1.on_frame.borrow().clone().unwrap();
+            on_frame(frame);
+        }
+        fn state(&self) -> BTreeMap<String, WireValue> {
+            dehydrate(&self.scope)
+        }
+        fn seq(&self) -> u64 {
+            self.authority.head_seq()
+        }
+        fn take_sent(&self) -> BTreeMap<String, Vec<WireValue>> {
+            core::mem::take(&mut *self.sent.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn follows_the_shared_authority_cases() {
+        run_authority_cases(new_server);
+    }
 }
 
 #[cfg(feature = "sync")]
@@ -985,7 +1182,7 @@ mod concurrent_session {
                 WireSessionRole::Server
             })
             .peer_id(id)
-            .capabilities(vec![WireCapability::Ack, WireCapability::Resume])
+            .capabilities(capabilities(case))
             .auto_handshake(false)
             .create_tx_id(move || format!("{id}:{}", tx_seq.fetch_add(1, Ordering::Relaxed) + 1));
         if let Some(session_id) = case.get("sessionId") {
@@ -1069,5 +1266,127 @@ mod concurrent_session {
     #[test]
     fn conformance_wire_session_cases() {
         run_session_cases(new_peer);
+    }
+
+    #[derive(Clone)]
+    struct Line {
+        peer: String,
+        sent: Arc<Mutex<BTreeMap<String, Vec<WireValue>>>>,
+        on_frame: Arc<Mutex<Option<OnFrame>>>,
+    }
+    impl SyncWireFrameAdapter for Line {
+        fn send(&self, frame: &WireFrame) {
+            let json = WireValue::from_json(&frame.to_json()).unwrap();
+            let mut sent = self.sent.lock().unwrap();
+            sent.entry(self.peer.clone()).or_default().push(json);
+        }
+        fn subscribe(&self, on_frame: OnFrame) -> SyncCleanupFn {
+            *self.on_frame.lock().unwrap() = Some(on_frame);
+            Box::new(|| {})
+        }
+    }
+
+    struct Server {
+        scope: SyncScope,
+        atoms: BTreeMap<String, SyncAtom<WireValue>>,
+        authority: SyncWireAuthority,
+        peers: BTreeMap<String, (SyncWirePeer, Line)>,
+        sent: Arc<Mutex<BTreeMap<String, Vec<WireValue>>>>,
+    }
+
+    fn new_server(case: &BTreeMap<String, WireValue>) -> Server {
+        let scope = SyncScope::new();
+        let atoms: BTreeMap<String, _> = case["initial"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| {
+                let atom = sync_hydratable(&scope, key.clone(), value.clone());
+                (key.clone(), atom)
+            })
+            .collect();
+        let part = |name| case.get(name).and_then(WireValue::as_object).cloned();
+        let reject = part("reject").unwrap_or_default();
+        let commit = part("commit").unwrap_or_default();
+        let (writer, targets) = (scope.clone(), atoms.clone());
+        let tx_seq = AtomicU64::new(0);
+        let mut options = SyncWireAuthorityOptions::new()
+            .log_id("1")
+            .peer_id("srv")
+            .capabilities(vec![
+                WireCapability::Ack,
+                WireCapability::Resume,
+                WireCapability::Retry,
+            ])
+            .create_tx_id(move || format!("srv:{}", tx_seq.fetch_add(1, Ordering::Relaxed) + 1))
+            .on_transaction(move |tx| {
+                if let Some(code) = reject.get(tx.tx_id()) {
+                    let code = WireErrorCode::parse(code.as_str().unwrap()).unwrap();
+                    tx.reject(code, None, None);
+                } else if let Some(values) = commit.get(tx.tx_id()) {
+                    let values = values.as_object().unwrap().clone();
+                    let (scope, atoms) = (writer.clone(), targets.clone());
+                    tx.accept_with(move || {
+                        for (key, value) in values {
+                            scope.set(atoms[&key], value);
+                        }
+                    });
+                } else {
+                    tx.accept();
+                }
+            });
+        if let Some(size) = case.get("replaySize") {
+            options = options.replay_size(usize::try_from(size.as_i64().unwrap()).unwrap());
+        }
+        Server {
+            authority: create_sync_wire_authority(&scope, options),
+            scope,
+            atoms,
+            peers: BTreeMap::new(),
+            sent: Arc::default(),
+        }
+    }
+
+    impl AuthorityUnderTest for Server {
+        fn write(&self, key: &str, value: WireValue) {
+            self.scope.set(self.atoms[key], value);
+        }
+        fn connect(&mut self, peer: &str, keys: Option<Vec<String>>) {
+            let line = Line {
+                peer: peer.to_owned(),
+                sent: Arc::clone(&self.sent),
+                on_frame: Arc::default(),
+            };
+            let handle = match keys {
+                None => self.authority.connect(line.clone()),
+                Some(keys) => {
+                    let sees = move |key: &str| keys.iter().any(|k| k == key);
+                    self.authority
+                        .connect_filtered(line.clone(), Arc::new(sees))
+                }
+            };
+            self.peers.insert(peer.to_owned(), (handle, line));
+        }
+        fn disconnect(&mut self, peer: &str) {
+            self.peers.remove(peer);
+        }
+        fn deliver(&self, peer: &str, frame: &WireFrame) {
+            let on_frame = self.peers[peer].1.on_frame.lock().unwrap().clone().unwrap();
+            on_frame(frame);
+        }
+        fn state(&self) -> BTreeMap<String, WireValue> {
+            sync_dehydrate(&self.scope)
+        }
+        fn seq(&self) -> u64 {
+            self.authority.head_seq()
+        }
+        fn take_sent(&self) -> BTreeMap<String, Vec<WireValue>> {
+            core::mem::take(&mut *self.sent.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn follows_the_shared_authority_cases() {
+        run_authority_cases(new_server);
     }
 }

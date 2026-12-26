@@ -29,6 +29,9 @@ pub enum WireCapability {
     Heartbeat,
     /// Monotonic `seq` (LSN), gap detection, `resume(afterSeq)`, and `snapshot` recovery.
     Resume,
+    /// Transactions are remembered by `txId` and confirmed, plain writes included, so that a client
+    /// can send unanswered ones again after a reconnect. Offered by a `WireAuthority`.
+    Retry,
     /// Explicit key deletion (`op: "delete"`) distinct from `null`.
     Tombstone,
     /// Custom application-defined capability string.
@@ -45,6 +48,7 @@ impl WireCapability {
             Self::Fields => "fields",
             Self::Heartbeat => "heartbeat",
             Self::Resume => "resume",
+            Self::Retry => "retry",
             Self::Tombstone => "tombstone",
             Self::Custom(s) => s.as_str(),
         }
@@ -63,6 +67,7 @@ impl WireCapability {
             "fields" => Self::Fields,
             "heartbeat" => Self::Heartbeat,
             "resume" => Self::Resume,
+            "retry" => Self::Retry,
             "tombstone" => Self::Tombstone,
             other => Self::Custom(other.to_owned()),
         })

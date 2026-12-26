@@ -1110,6 +1110,15 @@ where
             })
     }
 
+    fn row_id(&self, item: &zwire_protocol::WireValue) -> Option<zwire_protocol::WireValue> {
+        let row = T::from_wire(item).ok()?;
+        Some(self.inner.id_of(&row).to_wire())
+    }
+
+    fn read_row(&self, id: &zwire_protocol::WireValue) -> Option<zwire_protocol::WireValue> {
+        Some(self.get(&K::from_wire(id).ok()?)?.to_wire())
+    }
+
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
         self.iter_sorted().map(|item| item.to_wire()).collect()
     }
