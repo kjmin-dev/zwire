@@ -638,6 +638,29 @@ try {
       await dtView.destroy();
       disposeScope(dtScope);
     }
+
+    // DevtoolsPanel.svelte: remounts on a prop change and disposes its panel on unmount
+    {
+      const scopeA = createScope();
+      const scopeB = createScope();
+      const current = box(scopeA);
+      const view = render(devtoolsPanel, {
+        get scope() {
+          return current.value;
+        },
+      });
+      const initial = view.el.querySelector('.zwire-devtools')!;
+      const host = initial.parentElement!;
+      current.value = scopeB;
+      flushSync();
+      const remounted = host.querySelectorAll('.zwire-devtools');
+      assert.strictEqual(remounted.length, 1);
+      assert.notStrictEqual(remounted[0], initial);
+      await view.destroy();
+      assert.strictEqual(host.childElementCount, 0);
+      disposeScope(scopeA);
+      disposeScope(scopeB);
+    }
   }
 
   // Svelte's development build must not have reported any warning (hydration mismatch, ...)
