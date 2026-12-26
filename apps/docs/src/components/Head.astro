@@ -18,7 +18,11 @@ const accentCss = trackAccentCss(track);
         startOnLoad: false,
         theme,
         securityLevel: "strict",
-        fontFamily: "var(--sl-font-mono)",
+        // Mermaid drops `var(...)` values, so pass the font stack the property resolves to.
+        fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--sl-font-mono"),
+        themeVariables: { fontSize: "12px" },
+        // Natural size: shrinking a wide diagram to the text column makes its labels unreadable.
+        flowchart: { useMaxWidth: false, wrappingWidth: 240 },
       });
       let idx = 0;
       for (const el of blocks) {

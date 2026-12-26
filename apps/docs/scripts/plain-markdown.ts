@@ -14,6 +14,21 @@ export const isEnglishDoc = (id: string): boolean => id !== "ko" && !id.startsWi
 export const demoFrame = (_: string, name: string): string =>
   `<div class="demo-embed"><iframe data-demo="${name}" title="${name} interactive demo" src="/demo/${name}/" style="display: block; width: 100%; height: 18rem; border: 0"></iframe></div>`;
 
+/**
+ * Container that `src/components/Head.astro` replaces with a rendered diagram. It must stay on one
+ * line: a blank line ends a Markdown HTML block, so a raw one in the source would break the markup.
+ */
+export function mermaidBlock(_: string, code: string): string {
+  const source = code
+    .trim()
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("\n", "&#10;");
+  return `<div class="zwire-mermaid" data-mermaid="${source}"><pre class="zwire-mermaid__fallback"><code>${source}</code></pre></div>`;
+}
+
 export function plainMarkdown(body: string): string {
   return body
     .replace(/^import .* from ["'](@astrojs\/starlight\/components|.*\.astro)["'];$/gm, "")
@@ -41,6 +56,7 @@ export function plainMarkdown(body: string): string {
       /<div class="zwire-mermaid" data-mermaid="([^"]*)"><pre class="zwire-mermaid__fallback"><code>[\s\S]*?<\/code><\/pre><\/div>/g,
       (_, encoded: string) => {
         const raw = encoded
+          .replaceAll("&#10;", "\n")
           .replaceAll("&quot;", '"')
           .replaceAll("&lt;", "<")
           .replaceAll("&gt;", ">")

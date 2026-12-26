@@ -88,12 +88,13 @@
   background: var(--sl-color-bg-nav);
   overflow-x: auto;
   display: flex;
-  justify-content: center;
+  /* `safe`: a diagram wider than the page starts at its left edge instead of being cut off there. */
+  justify-content: safe center;
 }
 
 .zwire-mermaid svg {
-  max-width: 100%;
-  height: auto;
+  flex-shrink: 0;
+  max-width: none;
 }
 
 .zwire-mermaid__fallback {

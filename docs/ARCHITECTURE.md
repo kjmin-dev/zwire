@@ -24,29 +24,33 @@ This document specifies the **3-Layer Star-Topology Architecture** implemented i
 flowchart TB
     SPEC["spec/ (protocol.md · wire.schema.json · conformance.json)"]
 
-    subgraph BRG["Optional Bridges (Dependency-Bearing)"]
+    subgraph BRG["Optional Bridges<br/>(Dependency-Bearing)"]
         WASM["bridges/wasm (zwire-wasm: wasm-bindgen scope transport)"]
         SERDE["bridges/serde (zwire-serde: no_std serde WireValue/StatePatch bridge)"]
+        WASM ~~~ SERDE
     end
 
-    subgraph L2["Layer 2: Open Protocols & Specialized Engines"]
+    subgraph L2["Layer 2: Open Protocols<br/>& Specialized Engines"]
         PROTO["@zwire/core/protocol  <->  zwire-protocol (Hydration, ExternalSource, SyncBridge, Inspector)"]
         COL["@zwire/core/collections  <->  zwire-collections + zwire::{ReactiveCollection, PureReactiveCollection, SyncReactiveCollection, SyncPureReactiveCollection} (Collection · KeyedCollection)"]
+        PROTO ~~~ COL
     end
 
-    subgraph L1_UI["Layer 1b: TS Framework Adapter Packages (peerDep: @zwire/core)"]
+    subgraph L1_UI["Layer 1b: TS Framework Adapter Packages<br/>(peerDep: @zwire/core)"]
         RCT["@zwire/react (React 18/19 Compiler-Safe Hooks + SelectorStabilizer)"]
         VUE["@zwire/vue (Vue 3.5+ Read-Through customRef + v-model Atoms)"]
         SLD["@zwire/solid (Solid 2 Accessors + Owner-Scoped Subscriptions)"]
         SVT["@zwire/svelte (Svelte 5.7+ createSubscriber Refs + Store Contract)"]
+        RCT ~~~ VUE ~~~ SLD ~~~ SVT
     end
 
-    subgraph L1["Layer 1a: Opt-In Tree-Shakeable Extensions (0B in Core)"]
+    subgraph L1["Layer 1a: Opt-In Tree-Shakeable Extensions<br/>(0B in Core)"]
         TX["@zwire/core/tx  <->  zwire-tx (OptimisticLayer, runOptimistic/OptimisticGuard, STM Draft)"]
         STR["@zwire/core/store  <->  zwire::store + #[derive(ReactiveStore)] (ObjectStore, DeepStore, createSelector, createProjection, reconcile · MapStore, projection)"]
         OPT["@zwire/core/optics  <->  zwire::optics (TS: createAtomMap, focus/lens · Rust: Lens)"]
         RES["@zwire/core/resource  <->  zwire::resource (TS: lazy resource, isPending, resolve · Rust: no_std Resource<T, E>)"]
         DEV["@zwire/core/devtools (TS: WeakRef createInspectableScope + inspectGraph)"]
+        TX ~~~ STR ~~~ OPT ~~~ RES ~~~ DEV
     end
 
     subgraph L0["Layer 0: Core Engine"]

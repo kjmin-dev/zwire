@@ -1,0 +1,1 @@
+- **Docs** — Render the architecture diagram on the documentation site again: its source no longer breaks the page markup at blank lines, and it displays at a readable size in the site's monospace font with Mermaid 13.
