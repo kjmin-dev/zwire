@@ -130,6 +130,7 @@ Peers that opt in to Wire Protocol v5 exchange structured JSON objects carrying 
 | `"fields"` | Field-level deltas (`op: "fields"`) for `ObjectStore` / keyed object states |
 | `"heartbeat"` | `ping`/`pong` keepalive and liveness timeout detection |
 | `"resume"` | Monotonic `seq` (LSN), gap detection, `resume(afterSeq)` replay, and `snapshot` recovery |
+| `"retry"` | The authority remembers transactions by `txId` and answers every one of them, so that a client can send the unanswered ones again (Section 5.6) |
 | `"tombstone"` | Explicit key deletion (`op: "delete"`) distinct from `value: null` |
 
 Capability negotiation computes the deterministic lexicographically sorted set intersection of the client's `hello.capabilities` and the server's supported capabilities, returned in `welcome.capabilities`.
@@ -151,14 +152,14 @@ Capability negotiation computes the deterministic lexicographically sorted set i
 
 ### 5.3 Standard Error Codes (`WireErrorCode`)
 
-`"UNSUPPORTED_VERSION"`, `"INVALID_FRAME"`, `"RESUME_EXPIRED"`, `"SEQ_GAP"`, `"UNAUTHORIZED"`, `"CONFLICT"`, `"RATE_LIMITED"`, `"INTERNAL"` (custom string codes are also permitted).
+`"UNSUPPORTED_VERSION"`, `"INVALID_FRAME"`, `"RESUME_EXPIRED"`, `"SEQ_GAP"`, `"UNAUTHORIZED"`, `"CONFLICT"`, `"RATE_LIMITED"`, `"INTERNAL"` (custom string codes are also permitted, such as `"UNKNOWN_KEY"` in Section 5.6).
 
 ### 5.4 Sequencing, Gap Detection & Resume Semantics
 
 1. **Monotonic LSN (`seq`):** Authoritative emitters assign strictly increasing `seq` (`1, 2, 3, ...`, lossless full `u64` range including values `> 2^53 - 1` via `BigInt` in TypeScript) to each sequenced `patch` frame and retain recent frames in a bounded `ReplayLog`.
 2. **Duplicate suppression:** Receivers track `lastAppliedSeq`. Any inbound sequenced `patch` with `seq <= lastAppliedSeq` MUST be ignored idempotently, except that an `ack` or `nack` which advanced `lastAppliedSeq` leaves room for the `patch` of the same `seq` (Section 5.5). The LSN identifies a sequenced frame, so the replay window of Section 4 does not apply to it, unless an `ack` or `nack` without an LSN of its own already delivered the same `txId`.
 3. **Contiguous apply:** When `seq === lastAppliedSeq + 1`, the receiver applies the batch atomically, advances `lastAppliedSeq = seq`, and immediately drains any buffered contiguous frames (`seq + 1`, `seq + 2`, ...).
-4. **Gap detection & `resume(afterSeq)`:** When `seq > lastAppliedSeq + 1` on a sequenced `patch`, `ack`, or `nack`, the receiver buffers out-of-order `patch` frames (bounded by `maxGapBuffer`), transitions to `resuming`, and emits a deduplicated `{ "v": 5, "type": "resume", "afterSeq": lastAppliedSeq }`.
+4. **Gap detection & `resume(afterSeq)`:** When `seq > lastAppliedSeq + 1` on a sequenced `patch`, `ack`, or `nack`, the receiver buffers out-of-order `patch` frames (bounded by `maxGapBuffer`), transitions to `resuming`, and emits a deduplicated `{ "v": 5, "type": "resume", "afterSeq": lastAppliedSeq }`. It does not do so between its `hello` and the `welcome`, whose recovery closes the gap as well.
 5. **Replay or `snapshot` fallback:** On receiving `resume(afterSeq)`, the sender replays all frames with `seq > afterSeq` from its `ReplayLog`. If `afterSeq` has been evicted from the retention window, is ahead of the sender's head, or belongs to another log, the sender emits a `snapshot` frame at its current head `seq` (or, if it cannot, an `error` frame with `code: "RESUME_EXPIRED"`, `recoverable: true`, and `seq` set to that head). Applying `snapshot` resets `lastAppliedSeq = snapshot.seq`, even to a lower number, discards buffered frames `<= snapshot.seq`, and drains any contiguous buffered frames `> snapshot.seq`. If the number went down, the receiver also forgets its other buffered frames and the transaction IDs it has received. On `RESUME_EXPIRED` it continues from `error.seq` in the same way, and the application has to refetch the state it missed.
 6. **Log identity (`sessionId`):** An LSN only has a meaning within one log. `welcome.sessionId` names the sender's log and starts with `log:`. A `sessionId` without that prefix is a label that older peers give to a connection or device. It says nothing about a log and MUST be ignored when comparing logs. A server MUST use a new value whenever its log does not continue the previous one, including a restored log that lost frames which were already sent, and MUST keep the value while it does. A receiver sends the last log name it learned with every `hello` and `resume`, and until then its own label, if any. When both sides name a log and the names differ, `afterSeq` is meaningless and the sender recovers the receiver by `snapshot`, answering `hello` with `resumed: false` and preceding the reply to `resume` with such a `welcome`, because a `snapshot` cannot name its log. A peer that names no log is taken at its word: only an `afterSeq` ahead of the head reveals that its log is gone, and a new log that has already caught up goes unnoticed.
 7. **Changing logs:** A `welcome` that names another log, or whose `seq` is below the `afterSeq` that was sent, ends the old numbering: the receiver sets `lastAppliedSeq = 0` and forgets its buffered frames and received transaction IDs. With `resumed: false` it MUST NOT apply sequenced frames until the `snapshot` arrives, since their numbers may continue its old position by accident. If it has to ask again, it resumes after `18446744073709551615`, which is ahead of every log. With any other `resumed`, the peer predates log identity and is asked for its whole log with `resume(0)`. In-flight optimistic layers stay active and rebase onto the recovered state.
@@ -179,12 +180,36 @@ A client may bind an in-flight `txId` to an active `OptimisticLayer`. The commit
    - A higher `seq` settles the layer at once and triggers gap recovery. The missing frames apply underneath, and the frame at `seq` restores the confirmed values.
 5. **Broadcast before `ack`:** A *sequenced* `patch` whose `txId` is still in flight is the commit itself. It applies and settles the layer, so that losing the `ack` loses nothing. The later `ack` only completes the transaction. A client MAY complete a transaction without it once the broadcast has been applied, to bound what it keeps. An *unsequenced* patch with that `txId` may come from a relay and is suppressed as an echo.
 6. **`nack`:** The session reverts the layer, then applies corrective `nack.patches` and `nack.collections`, in one batch. What was sent is not committed.
-7. **Disconnect before the answer:** The transaction stays in flight, and its layer stays active across resume and snapshot recovery. The client MAY send the same `txId` and contents again, and an authority that already decided it MUST repeat its answer, with current `patches` or the original `seq`, without applying it twice.
+7. **Disconnect before the answer:** The transaction stays in flight, and its layer stays active across resume and snapshot recovery. The client MAY send the same `txId` and contents again, and an authority that already decided it MUST repeat its answer, with current `patches` or the original `seq`, without applying it twice. With `"retry"` the client does this by itself (Section 5.6).
 8. **Late answers:** The `patches` and `collections` of an answer whose transaction is not in flight are ignored if the stream has already delivered them, because newer values may have followed. That is the case for:
    - an `ack` with `seq <= lastAppliedSeq`, unless `lastAppliedSeq` was reached by an answer and the `patch` of that `seq` has not arrived, or the sequenced `patch` with that `txId` was suppressed as an echo of a plain write;
    - any answer, with or without such a `seq`, to a transaction that the client completed after its broadcast.
 
    Every other answer applies as in rule 1, including one to a transaction the session never tracked. A `nack` with a low `seq` applies too, since a rejected transaction never enters the stream.
+
+---
+
+### 5.6 Authority & Exactly-Once Retries (`"retry"`)
+
+An authority is the single source of truth for any number of clients. It offers `"retry"` in `welcome`. A peer that does not keep the promises of this section MUST NOT offer it; a session that serves one connection never does.
+
+**Authority**
+
+1. **One log:** Every commit gets one LSN in one log, whoever made it (a client, the server itself, or the effects that follow) and whether or not anyone is connected. Writes that follow from a transaction, such as those of effects, are a commit of their own after it.
+2. **Delivery:** Every client that has sent `hello` gets every commit exactly once, in the order of the log. The sender of a transaction gets its `ack` in place of the `patch` if `"ack"` was negotiated. A client that is not allowed to see all of a commit gets the rest of it. If that is nothing, the `patch` has empty `patches`, so that its LSN is accounted for.
+3. **Answers:** Every `patch` without `seq` from a client is a transaction. It is answered with one `ack` or `nack`, whether or not it has `requiresAck`, and even before the `hello` of its connection. An `ack` carries the LSN of the commit as `seq`, or no `seq` if nothing changed.
+4. **What an answer contains:** A bare `ack` means *committed exactly as sent*. If anything else was committed, `ack.patches` and `ack.collections` have the resulting values of everything the client sent and of everything else that was written. A `nack` has the current values of what the client sent. An answer MUST NOT reveal keys that are hidden from the client.
+5. **Repeats:** The authority remembers the decision for a bounded number of the latest `txId`s. A transaction that is repeated is not applied again. It gets the original decision and `seq` with the *current* values of what it names. One that is repeated while it is undecided is decided once, and answered on the connection that sent it last. The contents of a repeat MAY differ from the original (rule 9). Decisions belong to the log: an authority that starts a new one after a restart does not know the earlier decisions, unless the application keeps them, and decides a repeat anew.
+6. **Refusals:** A transaction that names a key or collection hidden from the client is refused with `UNAUTHORIZED`, one that names something the authority does not share with `UNKNOWN_KEY`, and one whose processing failed with `INTERNAL`. It is refused as a whole. What a failed transaction has written anyway is a commit of the authority.
+
+**Client**
+
+7. **Unanswered transactions:** A client keeps every transaction, including plain writes, until it is answered, or until the `patch` with its `txId` and an LSN arrives. It does so for plain writes only if `"retry"` was negotiated, or while its first `hello` is unanswered. Any frame but `welcome`, `ack`, or `nack` before the first `welcome` shows that the peer does not support it.
+8. **Unanswered plain writes stay on top:** The authority orders them after everything it has sent so far. Until they are answered, inbound values do not replace them, per key, per field, or per row, whether they come from a `patch`, a `snapshot`, or the answer to another transaction. An `ack` ahead of the stream only announces the frame at its `seq`, which restores the outcome on top of the missing frames. If transactions were committed in another order than they were sent, the last commit wins. After a `nack`, its values replace what was refused, below the remaining unanswered writes.
+9. **Sending again:** After a new `welcome` with `"retry"`, and once `lastAppliedSeq` has reached its `seq`, the client sends what it sent before that handshake and is still unanswered again: in the original order, with the original `txId`s. If a transaction that was sent later has been committed meanwhile, everything that it overwrote is left out, because the lost one is going to be committed after it now. If nothing is left, the transaction is sent with empty `patches`. Leaving out part of a plain write before a `hello` can uncover commits that rule 8 has hidden, so that `hello` MUST ask for a `snapshot` (`afterSeq: "18446744073709551615"`).
+10. **Unique `txId`s:** An authority takes a known `txId` for a repeat. A `txId` MUST NOT be used for two transactions, not even by two page loads or processes that share a `peerId`. A client that cannot guarantee it, for lack of randomness, MUST NOT offer `"retry"`. If the client that sends a known `txId` has completed its handshake without `"retry"`, the authority takes it for a repeat only if the contents are the same, because the ids of older clients may start over.
+
+`wireSessionCases` cover the client and `wireAuthorityCases` the authority.
 
 ---
 
@@ -196,7 +221,7 @@ Any change to:
 - Deterministic collection ordering, tie-breaking, filtered range windows, and Top-K boundary pruning,
 - Deleted keys in snapshots and what restores them (`deletedKeyCases`),
 - Inbound replay, outbound echo suppression, and stable transaction IDs across retries,
-- Wire Protocol v5 envelope framing, capability negotiation, LSN gap/resume, log identity, ACK/NACK settlement (`wireSessionCases`), or
+- Wire Protocol v5 envelope framing, capability negotiation, LSN gap/resume, log identity, ACK/NACK settlement and retries (`wireSessionCases`, `wireAuthorityCases`), or
 - Wire JSON formatting (`HydratedState`, `StatePatch`, `WireFrame`, `i64`/`u64` boundaries, escaping)
 
 MUST update [`conformance.json`](./conformance.json), synchronize the packaged Rust test copy via `mise run sync:spec`, and pass both the TypeScript (`ts/tests/conformance.test.ts`) and Rust (`rust/crates/zwire/tests/conformance.rs`) conformance suites.

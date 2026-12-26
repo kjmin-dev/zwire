@@ -444,9 +444,21 @@ export function decodeFrame(input: unknown): WireFrame {
   }
 }
 
+/** Holds the text of a frame that goes to many peers, which is encoded for the first one only. */
+const TEXT = /* @__PURE__ */ Symbol();
+
+/** Lets `encodeFrame()` keep the text of `frame`, which must not change anymore. */
+export function shareFrame<F extends WireFrame>(frame: F): F {
+  return Object.defineProperty(frame, TEXT, { value: '', writable: true });
+}
+
 export function encodeFrame(frame: WireFrame): string {
-  const validated = decodeFrame(frame);
-  return encodeCanonical(validated);
+  const shared = frame as { [TEXT]?: string };
+  const known = shared[TEXT];
+  if (known) return known;
+  const text = encodeCanonical(decodeFrame(frame));
+  if (known !== undefined) shared[TEXT] = text;
+  return text;
 }
 
 export function decodeWireMessage(input: unknown): WireMessage {

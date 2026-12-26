@@ -1,8 +1,11 @@
 import { RecentIds, TransactionHistory, isLocalChange, isLocalWrite, remember } from './history.ts';
 import {
   applyCollectionPatchToBinding,
+  decodeCollectionPatch,
   materializeCollectionDeltas,
   normalizeCollectionBinding,
+  rowKeyOf,
+  wireIdOf,
   type CollectionBinding,
   type CollectionDelta,
   type CollectionPatch,
@@ -40,7 +43,15 @@ import {
   type WireSeq,
 } from './frame.ts';
 import type { StatePatch } from './index.ts';
-import { dehydrate, hydrate } from './ssr.ts';
+import {
+  LOG_PREFIX,
+  MAX_U64_BIGINT,
+  isLogId,
+  toSeqBigInt,
+  toWireSeq,
+  type ReplayLog,
+} from './replay.ts';
+import { dehydrate, hydrate, type HydratedState } from './ssr.ts';
 
 export interface OptimisticLayerLike {
   readonly active: boolean;
@@ -48,28 +59,8 @@ export interface OptimisticLayerLike {
   revert(): void;
 }
 
-const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
-const MAX_U64_BIGINT = 18446744073709551615n;
-
-function toSeqBigInt(seq: WireSeq): bigint {
-  if (typeof seq === 'bigint') {
-    if (seq < 0n || seq > MAX_U64_BIGINT) {
-      throw new RangeError(`WireSeq out of u64 range: ${seq}`);
-    }
-    return seq;
-  }
-  if (!Number.isSafeInteger(seq) || seq < 0) {
-    throw new RangeError(`WireSeq must be a non-negative safe integer or u64 bigint: ${seq}`);
-  }
-  return BigInt(seq);
-}
-
 function seqOf(frame: { readonly seq?: WireSeq }): bigint | undefined {
   return frame.seq === undefined ? undefined : toSeqBigInt(frame.seq);
-}
-
-function toWireSeq(seq: bigint): WireSeq {
-  return seq <= MAX_SAFE_BIGINT ? Number(seq) : seq;
 }
 
 export interface WireFrameAdapter {
@@ -80,78 +71,6 @@ export interface WireFrameAdapter {
 }
 
 export type WireSessionState = 'idle' | 'handshaking' | 'ready' | 'resuming' | 'closed';
-
-export type ReplaySinceResult =
-  | { readonly kind: 'patches'; readonly frames: readonly PatchFrame[] }
-  | { readonly kind: 'expired'; readonly headSeq: WireSeq };
-
-export class ReplayLog {
-  readonly maxEntries: number;
-  private _headSeq: bigint;
-  private readonly _entries: { readonly seq: bigint; readonly frame: PatchFrame }[];
-
-  constructor(maxEntries = 256, initialSeq: WireSeq = 0) {
-    if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
-      throw new RangeError('ReplayLog maxEntries must be a positive safe integer');
-    }
-    this.maxEntries = maxEntries;
-    this._headSeq = toSeqBigInt(initialSeq);
-    this._entries = [];
-  }
-
-  get headSeq(): WireSeq {
-    return toWireSeq(this._headSeq);
-  }
-
-  get oldestSeq(): WireSeq | undefined {
-    const first = this._entries[0];
-    return first !== undefined ? toWireSeq(first.seq) : undefined;
-  }
-
-  get size(): number {
-    return this._entries.length;
-  }
-
-  append(
-    txId: string,
-    patches: readonly StatePatch[],
-    collections?: readonly CollectionPatch[],
-  ): PatchFrame {
-    const seqBig = this._headSeq + 1n;
-    this._headSeq = seqBig;
-    const seq = toWireSeq(seqBig);
-    const frame: PatchFrame = {
-      v: WIRE_PROTOCOL_VERSION,
-      type: 'patch',
-      seq,
-      txId,
-      ...(patches.length > 0 ? { patches: patches.map((p) => ({ ...p })) } : {}),
-      ...(collections && collections.length > 0
-        ? { collections: collections.map((c) => ({ ...c })) }
-        : {}),
-    };
-    this._entries.push({ seq: seqBig, frame });
-    if (this._entries.length > this.maxEntries) {
-      this._entries.shift();
-    }
-    return frame;
-  }
-
-  since(afterSeq: WireSeq): ReplaySinceResult {
-    const target = toSeqBigInt(afterSeq);
-    if (target === this._headSeq) {
-      return { kind: 'patches', frames: [] };
-    }
-    const oldest = this._entries[0]?.seq;
-    // Ahead of the head means the receiver followed another log.
-    if (target > this._headSeq || oldest === undefined || target + 1n < oldest) {
-      return { kind: 'expired', headSeq: toWireSeq(this._headSeq) };
-    }
-    // Entries are numbered without gaps.
-    const frames = this._entries.slice(Number(target + 1n - oldest)).map((e) => e.frame);
-    return { kind: 'patches', frames };
-  }
-}
 
 export interface BindOptimisticOptions {
   onAck?: (frame: AckFrame) => void;
@@ -214,6 +133,8 @@ export interface WireSessionOptions {
   onReady?: (capabilities: readonly WireCapability[], headSeq: WireSeq) => void;
   onGap?: (expectedSeq: WireSeq, receivedSeq: WireSeq) => void;
   onProtocolError?: (frame: ErrorFrame) => void;
+  /** A plain write was refused. Its keys and rows have the values of the server again. */
+  onRejected?: (frame: NackFrame) => void;
   onHeartbeatTimeout?: () => void;
   onSendError?: (error: unknown, frame: WireFrame) => void;
 }
@@ -225,8 +146,15 @@ export interface WireSessionHandle {
   readonly lastAppliedSeq: WireSeq;
   readonly lastRttMs: number | undefined;
   readonly pendingCount: number;
+  /** Transactions sent but not answered yet. Plain writes count if the peer supports `"retry"`. */
+  readonly unansweredCount: number;
   handshake(afterSeq?: WireSeq): void;
   resume(afterSeq?: WireSeq): void;
+  /**
+   * Sends every unanswered transaction again, under its id. After a reconnect the session does so
+   * itself if the peer supports `"retry"`. Any other peer has to recognize repeated ids.
+   */
+  resend(): void;
   ping(): void;
   sendSnapshot(): void;
   deleteKey(key: string): void;
@@ -285,9 +213,24 @@ interface PendingOptimisticEntry {
 
 const isLocal = (mark: NewerMark): boolean => mark.local;
 
-/** Tells a `sessionId` that names a log from the label older peers give to a connection. */
-const LOG_PREFIX = 'log:';
-const isLogId = (id?: string): boolean => !!id?.startsWith(LOG_PREFIX);
+/** A sent transaction that a lost connection may have swallowed. */
+interface Unanswered {
+  frame: PatchFrame;
+  /** Made by plain writes, whose values are committed here already. */
+  readonly plain: boolean;
+  /** Handshake after which it was sent last. */
+  epoch: number;
+  /** Committed at this LSN, whose own frame is still missing. */
+  at?: bigint;
+  /** Transactions that were sent later but committed earlier, or before this one got lost. */
+  overtakenBy?: PatchFrame[];
+}
+
+/** Rows of one collection that unanswered plain writes changed, and how often they were cleared. */
+interface HeldRows {
+  clears: number;
+  readonly rows: Map<string, number>;
+}
 
 const DEFAULT_CAPABILITIES: readonly WireCapability[] = [
   'ack',
@@ -295,6 +238,7 @@ const DEFAULT_CAPABILITIES: readonly WireCapability[] = [
   'fields',
   'heartbeat',
   'resume',
+  'retry',
   'tombstone',
 ];
 
@@ -320,6 +264,8 @@ export function createWireSession(
   const role = opts?.role ?? 'client';
   const localCapabilities: readonly WireCapability[] = opts?.capabilities ?? DEFAULT_CAPABILITIES;
   const sortedCapabilities = [...localCapabilities].toSorted();
+  /** Only an authority remembers what it has decided. */
+  const ownCapabilities = sortedCapabilities.filter((c) => c !== 'retry');
   const filter = opts?.filter;
   const isSynced = (key: string): boolean => filter === undefined || filter(key);
   const maxGapBuffer = Math.max(1, Math.floor(opts?.maxGapBuffer ?? 64));
@@ -327,7 +273,9 @@ export function createWireSession(
     opts?.peerId ?? globalThis.crypto?.randomUUID?.() ?? `peer_${Date.now()}_${Math.random()}`;
 
   let txSeq = 0;
-  const mkTxId = opts?.createTxId ?? (() => `${peerId}:${++txSeq}`);
+  // An authority recognizes repeated ids, and `peerId` may outlive this session.
+  const txPrefix = opts?.peerId ? `${peerId}:${Math.random().toString(36).slice(2, 10)}` : peerId;
+  const mkTxId = opts?.createTxId ?? (() => `${txPrefix}:${++txSeq}`);
 
   let state: WireSessionState = 'idle';
   let negotiated: WireCapability[] = [];
@@ -365,6 +313,15 @@ export function createWireSession(
   const gapBuffer = new Map<bigint, PatchFrame>();
   const pendingOptimistic = new Map<string, PendingOptimisticEntry>();
 
+  /** In the order they were sent. */
+  const unanswered = new Map<string, Unanswered>();
+  /** Patches of the plain writes among them, by key. */
+  const heldKeys = new Map<string, StatePatch[]>();
+  const heldRows = new Map<string, HeldRows>();
+  let epoch = 0;
+  /** What was sent before the last handshake waits for the stream to catch up. */
+  let resendDue = false;
+
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let pongTimer: ReturnType<typeof setTimeout> | undefined;
   let lastPingTs: number | undefined;
@@ -401,6 +358,176 @@ export function createWireSession(
   /** Sends a v5 frame made of the defined entries of `body`. */
   const post = (body: Record<string, unknown> & { readonly type: WireFrame['type'] }): void => {
     sendFrame(frameOf({ v: WIRE_PROTOCOL_VERSION, ...body }));
+  };
+
+  /** Whether the peer confirms plain writes. Assumed while it may still introduce itself. */
+  let confirms: boolean | undefined;
+  const retries = (): boolean =>
+    confirms ?? (state === 'handshaking' && localCapabilities.includes('retry'));
+
+  const setConfirms = (value: boolean): void => {
+    confirms = value;
+    if (value) return;
+    for (const [txId, { plain }] of unanswered) if (plain) release(txId);
+  };
+
+  /** Counts the plain writes of `patches` in (`by` 1) or out (-1). */
+  const holdRows = (patches: readonly CollectionPatch[] | undefined, by: 1 | -1): void => {
+    for (const patch of patches ?? []) {
+      const name = patch.collection;
+      let known = heldRows.get(name);
+      if (!known) heldRows.set(name, (known = { clears: 0, rows: new Map() }));
+      if (patch.op === 'clear') known.clears += by;
+      else {
+        const key = rowKeyOfPatch(patch);
+        if (key === undefined) continue;
+        const count = (known.rows.get(key) ?? 0) + by;
+        if (count > 0) known.rows.set(key, count);
+        else known.rows.delete(key);
+      }
+      if (!known.clears && !known.rows.size) heldRows.delete(name);
+    }
+  };
+
+  const rowKeyOfPatch = (patch: CollectionPatch): string | undefined => {
+    let { id } = patch;
+    if (patch.op === 'upsert') {
+      const binding = collectionBindings.get(patch.collection)!;
+      const row = decodeCollectionPatch(binding, patch) as { readonly item: unknown };
+      id = wireIdOf(binding, row.item);
+    }
+    return id === undefined ? undefined : rowKeyOf(id);
+  };
+
+  const hold = ({ patches = [], collections }: PatchFrame): void => {
+    for (const patch of patches) {
+      const known = heldKeys.get(patch.key);
+      if (known) known.push(patch);
+      else heldKeys.set(patch.key, [patch]);
+    }
+    holdRows(collections, 1);
+  };
+
+  const unhold = ({ patches = [], collections }: PatchFrame): void => {
+    for (const patch of patches) {
+      const known = heldKeys.get(patch.key)!;
+      if (known.length > 1) known.splice(known.indexOf(patch), 1);
+      else heldKeys.delete(patch.key);
+    }
+    holdRows(collections, -1);
+  };
+
+  /** Ends the wait of `txId` for an answer. Returns the transaction if it made plain writes. */
+  const release = (txId: string, committed = true): Unanswered | undefined => {
+    const sent = unanswered.get(txId);
+    if (!sent) return undefined;
+    let lost = false;
+    if (committed) {
+      for (const older of unanswered.values()) {
+        if (older === sent) break;
+        (older.overtakenBy ??= []).push(sent.frame);
+        lost ||= older.epoch !== epoch;
+      }
+    }
+    unanswered.delete(txId);
+    if (sent.plain) unhold(sent.frame);
+    if (lost) rebaseLost();
+    return sent.plain ? sent : undefined;
+  };
+
+  /**
+   * What is left to send of `frame` when the `newer` transactions got through and it did not:
+   * applying it now must not undo them.
+   */
+  const rebaseFrame = (frame: PatchFrame, newer: readonly PatchFrame[]): PatchFrame => {
+    const { txId } = frame;
+    const patches = new Map(frame.patches?.map((p) => [p.key, p]));
+    let rows = frame.collections ?? [];
+    let same = true;
+    for (const { patches: over = [], collections: overRows = [] } of newer) {
+      for (const patch of over) {
+        const { key, fields, deletes = [] } = patch;
+        const old = patches.get(key);
+        if (!old) continue;
+        same = false;
+        if (patch.op !== 'fields') patches.delete(key);
+        else if (old.op !== 'fields') {
+          patches.set(key, { key, value: mergeFields(old.value, patch), origin: 'local', txId });
+        } else {
+          const gone = new Set([...deletes, ...Object.keys(fields ?? {})]);
+          const kept = Object.entries(old.fields ?? {}).filter(([f]) => !gone.has(f));
+          const keptDeletes = (old.deletes ?? []).filter((f) => !gone.has(f));
+          patches.set(key, {
+            key,
+            op: 'fields',
+            fields: Object.fromEntries(kept),
+            ...(keptDeletes.length ? { deletes: keptDeletes } : {}),
+            origin: 'local',
+            txId,
+          });
+          if (!kept.length && !keptDeletes.length) patches.delete(key);
+        }
+      }
+      for (const patch of overRows) {
+        const name = patch.collection;
+        const key = patch.op === 'clear' ? undefined : rowKeyOfPatch(patch);
+        const cleared = rows.some((r) => r.collection === name && r.op === 'clear');
+        const kept = rows.filter(
+          (r) =>
+            r.collection !== name ||
+            (patch.op !== 'clear' &&
+              (r.op === 'clear' || key === undefined || rowKeyOfPatch(r) !== key)),
+        );
+        if (cleared && patch.op !== 'clear') kept.push({ ...patch, txId });
+        else if (kept.length === rows.length) continue;
+        same = false;
+        rows = kept;
+      }
+    }
+    if (same) return frame;
+    return {
+      ...frame,
+      patches: [...patches.values()],
+      ...(rows.length ? { collections: rows } : { collections: undefined }),
+    };
+  };
+
+  /**
+   * Rebases what will be sent again, so that it does not hide what the peer has by now either.
+   * Returns whether that uncovered values, which only the peer knows.
+   */
+  const rebaseLost = (): boolean => {
+    let changed = false;
+    for (const [txId, sent] of unanswered) {
+      if (sent.epoch === epoch || !sent.overtakenBy?.length) continue;
+      const { frame } = sent;
+      sent.frame = rebaseFrame(frame, sent.overtakenBy.splice(0));
+      if (sent.frame === frame) continue;
+      changed ||= sent.plain;
+      const entry = pendingOptimistic.get(txId);
+      if (entry) entry.patches = sent.frame.patches!;
+    }
+    if (changed) {
+      // Later writes have to stay on top.
+      heldKeys.clear();
+      heldRows.clear();
+      for (const { plain, frame } of unanswered.values()) if (plain) hold(frame);
+    }
+    return changed;
+  };
+
+  const sendAgain = (all: boolean): void => {
+    resendDue = false;
+    for (const [txId, entry] of pendingOptimistic) {
+      // Its broadcast was the commit, and the answer that would have followed is lost.
+      if (entry.broadcastAt !== undefined) complete(txId, entry);
+    }
+    rebaseLost();
+    for (const sent of unanswered.values()) {
+      if (sent.at !== undefined || (!all && sent.epoch === epoch)) continue;
+      sent.epoch = epoch;
+      sendFrame(sent.frame);
+    }
   };
 
   const clearHeartbeatTimers = (): void => {
@@ -470,7 +597,12 @@ export function createWireSession(
 
   const onDelete = opts?.onDelete && ((key: string) => guard(() => opts.onDelete!(key)));
 
-  const write = (patches: readonly StatePatch[], collections: readonly CollectionPatch[]): void => {
+  const write = (
+    patches: readonly StatePatch[],
+    collections: readonly CollectionPatch[],
+    /** Whether they undo a plain write, so that the other unanswered ones go on top again. */
+    undoes = false,
+  ): void => {
     for (const patch of patches) {
       const key = patch.key;
       if (!isSynced(key)) continue;
@@ -479,7 +611,25 @@ export function createWireSession(
     for (const cp of collections) {
       if (!isSynced(cp.collection)) continue;
       const binding = collectionBindings.get(cp.collection);
-      if (binding) applyCollectionPatchToBinding(binding, cp);
+      const known = heldRows.get(cp.collection);
+      // The peer orders unanswered plain writes after everything that it has sent so far.
+      if (!binding) continue;
+      if (!undoes && (known?.clears || known?.rows.has(rowKeyOfPatch(cp)!))) continue;
+      applyCollectionPatchToBinding(binding, cp);
+      if (cp.op === 'clear') writeHeldRows(cp.collection);
+    }
+    if (undoes)
+      for (const name of new Set(collections.map((c) => c.collection))) writeHeldRows(name);
+  };
+
+  /** Puts the rows of unanswered plain writes back into a collection that was replaced. */
+  const writeHeldRows = (name: string): void => {
+    if (!heldRows.has(name)) return;
+    for (const { plain, frame } of unanswered.values()) {
+      for (const cp of (plain && frame.collections) || []) {
+        if (cp.collection === name)
+          applyCollectionPatchToBinding(collectionBindings.get(name)!, cp);
+      }
     }
   };
 
@@ -538,21 +688,36 @@ export function createWireSession(
     }
   };
 
-  /** Leaves out of inbound `patches` what unsent writes, or marks of `entry`, are newer than. */
+  /**
+   * Leaves out of inbound `patches` what unsent and unanswered plain writes, or marks of `entry`,
+   * are newer than.
+   */
   const underNewer = (
     entry: PendingOptimisticEntry | undefined,
     patches: readonly StatePatch[],
     isNewer: (mark: NewerMark) => boolean,
+    keys: ReadonlyMap<string, readonly StatePatch[]> = heldKeys,
   ): readonly StatePatch[] => {
-    if (!entry && !pending.size) return patches;
+    if (!entry && !pending.size && !heldKeys.size) return patches;
     const out: StatePatch[] = [];
     for (const patch of patches) {
       const { key, op, value, origin, txId } = patch;
       const marks = entry?.newer.get(key);
       const unsent = pending.get(key);
-      if ((unsent && unsent.kind !== 'fields') || (marks?.whole && isNewer(marks.whole))) continue;
+      const sent = keys.get(key) ?? [];
+      if (
+        (unsent && unsent.kind !== 'fields') ||
+        (marks?.whole && isNewer(marks.whole)) ||
+        sent.some((p) => p.op !== 'fields')
+      ) {
+        continue;
+      }
       const over = new Map<string, unknown>();
       for (const [f, mark] of marks?.fields ?? []) if (isNewer(mark)) over.set(f, mark.value);
+      for (const p of sent) {
+        for (const f in p.fields) over.set(f, p.fields[f]);
+        for (const f of p.deletes ?? []) over.set(f, undefined);
+      }
       for (const [f, v] of unsent?.fields ?? []) over.set(f, v);
       for (const f of unsent?.deletes ?? []) over.set(f, undefined);
       if (!over.size) {
@@ -576,6 +741,35 @@ export function createWireSession(
     return out;
   };
 
+  /** `patch` with the unanswered plain writes of its key on top. */
+  const underHeld = (patch: StatePatch): StatePatch => {
+    for (const p of heldKeys.get(patch.key) ?? []) {
+      const { key, txId } = patch;
+      patch =
+        p.op === 'fields'
+          ? { key, value: mergeFields(patch.value, p), origin: 'remote', txId }
+          : { ...p, txId };
+    }
+    return patch;
+  };
+
+  /** Snapshot state below the unsent and unanswered plain writes. */
+  const underLocal = (snapshot: HydratedState): HydratedState => {
+    if (!pending.size && !heldKeys.size) return snapshot;
+    const out = { ...snapshot };
+    for (const key of [...pending.keys(), ...heldKeys.keys()]) {
+      if (!Object.hasOwn(out, key)) continue;
+      const [kept] = underNewer(
+        undefined,
+        [{ key, value: out[key], origin: 'remote', txId: '' }],
+        isLocal,
+      );
+      if (kept) out[key] = kept.value;
+      else delete out[key];
+    }
+    return out;
+  };
+
   const advance = (seq: bigint | undefined): void => {
     if (seq === undefined) return;
     if (seq > lastAppliedSeq) lastAppliedSeq = seq;
@@ -591,8 +785,13 @@ export function createWireSession(
   /** Bounds the transactions that wait for an answer although their broadcast settled them. */
   const completeUnanswered = (): void => {
     const waiting = [...pendingOptimistic].filter(([, e]) => e.broadcastAt !== undefined);
-    if (waiting.length <= history.limit) return;
-    const [txId, { broadcastAt: seq, onAck, resolve }] = waiting[0]!;
+    if (waiting.length > history.limit) complete(...waiting[0]!);
+  };
+
+  const complete = (
+    txId: string,
+    { broadcastAt: seq, onAck, resolve }: PendingOptimisticEntry,
+  ): void => {
     pendingOptimistic.delete(txId);
     remember(completed, txId, history.limit);
     const ack: AckFrame = { v: WIRE_PROTOCOL_VERSION, type: 'ack', txId, seq };
@@ -604,28 +803,36 @@ export function createWireSession(
     const seq = seqOf(frame);
     // A sequenced broadcast of an in-flight transaction is its commit, not an echo.
     const entry = seq === undefined ? undefined : pendingOptimistic.get(frame.txId);
+    const plain = seq !== undefined && !!release(frame.txId);
     // The LSN already identifies a sequenced frame, and a restarted peer may repeat its ids. Only
     // what an ack or nack delivered ahead of the broadcast is a replay.
     const seen = seq === undefined ? undefined : answered;
-    if (seq !== undefined && !entry && history.sent.has(frame.txId)) {
+    const own = !!entry || plain;
+    if (seq !== undefined && !own && history.sent.has(frame.txId)) {
       remember(echoed, frame.txId, history.limit);
     }
-    const patches = accept(frame.patches, !!entry, seen);
-    const cols = accept(frame.collections, !!entry, seen);
-    transact(() => {
-      const written = underNewer(entry, patches, isLocal);
-      const apply = (): void => write(written, cols);
-      if (entry?.layer.active) entry.layer.settle(apply);
-      else apply();
-      if (entry) {
-        entry.patches = [];
-        entry.broadcastAt = frame.seq;
-      }
-      rememberAll(patches);
-      rememberAll(cols);
-      supersede(written, seq, false, entry);
-      advance(seq);
-    });
+    const patches = accept(frame.patches, own, seen);
+    const cols = accept(frame.collections, own, seen);
+    try {
+      transact(() => {
+        const written = underNewer(entry, patches, isLocal);
+        const apply = (): void => write(written, cols);
+        if (entry?.layer.active) entry.layer.settle(apply);
+        else apply();
+        if (entry) {
+          entry.patches = [];
+          entry.broadcastAt = frame.seq;
+        }
+        rememberAll(patches);
+        rememberAll(cols);
+        supersede(written, seq, false, entry);
+        advance(seq);
+      });
+    } catch (err) {
+      // Its frame comes again and is not an echo then.
+      if (plain) history.sent.delete(frame.txId);
+      throw err;
+    }
     if (entry) completeUnanswered();
   };
 
@@ -686,20 +893,39 @@ export function createWireSession(
     const entry = pendingOptimistic.get(frame.txId);
     const seq = seqOf(frame);
     const ahead = seq !== undefined && (awaitingSnapshot || seq > lastAppliedSeq + 1n);
+    const sent = unanswered.get(frame.txId);
+    if (ahead && sent?.plain && frame.type === 'ack') {
+      // Its own frame brings the outcome, on top of the older ones that are still missing.
+      sent.at = seq;
+      if (state !== 'handshaking') onSeqGap(seq);
+      return;
+    }
+    const plain = release(frame.txId, frame.type === 'ack');
     // The stream has already brought what was committed, and maybe newer values since. It did not
     // for an echo, for a rejected transaction, or while the frame at `seq` is still missing.
     const late =
       !entry &&
+      !plain &&
       (seq === undefined
         ? completed.has(frame.txId)
         : seq <= lastAppliedSeq &&
           (completed.has(frame.txId) ||
             (frame.type === 'ack' && seq !== ackedSeq && !echoed.has(frame.txId))));
-    const answer = late ? [] : accept(frame.patches, true);
-    const cols = late ? [] : accept(frame.collections, true);
+    let answer = late ? [] : accept(frame.patches, true);
+    let cols = late ? [] : accept(frame.collections, true);
+    if (plain?.overtakenBy && frame.type === 'ack') {
+      // A later write was committed first, and this one has replaced it.
+      const { patches = [], collections = [] } = plain.frame;
+      const named = new Set(answer.map((p) => p.key));
+      answer = [...patches.filter((p) => !named.has(p.key)), ...answer];
+      cols = [...collections, ...cols];
+    }
     try {
       transact(() => {
-        let patches = underNewer(entry, answer, isLocal);
+        const undoes = !!plain && frame.type === 'nack';
+        let patches = undoes
+          ? underNewer(undefined, answer.map(underHeld), isLocal, new Map())
+          : underNewer(entry, answer, isLocal);
         if (entry && frame.type === 'ack') {
           const confirmed = entry.patches.filter(
             ({ key }) => !frame.patches?.some((p) => p.key === key && p.op !== 'fields'),
@@ -710,7 +936,7 @@ export function createWireSession(
             (mark) => mark.local || (seq === undefined ? !mark.early : mark.seq >= seq),
           ).concat(patches);
         }
-        const apply = (): void => write(patches, cols);
+        const apply = (): void => write(patches, cols, undoes);
         if (entry?.layer.active && frame.type === 'ack') {
           entry.layer.settle(apply);
         } else {
@@ -718,6 +944,8 @@ export function createWireSession(
           apply();
         }
         supersede(patches, seq, false, entry);
+        // Transactions committed after this one replace its values now, and older ones do not.
+        if (plain && frame.type === 'ack') supersede(plain.frame.patches ?? [], seq);
         if (ahead || seq === lastAppliedSeq + 1n) {
           // The frame at `seq`, if there is one, still brings whatever else was committed there.
           if (entry) entry.settledAt = seq;
@@ -748,9 +976,15 @@ export function createWireSession(
         guard(() => onNack?.(frame));
         entry.reject(new WireNackError(frame));
       }
+    } else if (plain && frame.type === 'nack') {
+      guard(() => {
+        if (opts?.onRejected) opts.onRejected(frame);
+        else sc._inst?.onError?.(new WireNackError(frame), 'flushHook');
+      });
     }
-    if (ahead) onSeqGap(seq);
-    else drainGapBuffer();
+    // The answer to an open handshake closes the gap, too.
+    if (!ahead) drainGapBuffer();
+    else if (state !== 'handshaking') onSeqGap(seq);
   };
 
   const flushPending = (): void => {
@@ -774,6 +1008,10 @@ export function createWireSession(
           ...(colPatches.length > 0 ? { collections: colPatches } : {}),
         };
     advance(seqOf(frame));
+    if (frame.seq === undefined && retries()) {
+      unanswered.set(txId, { frame, plain: true, epoch });
+      hold(frame);
+    }
     sendFrame(frame);
   };
 
@@ -843,10 +1081,14 @@ export function createWireSession(
 
   const handleFrame = (frame: WireFrame): void => {
     if (disposed || sc.disposed) return;
+    // An authority introduces itself before it sends anything but answers.
+    if (confirms === undefined && !/^(welcome|n?ack)$/.test(frame.type)) setConfirms(false);
 
     switch (frame.type) {
       case 'hello': {
-        negotiated = negotiateCapabilities(localCapabilities, frame.capabilities);
+        negotiated = negotiateCapabilities(localCapabilities, frame.capabilities).filter(
+          (c) => c !== 'retry',
+        );
         const foreign = isForeignLog(frame.sessionId);
         let resumed: boolean | undefined;
         let replay: readonly PatchFrame[] = [];
@@ -866,6 +1108,7 @@ export function createWireSession(
       case 'welcome': {
         negotiated = negotiateCapabilities(localCapabilities, frame.capabilities);
         headSeq = toSeqBigInt(frame.seq);
+        setConfirms((resendDue = negotiated.includes('retry')));
         const { sessionId, resumed } = frame;
         const named = isLogId(sessionId);
         const moved = named && isLogId(logId) && sessionId !== logId;
@@ -908,8 +1151,10 @@ export function createWireSession(
 
       case 'snapshot': {
         const seq = toSeqBigInt(frame.seq);
+        for (const [txId, { at }] of unanswered) if (at !== undefined && at <= seq) release(txId);
+        rebaseLost();
         transact(() => {
-          hydrate(sc, frame.state);
+          hydrate(sc, underLocal(frame.state));
           for (const [name, rows] of Object.entries(frame.collections ?? {})) {
             if (!isSynced(name)) continue;
             const binding = collectionBindings.get(name);
@@ -919,6 +1164,7 @@ export function createWireSession(
             collection.clear();
             if (collection.upsertMany) collection.upsertMany(items);
             else for (const item of items) collection.upsert(item);
+            writeHeldRows(name);
           }
           continueFrom(seq);
           supersede(
@@ -937,7 +1183,7 @@ export function createWireSession(
           for (const pf of res.frames) sendFrame(pf);
         } else {
           // A snapshot cannot name its log, so introduce the new one first.
-          if (foreign) sendWelcome(false, negotiated.length ? negotiated : sortedCapabilities);
+          if (foreign) sendWelcome(false, negotiated.length ? negotiated : ownCapabilities);
           sendSnapshotFrame();
         }
         break;
@@ -999,6 +1245,7 @@ export function createWireSession(
       let error: [unknown] | undefined;
       try {
         handleFrame(frame);
+        if (resendDue && state === 'ready' && lastAppliedSeq >= headSeq!) sendAgain(false);
       } finally {
         error = held;
         held = outer;
@@ -1013,6 +1260,11 @@ export function createWireSession(
   const doHandshake = (afterSeq?: WireSeq): void => {
     if (disposed) return;
     state = 'handshaking';
+    epoch++;
+    if (rebaseLost()) {
+      awaitingSnapshot = true;
+      afterSeq = undefined;
+    }
     helloSeq = afterSeq !== undefined ? toSeqBigInt(afterSeq) : resumePoint();
     // A request made on the previous connection may never be answered.
     resumeRequestedFor = undefined;
@@ -1065,6 +1317,9 @@ export function createWireSession(
     unregScope();
     pending.clear();
     pendingCollections.clear();
+    unanswered.clear();
+    heldKeys.clear();
+    heldRows.clear();
     gapBuffer.clear();
     sc._flushHooks?.delete(flushPending);
     unsubInst();
@@ -1105,10 +1360,16 @@ export function createWireSession(
       for (const list of pendingCollections.values()) colCount += list.length;
       return pending.size + colCount;
     },
+    get unansweredCount(): number {
+      return unanswered.size;
+    },
     handshake: doHandshake,
     resume(afterSeq?: WireSeq): void {
       if (disposed) return;
       sendResume(afterSeq !== undefined ? toSeqBigInt(afterSeq) : resumePoint());
+    },
+    resend(): void {
+      if (!disposed) sendAgain(true);
     },
     ping: sendPing,
     sendSnapshot: sendSnapshotFrame,
@@ -1139,7 +1400,15 @@ export function createWireSession(
       remember(history.sent, txId, history.limit);
       const patches = rawPatches.map((p): StatePatch => ({ ...p, origin: 'local', txId }));
       const ack = track(txId, layer, patches, bindOpts);
-      post({ type: 'patch', txId, patches, requiresAck: true });
+      const frame: PatchFrame = {
+        v: WIRE_PROTOCOL_VERSION,
+        type: 'patch',
+        txId,
+        patches,
+        requiresAck: true,
+      };
+      unanswered.set(txId, { frame, plain: false, epoch });
+      sendFrame(frame);
       return { txId, ack };
     },
     ack(txId: string, ackOpts?: AckOptions): void {

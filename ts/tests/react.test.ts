@@ -1104,14 +1104,21 @@ async function testClientHooksWithDom(): Promise<void> {
         const sumQty = (rows: readonly Row[]): number => rows.reduce((s, r) => s + r.qty, 0);
         const bySide = (r: Row): 'buy' | 'sell' => r.side;
         let dtRef: ReturnType<typeof useDevtools> | undefined;
+        let sessionRef: ReturnType<typeof useWireSession> | undefined;
+        const refused: string[] = [];
         function ExtendedView(): ReactElement {
           const total = useCollectionAggregate(book, sumQty);
           const groups = useCollectionGroupBy(book, bySide);
           useCollectionSyncBridge(colAdapter, { collections: { book } });
-          const session = useWireSession(frameAdapter, { role: 'client', peerId: 'react_cli' });
+          const session = useWireSession(frameAdapter, {
+            role: 'client',
+            peerId: 'react_cli',
+            onRejected: (frame) => refused.push(frame.txId),
+          });
           const dt = useDevtools();
           useInsertionEffect(() => {
             dtRef = dt;
+            sessionRef = session;
           });
           return createElement(
             'div',
@@ -1142,7 +1149,7 @@ async function testClientHooksWithDom(): Promise<void> {
             v: 5,
             type: 'welcome',
             peerId: 'srv',
-            capabilities: ['resume', 'ack'],
+            capabilities: ['resume', 'ack', 'retry'],
             seq: 1,
           });
           book.upsert({ id: 4, side: 'buy', qty: 15 });
@@ -1190,6 +1197,26 @@ async function testClientHooksWithDom(): Promise<void> {
           });
         });
         assert.strictEqual(extContainer.querySelector('#ext-summary')?.textContent, '50:3:ready:2');
+        // A plain write waits for its answer, can be sent again, and gives way when it is refused.
+        const title = hydratable('title', 'a', { scope: extScope });
+        title.set('b');
+        assert.strictEqual(sessionRef!.unansweredCount, 1);
+        sessionRef!.resend();
+        const [first, again] = sentFrames.slice(-2);
+        assert.ok(first?.type === 'patch');
+        assert.deepStrictEqual(again, first);
+        await act(async () => {
+          deliverFrame?.({
+            v: 5,
+            type: 'nack',
+            txId: first.txId,
+            code: 'CONFLICT',
+            patches: [{ key: 'title', value: 'a', origin: 'remote', txId: first.txId }],
+          });
+        });
+        assert.deepStrictEqual(refused, [first.txId]);
+        assert.strictEqual(sessionRef!.unansweredCount, 0);
+        assert.strictEqual(title.get(), 'a');
         assert.strictEqual(pushedCols.length, 1);
         assert.ok(dtRef !== undefined && dtRef.toMermaid().startsWith('graph LR'));
         await act(async () => extRoot.unmount());

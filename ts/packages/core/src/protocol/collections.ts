@@ -187,19 +187,40 @@ export function materializeCollectionDeltas(
   return patches;
 }
 
+/** The change that `patch` makes, decoded. */
+export function decodeCollectionPatch(
+  binding: CollectionBinding,
+  { op, item, id }: CollectionPatch,
+): CollectionDelta {
+  if (op === 'upsert') return { op, item: binding.decodeItem ? binding.decodeItem(item) : item };
+  return op === 'delete' ? { op, id: binding.decodeId ? binding.decodeId(id) : id } : { op };
+}
+
+export function applyCollectionDelta(
+  { collection }: CollectionBinding,
+  delta: CollectionDelta,
+): void {
+  if (delta.op === 'clear') collection.clear();
+  else if (delta.op === 'upsert') collection.upsert(delta.item);
+  else collection.delete(delta.id);
+}
+
 export function applyCollectionPatchToBinding(
   binding: CollectionBinding,
   patch: CollectionPatch,
 ): void {
-  if (patch.op === 'clear') {
-    binding.collection.clear();
-  } else if (patch.op === 'upsert') {
-    const item = binding.decodeItem ? binding.decodeItem(patch.item) : patch.item;
-    binding.collection.upsert(item);
-  } else {
-    const id = binding.decodeId ? binding.decodeId(patch.id) : patch.id;
-    binding.collection.delete(id);
-  }
+  applyCollectionDelta(binding, decodeCollectionPatch(binding, patch));
+}
+
+/** Tells rows apart by their wire id. */
+export function rowKeyOf(id: unknown): string {
+  return typeof id === 'string' ? `"${id}` : typeof id === 'number' ? `${id}` : wireKey(id);
+}
+
+/** Id of a row on the wire, or undefined if nothing tells it. */
+export function wireIdOf(binding: CollectionBinding, item: unknown): unknown {
+  const id = binding.getId ? binding.getId(item) : defaultWireIdOf(item);
+  return id !== undefined && binding.encodeId ? binding.encodeId(id) : id;
 }
 
 export function createCollectionSyncBridge(

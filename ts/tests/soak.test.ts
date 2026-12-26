@@ -3,6 +3,7 @@ import * as core from '../packages/core/src/index.ts';
 import * as tx from '../packages/core/src/tx/index.ts';
 import * as collections from '../packages/core/src/collections/index.ts';
 import * as protocol from '../packages/core/src/protocol/index.ts';
+import * as authority from '../packages/core/src/protocol/authority.ts';
 import * as transports from '../packages/core/src/protocol/transports/index.ts';
 import * as wasm from '../packages/core/src/protocol/wasm.ts';
 import * as store from '../packages/core/src/store/index.ts';
@@ -77,6 +78,7 @@ export async function test30ApiFreezeAndSoak(): Promise<void> {
     'hydrate',
     'negotiateCapabilities',
   ]);
+  assertExports('@zwire/core/protocol/authority', authority, ['createWireAuthority']);
   assertExports('@zwire/core/protocol/transports', transports, [
     'createBroadcastChannelAdapter',
     'createBroadcastChannelFrameAdapter',

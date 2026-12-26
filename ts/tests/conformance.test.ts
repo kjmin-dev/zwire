@@ -19,6 +19,7 @@ import {
   createQueryCollection,
   createTransactionalCollection,
 } from '../packages/core/src/collections/index.ts';
+import { createWireAuthority } from '../packages/core/src/protocol/authority.ts';
 import { decodePatches } from '../packages/core/src/protocol/transports/wire.ts';
 import {
   ReplayLog,
@@ -34,6 +35,7 @@ import {
   hydratable,
   hydrate,
   type StatePatch,
+  type WireCapability,
   type WireFrame,
 } from '../packages/core/src/protocol/index.ts';
 
@@ -166,6 +168,7 @@ interface ConformanceSpec {
   invalidWireFrames: string[];
   invalidCollectionPatches: string[];
   wireSessionCases: WireSessionCase[];
+  wireAuthorityCases: WireAuthorityCase[];
   errorRecoveryDiamond: {
     depth: number;
     initial: number;
@@ -193,6 +196,8 @@ interface WireSessionCase {
   role: 'client' | 'server';
   initial: Record<string, unknown>;
   sessionId?: string;
+  /** What the peer supports, `ack` and `resume` by default. */
+  capabilities?: WireCapability[];
   /** Capacity of the replay log, if there is one. */
   replayLog?: number;
   /** Sends changes of an object as `op: "fields"`. */
@@ -247,7 +252,7 @@ function runWireSessionCase(tc: WireSessionCase): void {
       role: tc.role,
       peerId: id,
       createTxId: () => `${id}:${++txSeq}`,
-      capabilities: ['ack', 'resume'],
+      capabilities: tc.capabilities ?? ['ack', 'resume'],
       autoHandshake: false,
       ...(tc.sessionId !== undefined ? { sessionId: tc.sessionId } : {}),
       ...(tc.replayLog !== undefined ? { replayLog: new ReplayLog(tc.replayLog) } : {}),
@@ -288,6 +293,91 @@ function runWireSessionCase(tc: WireSessionCase): void {
     if (expected.sent) assert.deepStrictEqual(sent.splice(0), expected.sent, at);
   });
   session.dispose();
+}
+
+interface WireAuthorityCase {
+  name: string;
+  initial: Record<string, unknown>;
+  replaySize?: number;
+  /** Transactions to refuse, with the code. */
+  reject?: Record<string, string>;
+  /** Transactions for which something else is written. */
+  commit?: Record<string, Record<string, unknown>>;
+  steps: {
+    write?: { key: string; value: unknown };
+    /** `keys` are those that the peer may read and write, all by default. */
+    connect?: { peer: string; keys?: string[] };
+    disconnect?: string;
+    deliver?: { peer: string; frame: object };
+    /** `sent` lists the frames for each peer since the last step with `sent`. */
+    expect?: { seq?: number; state?: Record<string, unknown>; sent?: Record<string, object[]> };
+  }[];
+}
+
+function runWireAuthorityCase(tc: WireAuthorityCase): void {
+  const scope = createScope();
+  const atoms = new Map(
+    Object.entries(tc.initial).map(([key, value]) => [key, hydratable(key, value, { scope })]),
+  );
+  let txSeq = 0;
+  const authority = createWireAuthority(scope, {
+    logId: '1',
+    peerId: 'srv',
+    capabilities: ['ack', 'resume', 'retry'],
+    createTxId: () => `srv:${++txSeq}`,
+    ...(tc.replaySize !== undefined ? { replaySize: tc.replaySize } : {}),
+    onTransaction(tx) {
+      const code = tc.reject?.[tx.txId];
+      const values = tc.commit?.[tx.txId];
+      if (code !== undefined) tx.reject(code);
+      else if (values) {
+        tx.accept(() => {
+          for (const [key, value] of Object.entries(values)) atoms.get(key)!.set(value);
+        });
+      } else tx.accept();
+    },
+  });
+  const sent = new Map<string, unknown[]>();
+  const peers = new Map<string, { dispose(): void; deliver(frame: WireFrame): void }>();
+  tc.steps.forEach((step, i) => {
+    const at = `${tc.name}, step ${i}`;
+    if (step.write) atoms.get(step.write.key)!.set(step.write.value);
+    if (step.connect) {
+      const { peer: name, keys } = step.connect;
+      let deliver!: (frame: WireFrame) => void;
+      const handle = authority.connect(
+        {
+          send(frame) {
+            const frames = sent.get(name) ?? [];
+            sent.set(name, frames);
+            frames.push(JSON.parse(encodeFrame(frame)));
+          },
+          subscribe(onFrame) {
+            deliver = onFrame;
+            return () => {};
+          },
+        },
+        keys && { filter: (key) => keys.includes(key) },
+      );
+      peers.set(name, { dispose: () => handle.dispose(), deliver });
+    }
+    if (step.disconnect) peers.get(step.disconnect)!.dispose();
+    if (step.deliver) {
+      const { peer, frame } = step.deliver;
+      peers.get(peer)!.deliver(decodeFrame(JSON.stringify(frame)));
+    }
+    const expected = step.expect;
+    if (!expected) return;
+    if (expected.seq !== undefined) assert.strictEqual(authority.headSeq, expected.seq, at);
+    if (expected.state) assert.deepStrictEqual({ ...dehydrate(scope) }, expected.state, at);
+    if (expected.sent) {
+      for (const [name, frames] of Object.entries(expected.sent)) {
+        assert.deepStrictEqual(sent.get(name) ?? [], frames, `${at}, ${name}`);
+      }
+      sent.clear();
+    }
+  });
+  authority.dispose();
 }
 
 function modE(x: number, m: number): number {
@@ -697,6 +787,7 @@ export function test20CrossLanguageConformanceSpec(): void {
 
   // v5 session recovery and settlement
   for (const tc of spec.wireSessionCases) runWireSessionCase(tc);
+  for (const tc of spec.wireAuthorityCases) runWireAuthorityCase(tc);
 
   // v5 Delta & CollectionPatch canonical round-trip & negative validation
   {
