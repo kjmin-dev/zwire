@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { demoFrame, isEnglishDoc, plainMarkdown } from "../scripts/plain-markdown.ts";
+import { demoFrame, isEnglishDoc, mermaidBlock, plainMarkdown } from "../scripts/plain-markdown.ts";
 
 test("isEnglishDoc excludes Korean index and nested Korean pages", () => {
   assert.equal(isEnglishDoc("index"), true);
@@ -45,6 +45,13 @@ test("plainMarkdown strips demo frames and MDX imports while keeping mermaid dia
       "Isolated per-request scopes.",
     ].join("\n"),
   );
+});
+
+test("mermaidBlock stays on one line and plainMarkdown restores its source", () => {
+  const source = 'flowchart TB\n  A["x &lt; y <T> & z"]\n\n  A --> B';
+  const block = mermaidBlock("", `${source}\n`);
+  assert.ok(!block.includes("\n"), "a blank line would end the Markdown HTML block");
+  assert.equal(plainMarkdown(block), `\`\`\`mermaid\n${source}\n\`\`\``);
 });
 
 test("plainMarkdown turns Starlight Tabs into Markdown subsections", () => {

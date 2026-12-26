@@ -19,7 +19,7 @@
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
 import { replaceNpmInstallBlocks } from "./pkg-tabs.ts";
-import { demoFrame } from "./plain-markdown.ts";
+import { demoFrame, mermaidBlock } from "./plain-markdown.ts";
 import { previewLink } from "./preview.ts";
 import { latestReleasedVersion, syncCargoVersions } from "./rust-versions.ts";
 import { SPEC_PATH, SPEC_TITLE } from "./spec-version.ts";
@@ -30,20 +30,6 @@ const content = join(docsDir, "src/content/docs");
 const REPO = "https://github.com/kjmin-dev/zwire/blob/main";
 const DEMO_MARKER = /<!-- demo: ([\w-]+) -->/g;
 const MERMAID_FENCE = /```mermaid\n([\s\S]*?)```/g;
-
-function mermaidBlock(_: string, code: string): string {
-  const trimmed = code.trim();
-  const escapedAttr = trimmed
-    .replaceAll("&", "&amp;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
-  const escapedHtml = trimmed
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
-  return `<div class="zwire-mermaid" data-mermaid="${escapedAttr}"><pre class="zwire-mermaid__fallback"><code>${escapedHtml}</code></pre></div>`;
-}
 
 type LinkRule = [RegExp, string | ((match: string, ...groups: string[]) => string)];
 

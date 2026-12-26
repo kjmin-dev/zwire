@@ -1,0 +1,1 @@
+- **Svelte** — Mount `DevtoolsPanel.svelte` from an effect instead of a `use:` action, so Svelte 5.63+ no longer reports `action_deprecated` when compiling it; the `svelte >=5.7.0` peer range is unchanged.
