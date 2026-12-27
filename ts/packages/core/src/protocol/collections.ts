@@ -31,6 +31,8 @@ export interface SyncableCollection<T = any, K = any> {
   delete(id: K): unknown;
   clear(): void;
   values?(): IterableIterator<T>;
+  /** Every committed row, if `values()` leaves some out or includes uncommitted ones. */
+  rows?(): IterableIterator<T>;
   subscribeChanges?(listener: (changes: readonly CollectionDelta<T, K>[]) => void): Unsubscribe;
 }
 
@@ -185,6 +187,17 @@ export function materializeCollectionDeltas(
   }
   pending.clear();
   return patches;
+}
+
+/** Every committed row, or undefined if the collection cannot tell. */
+export function committedRows({ collection }: CollectionBinding): Iterable<unknown> | undefined {
+  return collection.rows ? collection.rows() : collection.values?.();
+}
+
+/** Every committed row as it goes on the wire. */
+export function encodeRows(binding: CollectionBinding): unknown[] | undefined {
+  const rows = committedRows(binding);
+  return rows && Array.from(rows, (row) => (binding.encodeItem ? binding.encodeItem(row) : row));
 }
 
 /** The change that `patch` makes, decoded. */

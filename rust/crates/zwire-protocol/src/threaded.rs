@@ -138,6 +138,30 @@ pub(crate) fn sync_is_deleted(scope: &SyncScope, key: &str) -> bool {
     deleted_at.is_some_and(|at| at.is_none_or(still))
 }
 
+/// Hydrated values of keys that nobody has registered yet.
+pub(crate) fn sync_all_pending(scope: &SyncScope) -> HydratedState {
+    lock(&registry(scope)).pending.clone()
+}
+
+/// Keys that are deleted.
+pub(crate) fn sync_deleted(scope: &SyncScope) -> Vec<String> {
+    let mut keys: Vec<_> = lock(&registry(scope)).tombstones.keys().cloned().collect();
+    keys.retain(|key| sync_is_deleted(scope, key));
+    keys
+}
+
+/// Whether `wire` decodes as the type of `key`.
+pub(crate) fn sync_check_keyed(
+    scope: &SyncScope,
+    key: &str,
+    wire: &WireValue,
+) -> Result<(), WireError> {
+    let codec = scope
+        .keyed_atom(key)
+        .and_then(|id| lock(&registry(scope)).codecs.get(&id).copied());
+    codec.map_or(Ok(()), |codec| (codec.decode)(wire).map(drop))
+}
+
 /// Encodes the committed value of `key`, unless it is unknown or deleted.
 pub(crate) fn sync_read_keyed(scope: &SyncScope, key: &str) -> Option<WireValue> {
     let id = scope

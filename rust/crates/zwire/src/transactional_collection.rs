@@ -130,28 +130,35 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
         store.index.count(&[&journal, &state.rows], &*self.filter)
     }
 
-    fn range(&self, state: &LocalState<T, K>, offset: usize, limit: usize) -> Vec<T> {
-        if !self.store.borrow().journal.is_empty() {
-            // Dropped after the borrow, since rows may read the collection while being dropped.
-            let mut removed = Removed::default();
-            let create = || Self::empty_rows(&self.get_id, &self.compare, &self.filter);
-            let mut store = self.store.borrow_mut();
-            store
-                .journal
-                .prepare_sorted(state.rev, create, &mut removed);
-            drop(store);
-            drop(removed);
+    /// Prepares the journal for reading more than single rows at `rev`.
+    fn prepare_sorted(&self, rev: u64) {
+        if self.store.borrow().journal.is_empty() {
+            return;
         }
+        // Dropped after the borrow, since rows may read the collection while being dropped.
+        let mut removed = Removed::default();
+        let create = || Self::empty_rows(&self.get_id, &self.compare, &self.filter);
+        let mut store = self.store.borrow_mut();
+        store.journal.prepare_sorted(rev, create, &mut removed);
+        drop(store);
+        drop(removed);
+    }
+
+    fn range(&self, state: &LocalState<T, K>, offset: usize, limit: usize) -> Vec<T> {
+        self.prepare_sorted(state.rev);
         let store = self.store.borrow();
         let journal = store.journal.at(state.rev);
-        let policy = Policy {
+        store
+            .index
+            .range(&[&journal, &state.rows], &self.policy(), offset, limit)
+    }
+
+    fn policy(&self) -> Policy<'_, T, K> {
+        Policy {
             get_id: &*self.get_id,
             compare: &*self.compare,
             filter: &*self.filter,
-        };
-        store
-            .index
-            .range(&[&journal, &state.rows], &policy, offset, limit)
+        }
     }
 
     /// Revision of the committed state, unless the scope is disposed.
@@ -160,6 +167,24 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Ord + 'static> Shared<T, K> {
         state
             .downcast_ref()
             .map(|state: &LocalState<T, K>| state.rev)
+    }
+
+    #[cfg(feature = "protocol")]
+    fn committed_row(&self, scope: &Scope, id: &K) -> Option<T> {
+        let rev = self.committed_rev(scope);
+        let rev = rev.unwrap_or_else(|| self.last_rev.get());
+        self.store.borrow().row(rev, id).cloned()
+    }
+
+    /// Every committed row, also those that the filter leaves out.
+    #[cfg(feature = "protocol")]
+    fn committed_rows(&self, scope: &Scope) -> Vec<T> {
+        let rev = self.committed_rev(scope);
+        let rev = rev.unwrap_or_else(|| self.last_rev.get());
+        self.prepare_sorted(rev);
+        let store = self.store.borrow();
+        let journal = store.journal.at(rev);
+        store.index.all(&[&journal], &self.policy())
     }
 
     /// Commits `rows` by passing the next state to `write`, and delivers the change unless an
@@ -607,6 +632,13 @@ where
         true
     }
 
+    fn check_patch(
+        &self,
+        patch: &zwire_protocol::CollectionPatch,
+    ) -> Result<(), zwire_protocol::WireError> {
+        patch.check::<T, K>()
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,
@@ -670,14 +702,13 @@ where
     }
 
     fn read_row(&self, id: &zwire_protocol::WireValue) -> Option<zwire_protocol::WireValue> {
-        Some(self.get(&K::from_wire(id).ok()?)?.to_wire())
+        let id = K::from_wire(id).ok()?;
+        Some(self.shared.committed_row(&self.scope, &id)?.to_wire())
     }
 
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
-        self.get_range(0, usize::MAX)
-            .into_iter()
-            .map(|item| item.to_wire())
-            .collect()
+        let rows = self.shared.committed_rows(&self.scope);
+        rows.iter().map(T::to_wire).collect()
     }
 
     fn replace_snapshot(
@@ -903,6 +934,22 @@ mod sync_tx_collection {
                 }
             }
             index.col.get(id).cloned()
+        }
+
+        /// Every committed row, also those that the filter leaves out.
+        #[cfg(feature = "protocol")]
+        fn committed_rows(&self, scope: &SyncScope) -> Vec<T> {
+            let Ok(snapshot) = scope.atom_snapshot(self.overlay.handle().id()) else {
+                return self.index().col.iter_all().cloned().collect();
+            };
+            let Some(state) = snapshot.committed().downcast_ref::<SyncState<T, K>>() else {
+                return Vec::new();
+            };
+            // Its rows are edits of layers, if there are any.
+            let state = SyncState::committed(state.rev, state.log.clone());
+            self.read(&state, |index, overlays| {
+                index.all(overlays, &self.policy())
+            })
         }
 
         fn committed_row(&self, scope: &SyncScope, id: &K) -> Option<T> {
@@ -1442,6 +1489,13 @@ mod sync_tx_collection {
             true
         }
 
+        fn check_patch(
+            &self,
+            patch: &zwire_protocol::CollectionPatch,
+        ) -> Result<(), zwire_protocol::WireError> {
+            patch.check::<T, K>()
+        }
+
         fn apply_patch(
             &self,
             patch: &zwire_protocol::CollectionPatch,
@@ -1505,14 +1559,13 @@ mod sync_tx_collection {
         }
 
         fn read_row(&self, id: &zwire_protocol::WireValue) -> Option<zwire_protocol::WireValue> {
-            Some(self.get(&K::from_wire(id).ok()?)?.to_wire())
+            let id = K::from_wire(id).ok()?;
+            Some(self.shared.committed_row(&self.scope, &id)?.to_wire())
         }
 
         fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
-            self.get_range(0, usize::MAX)
-                .into_iter()
-                .map(|item| item.to_wire())
-                .collect()
+            let rows = self.shared.committed_rows(&self.scope);
+            rows.iter().map(T::to_wire).collect()
         }
 
         fn replace_snapshot(

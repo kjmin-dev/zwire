@@ -8,7 +8,7 @@
 
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -28,7 +28,8 @@ use zwire_core::{ErrorSource, SyncCleanupFn, SyncHookGuard, SyncScope};
 
 use crate::authority_state::SharedFrame;
 use crate::collection::{
-    CollectionPatch, CollectionWireDelta, SyncCollectionBridgeTarget, local_rows, patch_row_id,
+    CollectionPatch, CollectionPatchOp, CollectionWireDelta, SyncCollectionBridgeTarget,
+    given_rows, local_rows, patch_row_id,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
 use crate::outbox::Sent;
@@ -535,7 +536,7 @@ impl SyncWireSession {
         if self.disposed.load(Ordering::Acquire) {
             return;
         }
-        let replaced = lock(&self.shared).track(tx_id.into(), Vec::new(), Box::new(handler));
+        let replaced = lock(&self.shared).track(tx_id.into(), None, Box::new(handler));
         drop(replaced);
     }
 
@@ -543,7 +544,18 @@ impl SyncWireSession {
     /// settlement handler, returning the generated `tx_id`.
     pub fn send_optimistic(
         &self,
+        patches: Vec<StatePatch>,
+        handler: impl SyncOptimisticSettlement,
+    ) -> String {
+        self.send_optimistic_with_collections(patches, Vec::new(), handler)
+    }
+
+    /// Same as [`Self::send_optimistic`] with changes of rows in the same transaction. Their
+    /// collections have to be bound to this session, and their `origin` and `tx_id` are filled in.
+    pub fn send_optimistic_with_collections(
+        &self,
         mut patches: Vec<StatePatch>,
+        rows: Vec<CollectionPatch>,
         handler: impl SyncOptimisticSettlement,
     ) -> String {
         let tx_id = (self.mk_tx_id)();
@@ -554,15 +566,20 @@ impl SyncWireSession {
         if self.disposed.load(Ordering::Acquire) {
             return tx_id;
         }
-        let replaced = lock(&self.shared).track(tx_id.clone(), patches.clone(), Box::new(handler));
-        drop(replaced);
+        let rows = given_rows(rows, &tx_id, |row| {
+            let target = self.collections.get(&row.collection)?;
+            patch_row_id(row, |item| target.row_id(item))
+        });
         let frame = WireFrame::Patch {
             tx_id: tx_id.clone(),
             seq: None,
-            patches,
-            collections: Vec::new(),
+            patches: patches.clone(),
+            collections: rows.iter().map(|row| row.patch.clone()).collect(),
             requires_ack: Some(true),
         };
+        let sent = Some(Sent { patches, rows });
+        let replaced = lock(&self.shared).track(tx_id.clone(), sent, Box::new(handler));
+        drop(replaced);
         self.adapter.send(&frame);
         tx_id
     }
@@ -998,12 +1015,12 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
             }
         };
 
-    // Ids of inbound rows, which only matter while unanswered writes hold some of them.
+    // Ids of inbound rows, which only matter while unanswered transactions change some of them.
     let row_ids = {
         let shared = Arc::clone(&shared);
         let collections = Arc::clone(&collections);
         move |rows: &[CollectionPatch]| -> Vec<Option<String>> {
-            if rows.is_empty() || !lock(&shared).holds_rows() {
+            if rows.is_empty() || !lock(&shared).needs_row_ids() {
                 return Vec::new();
             }
             let id = |row: &CollectionPatch| {
@@ -1242,7 +1259,7 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                             }
                             let mut st = lock(&shared);
                             st.end_writing();
-                            st.commit_snapshot(*seq, state.keys());
+                            st.commit_snapshot(*seq, state.keys(), snap_cols.keys());
                             committed = true;
                         });
                     });
@@ -1325,8 +1342,14 @@ pub fn create_sync_wire_session<A: SyncWireFrameAdapter>(
                     };
                     let refused = matches!(plan.plain, Some((_, true)));
                     if confirms && collections.is_none() {
-                        // Usually nothing has replaced the rows since they were sent.
-                        plan.collections.retain(|row| !is_there(row));
+                        // Usually nothing has replaced the rows since they were sent. Those of a
+                        // collection that is cleared first have to be written again, though.
+                        let cleared = |row: &CollectionPatch| row.op == CollectionPatchOp::Clear;
+                        let cleared = plan.collections.iter().filter(|row| cleared(row));
+                        let cleared: BTreeSet<_> =
+                            cleared.map(|row| row.collection.clone()).collect();
+                        plan.collections
+                            .retain(|row| cleared.contains(&row.collection) || !is_there(row));
                     }
                     transact(&sc, &mut held, plan, confirms, &|plan| {
                         let mut st = lock(&shared);

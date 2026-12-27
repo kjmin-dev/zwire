@@ -19,7 +19,11 @@ import {
   createQueryCollection,
   createTransactionalCollection,
 } from '../packages/core/src/collections/index.ts';
-import { createWireAuthority } from '../packages/core/src/protocol/authority.ts';
+import {
+  createWireAuthority,
+  decodeCheckpoint,
+  encodeCheckpoint,
+} from '../packages/core/src/protocol/authority.ts';
 import { decodePatches } from '../packages/core/src/protocol/transports/wire.ts';
 import {
   ReplayLog,
@@ -169,6 +173,8 @@ interface ConformanceSpec {
   invalidCollectionPatches: string[];
   wireSessionCases: WireSessionCase[];
   wireAuthorityCases: WireAuthorityCase[];
+  checkpoints: string[];
+  invalidCheckpoints: string[];
   errorRecoveryDiamond: {
     depth: number;
     initial: number;
@@ -191,10 +197,40 @@ interface ConformanceSpec {
   };
 }
 
+interface CaseRow {
+  id: number;
+  v: number;
+}
+type CaseRowChange =
+  | { op: 'upsert'; item: CaseRow }
+  | { op: 'delete'; id: number }
+  | { op: 'clear' };
+
+function createCaseRows(scope: ReturnType<typeof createScope>, initial: CaseRow[]) {
+  const rows = createTransactionalCollection<CaseRow, number>({
+    scope,
+    getId: (row) => row.id,
+    compare: (a, b) => a.id - b.id,
+    initial,
+  });
+  return {
+    rows,
+    change(changes: CaseRowChange[] = [], layer?: ReturnType<typeof createOptimisticLayer>): void {
+      for (const change of changes) {
+        if (change.op === 'upsert') rows.upsert(change.item, layer);
+        else if (change.op === 'delete') rows.delete(change.id, layer);
+        else rows.clear(layer);
+      }
+    },
+  };
+}
+
 interface WireSessionCase {
   name: string;
   role: 'client' | 'server';
   initial: Record<string, unknown>;
+  /** Initial rows of the collection `rows`, if there is one. */
+  rows?: CaseRow[];
   sessionId?: string;
   /** What the peer supports, `ack` and `resume` by default. */
   capabilities?: WireCapability[];
@@ -206,10 +242,13 @@ interface WireSessionCase {
     handshake?: true;
     resume?: true;
     write?: { key: string; value: unknown };
-    /** Starts a layer adding to integers and sends `patches` as its transaction. */
+    /** Changes committed in one batch. */
+    writeRows?: CaseRowChange[];
+    /** Starts a layer adding to integers and sends `patches` and `rows` as its transaction. */
     optimistic?: {
       add: Record<string, number>;
       patches: { key: string; value: unknown }[];
+      rows?: CaseRowChange[];
     };
     deliver?: object;
     /** Writes `value`, and delivers a frame before the write is sent. */
@@ -218,6 +257,8 @@ interface WireSessionCase {
     expect?: {
       state?: Record<string, unknown>;
       committed?: Record<string, unknown>;
+      rows?: CaseRow[];
+      committedRows?: CaseRow[];
       seq?: number;
       status?: string;
       sent?: object[];
@@ -235,6 +276,7 @@ function runWireSessionCase(tc: WireSessionCase): void {
         : hydratable(key, value, { scope }),
     ]),
   );
+  const table = createCaseRows(scope, tc.rows ?? []);
   const id = tc.role === 'client' ? 'cli' : 'srv';
   const sent: unknown[] = [];
   let deliver!: (frame: WireFrame) => void;
@@ -257,6 +299,7 @@ function runWireSessionCase(tc: WireSessionCase): void {
       ...(tc.sessionId !== undefined ? { sessionId: tc.sessionId } : {}),
       ...(tc.replayLog !== undefined ? { replayLog: new ReplayLog(tc.replayLog) } : {}),
       ...(tc.fieldDeltas !== undefined ? { fieldDeltas: tc.fieldDeltas } : {}),
+      ...(tc.rows !== undefined ? { collections: { rows: table.rows } } : {}),
     },
   );
   tc.steps.forEach((step, i) => {
@@ -269,8 +312,12 @@ function runWireSessionCase(tc: WireSessionCase): void {
       for (const [key, add] of Object.entries(step.optimistic.add)) {
         layer.update(atoms.get(key)!, (v) => (v as number) + add);
       }
-      session.sendOptimistic(layer, step.optimistic.patches).ack.catch(() => {});
+      const { patches, rows } = step.optimistic;
+      table.change(rows, layer);
+      const options = rows && { collections: { rows } };
+      session.sendOptimistic(layer, patches, options).ack.catch(() => {});
     }
+    if (step.writeRows) batch(() => table.change(step.writeRows), scope);
     if (step.deliver) deliver(decodeFrame(JSON.stringify(step.deliver)));
     if (step.unsent) {
       const { key, value, deliver: frame } = step.unsent;
@@ -288,6 +335,10 @@ function runWireSessionCase(tc: WireSessionCase): void {
     if (expected.committed) {
       assert.deepStrictEqual({ ...dehydrate(scope) }, expected.committed, at);
     }
+    if (expected.rows) assert.deepStrictEqual([...table.rows], expected.rows, at);
+    if (expected.committedRows) {
+      assert.deepStrictEqual([...table.rows.rows()], expected.committedRows, at);
+    }
     if (expected.seq !== undefined) assert.strictEqual(session.lastAppliedSeq, expected.seq, at);
     if (expected.status) assert.strictEqual(session.state, expected.status, at);
     if (expected.sent) assert.deepStrictEqual(sent.splice(0), expected.sent, at);
@@ -299,6 +350,14 @@ interface WireAuthorityCase {
   name: string;
   initial: Record<string, unknown>;
   replaySize?: number;
+  /** Name of the log, `1` by default. */
+  logId?: string;
+  /** What to start from, in the wire form. */
+  restore?: object;
+  /** Initial rows of the collection `rows`, if there is one. Its rows need an integer `v`. */
+  rows?: CaseRow[];
+  /** Keys that only take integers. */
+  integers?: string[];
   /** Transactions to refuse, with the code. */
   reject?: Record<string, string>;
   /** Transactions for which something else is written. */
@@ -309,9 +368,21 @@ interface WireAuthorityCase {
     connect?: { peer: string; keys?: string[] };
     disconnect?: string;
     deliver?: { peer: string; frame: object };
+    /** What another authority would start from now, in the wire form. */
+    checkpoint?: object;
     /** `sent` lists the frames for each peer since the last step with `sent`. */
-    expect?: { seq?: number; state?: Record<string, unknown>; sent?: Record<string, object[]> };
+    expect?: {
+      seq?: number;
+      state?: Record<string, unknown>;
+      rows?: CaseRow[];
+      sent?: Record<string, object[]>;
+    };
   }[];
+}
+
+function decodeCaseRow(wire: unknown): CaseRow {
+  if (!Number.isInteger((wire as CaseRow).v)) throw new TypeError('Expected an integer');
+  return wire as CaseRow;
 }
 
 function runWireAuthorityCase(tc: WireAuthorityCase): void {
@@ -319,9 +390,14 @@ function runWireAuthorityCase(tc: WireAuthorityCase): void {
   const atoms = new Map(
     Object.entries(tc.initial).map(([key, value]) => [key, hydratable(key, value, { scope })]),
   );
+  const { rows } = createCaseRows(scope, tc.rows ?? []);
   let txSeq = 0;
   const authority = createWireAuthority(scope, {
-    logId: '1',
+    logId: tc.logId ?? '1',
+    onError() {},
+    validate: Object.fromEntries((tc.integers ?? []).map((key) => [key, Number.isInteger])),
+    ...(tc.rows ? { collections: { rows: { collection: rows, decodeItem: decodeCaseRow } } } : {}),
+    ...(tc.restore ? { restore: decodeCheckpoint(JSON.stringify(tc.restore)) } : {}),
     peerId: 'srv',
     capabilities: ['ack', 'resume', 'retry'],
     createTxId: () => `srv:${++txSeq}`,
@@ -366,10 +442,15 @@ function runWireAuthorityCase(tc: WireAuthorityCase): void {
       const { peer, frame } = step.deliver;
       peers.get(peer)!.deliver(decodeFrame(JSON.stringify(frame)));
     }
+    if (step.checkpoint) {
+      const taken: unknown = JSON.parse(encodeCheckpoint(authority.checkpoint()));
+      assert.deepStrictEqual(taken, step.checkpoint, at);
+    }
     const expected = step.expect;
     if (!expected) return;
     if (expected.seq !== undefined) assert.strictEqual(authority.headSeq, expected.seq, at);
     if (expected.state) assert.deepStrictEqual({ ...dehydrate(scope) }, expected.state, at);
+    if (expected.rows) assert.deepStrictEqual([...rows], expected.rows, at);
     if (expected.sent) {
       for (const [name, frames] of Object.entries(expected.sent)) {
         assert.deepStrictEqual(sent.get(name) ?? [], frames, `${at}, ${name}`);
@@ -788,6 +869,10 @@ export function test20CrossLanguageConformanceSpec(): void {
   // v5 session recovery and settlement
   for (const tc of spec.wireSessionCases) runWireSessionCase(tc);
   for (const tc of spec.wireAuthorityCases) runWireAuthorityCase(tc);
+  for (const json of spec.checkpoints) {
+    assert.strictEqual(encodeCheckpoint(decodeCheckpoint(json)), json);
+  }
+  for (const json of spec.invalidCheckpoints) assert.throws(() => decodeCheckpoint(json), json);
 
   // v5 Delta & CollectionPatch canonical round-trip & negative validation
   {

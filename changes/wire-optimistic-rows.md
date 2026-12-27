@@ -1,0 +1,2 @@
+- **Protocol** — `sendOptimistic(layer, patches, { collections })` sends changes of rows in the same transaction as keys. An `ack` commits them, a `nack` takes them back, and newer rows win, as for keys. In Rust, use `send_optimistic_with_collections` on `WireSession` and `SyncWireSession`.
+- **Spec** — Specify rows in optimistic transactions (Section 5.5), with shared cases.

@@ -767,6 +767,13 @@ where
         true
     }
 
+    fn check_patch(
+        &self,
+        patch: &zwire_protocol::CollectionPatch,
+    ) -> Result<(), zwire_protocol::WireError> {
+        patch.check::<T, K>()
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,
@@ -833,10 +840,15 @@ where
     }
 
     fn snapshot_wire(&self) -> Vec<zwire_protocol::WireValue> {
-        self.get_range(0, usize::MAX)
-            .into_iter()
-            .map(|item| item.to_wire())
-            .collect()
+        let rows: Vec<Arc<T>> = {
+            let state = self
+                .inner
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.index.iter_all().cloned().collect()
+        };
+        rows.into_iter().map(|r| (*r).to_wire()).collect()
     }
 
     fn replace_snapshot(

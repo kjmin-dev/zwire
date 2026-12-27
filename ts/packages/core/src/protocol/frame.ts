@@ -166,9 +166,9 @@ export function frameOf(body: Record<string, unknown>): WireFrame {
 }
 
 /** `frame` names every field that `raw` may have. */
-function checkFields(raw: Record<string, unknown>, frame: Record<string, unknown>): void {
+export function checkFields(raw: Record<string, unknown>, frame: Record<string, unknown>): void {
   for (const k of Object.keys(raw)) {
-    if (!Object.hasOwn(frame, k)) throw new TypeError(`Unexpected field '${k}' in WireFrame`);
+    if (!Object.hasOwn(frame, k)) throw new TypeError(`Unexpected field '${k}'`);
   }
 }
 
@@ -177,7 +177,7 @@ function finish(raw: Record<string, unknown>, frame: Record<string, unknown>): W
   return frameOf(frame);
 }
 
-function readNonEmptyString(obj: Record<string, unknown>, field: string): string {
+export function readNonEmptyString(obj: Record<string, unknown>, field: string): string {
   if (!Object.hasOwn(obj, field)) throw new TypeError(`Missing required field '${field}'`);
   const val = obj[field];
   if (typeof val !== 'string' || val.length === 0) {
@@ -198,7 +198,10 @@ function readOptionalNonEmptyString(
   return val;
 }
 
-function readOptionalString(obj: Record<string, unknown>, field: string): string | undefined {
+export function readOptionalString(
+  obj: Record<string, unknown>,
+  field: string,
+): string | undefined {
   if (!Object.hasOwn(obj, field) || obj[field] === undefined) return undefined;
   const val = obj[field];
   if (typeof val !== 'string') {
@@ -207,7 +210,10 @@ function readOptionalString(obj: Record<string, unknown>, field: string): string
   return val;
 }
 
-function readOptionalBoolean(obj: Record<string, unknown>, field: string): boolean | undefined {
+export function readOptionalBoolean(
+  obj: Record<string, unknown>,
+  field: string,
+): boolean | undefined {
   if (!Object.hasOwn(obj, field) || obj[field] === undefined) return undefined;
   const val = obj[field];
   if (typeof val !== 'boolean') {
@@ -216,7 +222,7 @@ function readOptionalBoolean(obj: Record<string, unknown>, field: string): boole
   return val;
 }
 
-function parseWireSeqValue(val: unknown, field: string): WireSeq {
+export function parseWireSeqValue(val: unknown, field: string): WireSeq {
   if (typeof val === 'number') {
     if (!Number.isSafeInteger(val) || val < 0) {
       throw new TypeError(`Expected non-negative safe integer for '${field}'`);
@@ -244,7 +250,10 @@ function readWireSeq(obj: Record<string, unknown>, field: string): WireSeq {
   return parseWireSeqValue(obj[field], field);
 }
 
-function readOptionalWireSeq(obj: Record<string, unknown>, field: string): WireSeq | undefined {
+export function readOptionalWireSeq(
+  obj: Record<string, unknown>,
+  field: string,
+): WireSeq | undefined {
   if (!Object.hasOwn(obj, field) || obj[field] === undefined) return undefined;
   return parseWireSeqValue(obj[field], field);
 }

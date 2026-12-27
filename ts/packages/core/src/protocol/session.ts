@@ -2,6 +2,7 @@ import { RecentIds, TransactionHistory, isLocalChange, isLocalWrite, remember } 
 import {
   applyCollectionPatchToBinding,
   decodeCollectionPatch,
+  encodeRows,
   materializeCollectionDeltas,
   normalizeCollectionBinding,
   rowKeyOf,
@@ -68,6 +69,13 @@ export interface WireFrameAdapter {
   subscribe(onFrame: (frame: WireFrame) => void): Unsubscribe;
   /** Optional reconnect hook used by `createWireSession` when `autoResume !== false`. */
   onReconnect?(callback: () => void): Unsubscribe;
+  /**
+   * Replaces the connection, if there is one. A session calls it when the peer does not answer its
+   * heartbeat, as a dead connection can look open for minutes.
+   */
+  reconnect?(): void;
+  /** Ends the connection. An authority calls it for a client that has gone silent. */
+  close?(): void;
 }
 
 export type WireSessionState = 'idle' | 'handshaking' | 'ready' | 'resuming' | 'closed';
@@ -75,6 +83,11 @@ export type WireSessionState = 'idle' | 'handshaking' | 'ready' | 'resuming' | '
 export interface BindOptimisticOptions {
   onAck?: (frame: AckFrame) => void;
   onNack?: (frame: NackFrame) => void;
+}
+
+export interface SendOptimisticOptions extends BindOptimisticOptions {
+  /** Changes of rows to send with the patches, by the name of their bound collection. */
+  collections?: Readonly<Record<string, readonly CollectionDelta<any, any>[]>>;
 }
 
 export interface SendOptimisticResult {
@@ -116,7 +129,7 @@ export interface WireSessionOptions {
   sessionId?: string;
   capabilities?: readonly WireCapability[];
   autoHandshake?: boolean;
-  /** Automatically re-run `handshake(lastAppliedSeq)` when `adapter.onReconnect` fires (default: true). */
+  /** Automatically re-run `handshake()` when `adapter.onReconnect` fires (default: true). */
   autoResume?: boolean;
   atoms?: Record<string, WritableSignal<any>>;
   collections?: Record<string, SyncableCollection | CollectionBinding>;
@@ -135,6 +148,10 @@ export interface WireSessionOptions {
   onProtocolError?: (frame: ErrorFrame) => void;
   /** A plain write was refused. Its keys and rows have the values of the server again. */
   onRejected?: (frame: NackFrame) => void;
+  /**
+   * The peer sent nothing for `heartbeatTimeoutMs` (twice the interval by default) after a `ping`.
+   * The session replaces the connection then if the adapter has `reconnect()`.
+   */
   onHeartbeatTimeout?: () => void;
   onSendError?: (error: unknown, frame: WireFrame) => void;
 }
@@ -167,10 +184,14 @@ export interface WireSessionHandle {
     layer: OptimisticLayerLike,
     options?: BindOptimisticOptions,
   ): Promise<AckFrame>;
+  /**
+   * Sends what `layer` shows as one transaction and settles or reverts the layer with its answer.
+   * An `ack` commits `patches` and `options.collections`, unless something newer has arrived.
+   */
   sendOptimistic(
     layer: OptimisticLayerLike,
     patches: readonly Omit<StatePatch, 'txId' | 'origin'>[],
-    options?: BindOptimisticOptions,
+    options?: SendOptimisticOptions,
   ): SendOptimisticResult;
   ack(txId: string, options?: AckOptions): void;
   nack(txId: string, code: WireErrorCode, options?: NackOptions): void;
@@ -186,7 +207,7 @@ interface NewerMark {
   readonly local: boolean;
   /** Committed by a transaction sent earlier, so it only counts if the LSNs say so. */
   readonly early: boolean;
-  /** Current value of a field. */
+  /** Current value of a field, or the change that made a row what it is. */
   readonly value?: unknown;
 }
 
@@ -195,12 +216,24 @@ interface NewerValues {
   readonly fields: Map<string, NewerMark>;
 }
 
+/** Rows of one collection that a transaction changes, and what reached them since it was sent. */
+interface SentRows {
+  /** Undefined if it clears the collection, which concerns all of them. */
+  keys: Set<string> | undefined;
+  /** The collection was cleared or replaced. */
+  whole?: NewerMark;
+  readonly newer: Map<string, NewerMark>;
+}
+
 interface PendingOptimisticEntry {
   layer: OptimisticLayerLike;
   /** Confirmed as sent by a plain ack; emptied once the sequenced broadcast has been applied. */
   patches: readonly StatePatch[];
+  /** Same for rows. */
+  rows: readonly CollectionPatch[];
   readonly keys: ReadonlySet<string>;
   readonly newer: Map<string, NewerValues>;
+  readonly sentRows: ReadonlyMap<string, SentRows>;
   /** Settled at this LSN, whose own frame may still arrive. */
   settledAt?: bigint;
   /** LSN of the broadcast that settled it. The answer, which may be lost, only completes it. */
@@ -485,10 +518,11 @@ export function createWireSession(
       }
     }
     if (same) return frame;
+    const { patches: _, collections: __, ...rest } = frame;
     return {
-      ...frame,
-      patches: [...patches.values()],
-      ...(rows.length ? { collections: rows } : { collections: undefined }),
+      ...rest,
+      ...(patches.size || !rows.length ? { patches: [...patches.values()] } : {}),
+      ...(rows.length ? { collections: rows } : {}),
     };
   };
 
@@ -505,7 +539,10 @@ export function createWireSession(
       if (sent.frame === frame) continue;
       changed ||= sent.plain;
       const entry = pendingOptimistic.get(txId);
-      if (entry) entry.patches = sent.frame.patches!;
+      if (entry) {
+        entry.patches = sent.frame.patches ?? [];
+        entry.rows = sent.frame.collections ?? [];
+      }
     }
     if (changed) {
       // Later writes have to stay on top.
@@ -530,15 +567,19 @@ export function createWireSession(
     }
   };
 
+  /** Whatever the peer sends shows that the connection works, as does a new one. */
+  const clearPongTimer = (): void => {
+    if (pongTimer === undefined) return;
+    clearTimeout(pongTimer);
+    pongTimer = undefined;
+  };
+
   const clearHeartbeatTimers = (): void => {
     if (heartbeatTimer !== undefined) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = undefined;
     }
-    if (pongTimer !== undefined) {
-      clearTimeout(pongTimer);
-      pongTimer = undefined;
-    }
+    clearPongTimer();
   };
 
   const sendPing = (): void => {
@@ -554,7 +595,13 @@ export function createWireSession(
     if (timeoutMs > 0 && pongTimer === undefined) {
       pongTimer = setTimeout(() => {
         pongTimer = undefined;
-        if (!disposed) opts?.onHeartbeatTimeout?.();
+        if (disposed) return;
+        try {
+          opts?.onHeartbeatTimeout?.();
+        } finally {
+          // The callback may have disposed the session.
+          if (!disposed) adapter.reconnect?.();
+        }
       }, timeoutMs);
       (pongTimer as { unref?: () => void }).unref?.();
     }
@@ -688,6 +735,77 @@ export function createWireSession(
     }
   };
 
+  /** Same as `supersede()` for rows. */
+  const supersedeRows = (
+    rows: readonly CollectionPatch[] = [],
+    seq = lastAppliedSeq,
+    local = false,
+    by?: PendingOptimisticEntry,
+  ): void => {
+    if (!rows.length) return;
+    const written = new Set<unknown>(rows);
+    /** Whether `rows` only puts back what has outlived a `clear` of `by`. It stays that new. */
+    const isBack = (name: string, key: string): boolean =>
+      written.has(by?.sentRows.get(name)?.newer.get(key)?.value ?? null);
+    let sentLater = false;
+    for (const entry of pendingOptimistic.values()) {
+      if (entry === by) {
+        sentLater = true;
+        continue;
+      }
+      if (!entry.sentRows.size) continue;
+      const mark = (old?: NewerMark, value?: CollectionPatch): NewerMark => ({
+        seq,
+        local,
+        early: sentLater && old?.early !== false,
+        value,
+      });
+      for (const patch of rows) {
+        const sent = entry.sentRows.get(patch.collection);
+        if (!sent) continue;
+        const { keys, newer } = sent;
+        if (patch.op !== 'clear') {
+          const key = rowKeyOfPatch(patch);
+          if (key === undefined || keys?.has(key) === false) continue;
+          if (!isBack(patch.collection, key)) newer.set(key, mark(newer.get(key), patch));
+          continue;
+        }
+        for (const [key, old] of newer) {
+          if (isBack(patch.collection, key)) continue;
+          if (sentLater) newer.set(key, mark(old));
+          else newer.delete(key);
+        }
+        sent.whole = mark(sent.whole);
+      }
+    }
+  };
+
+  /** Leaves out of `rows` what the marks of `entry` are newer than. */
+  const rowsUnderNewer = (
+    entry: PendingOptimisticEntry | undefined,
+    rows: readonly CollectionPatch[],
+    isNewer: (mark: NewerMark) => boolean,
+  ): readonly CollectionPatch[] => {
+    if (!entry?.sentRows.size) return rows;
+    const out: CollectionPatch[] = [];
+    for (const patch of rows) {
+      const sent = entry.sentRows.get(patch.collection);
+      if (sent?.whole && isNewer(sent.whole)) continue;
+      if (patch.op !== 'clear') {
+        const mark = sent?.newer.get(rowKeyOfPatch(patch)!);
+        if (!mark || !isNewer(mark)) out.push(patch);
+        continue;
+      }
+      out.push(patch);
+      // Rows that were written since outlive it.
+      for (const mark of sent?.newer.values() ?? []) {
+        const row = mark.value as CollectionPatch | undefined;
+        if (row?.op === 'upsert' && isNewer(mark)) out.push(row);
+      }
+    }
+    return out;
+  };
+
   /**
    * Leaves out of inbound `patches` what unsent and unanswered plain writes, or marks of `entry`,
    * are newer than.
@@ -812,20 +930,23 @@ export function createWireSession(
       remember(echoed, frame.txId, history.limit);
     }
     const patches = accept(frame.patches, own, seen);
-    const cols = accept(frame.collections, own, seen);
+    const received = accept(frame.collections, own, seen);
     try {
       transact(() => {
         const written = underNewer(entry, patches, isLocal);
+        const cols = rowsUnderNewer(entry, received, isLocal);
         const apply = (): void => write(written, cols);
         if (entry?.layer.active) entry.layer.settle(apply);
         else apply();
         if (entry) {
           entry.patches = [];
+          entry.rows = [];
           entry.broadcastAt = frame.seq;
         }
         rememberAll(patches);
-        rememberAll(cols);
+        rememberAll(received);
         supersede(written, seq, false, entry);
+        supersedeRows(cols, seq, false, entry);
         advance(seq);
       });
     } catch (err) {
@@ -889,6 +1010,22 @@ export function createWireSession(
     state = 'ready';
   };
 
+  /** Rows of a transaction that its answer does not bring itself. */
+  const unnamedRows = (
+    rows: readonly CollectionPatch[],
+    named: readonly CollectionPatch[] = [],
+  ): readonly CollectionPatch[] => {
+    if (!rows.length || !named.length) return rows;
+    return rows.filter((row) => {
+      const id = row.op === 'clear' ? undefined : rowKeyOfPatch(row);
+      return !named.some(
+        (p) =>
+          p.collection === row.collection &&
+          (p.op === 'clear' || (id !== undefined && rowKeyOfPatch(p) === id)),
+      );
+    });
+  };
+
   const settleFrame = (frame: AckFrame | NackFrame): void => {
     const entry = pendingOptimistic.get(frame.txId);
     const seq = seqOf(frame);
@@ -926,17 +1063,19 @@ export function createWireSession(
         let patches = undoes
           ? underNewer(undefined, answer.map(underHeld), isLocal, new Map())
           : underNewer(entry, answer, isLocal);
+        let rows = rowsUnderNewer(entry, cols, isLocal);
         if (entry && frame.type === 'ack') {
           const confirmed = entry.patches.filter(
             ({ key }) => !frame.patches?.some((p) => p.key === key && p.op !== 'fields'),
           );
-          patches = underNewer(
-            entry,
-            confirmed,
-            (mark) => mark.local || (seq === undefined ? !mark.early : mark.seq >= seq),
-          ).concat(patches);
+          const outlives = (mark: NewerMark): boolean =>
+            mark.local || (seq === undefined ? !mark.early : mark.seq >= seq);
+          patches = underNewer(entry, confirmed, outlives).concat(patches);
+          rows = rowsUnderNewer(entry, unnamedRows(entry.rows, frame.collections), outlives).concat(
+            rows,
+          );
         }
-        const apply = (): void => write(patches, cols, undoes);
+        const apply = (): void => write(patches, rows, undoes);
         if (entry?.layer.active && frame.type === 'ack') {
           entry.layer.settle(apply);
         } else {
@@ -944,8 +1083,12 @@ export function createWireSession(
           apply();
         }
         supersede(patches, seq, false, entry);
+        supersedeRows(rows, seq, false, entry);
         // Transactions committed after this one replace its values now, and older ones do not.
-        if (plain && frame.type === 'ack') supersede(plain.frame.patches ?? [], seq);
+        if (plain && frame.type === 'ack') {
+          supersede(plain.frame.patches ?? [], seq);
+          supersedeRows(plain.frame.collections, seq);
+        }
         if (ahead || seq === lastAppliedSeq + 1n) {
           // The frame at `seq`, if there is one, still brings whatever else was committed there.
           if (entry) entry.settledAt = seq;
@@ -997,6 +1140,7 @@ export function createWireSession(
     if (patches.length === 0 && colPatches.length === 0) return;
     remember(history.sent, txId, history.limit);
     supersede(patches, undefined, true);
+    supersedeRows(colPatches, undefined, true);
 
     const frame: PatchFrame = opts?.replayLog
       ? opts.replayLog.append(txId, patches, colPatches)
@@ -1049,10 +1193,9 @@ export function createWireSession(
     const values = dehydrate(sc);
     for (const k of Object.keys(values)) if (!isSynced(k)) delete values[k];
     let collections: Record<string, unknown[]> | undefined;
-    for (const [name, { collection, encodeItem }] of collectionBindings) {
-      if (!isSynced(name) || !collection.values) continue;
-      const rows = [...(collection.values() as Iterable<unknown>)];
-      (collections ??= {})[name] = encodeItem ? rows.map((row) => encodeItem(row)) : rows;
+    for (const [name, binding] of collectionBindings) {
+      const rows = isSynced(name) ? encodeRows(binding) : undefined;
+      if (rows) (collections ??= {})[name] = rows;
     }
     post({ type: 'snapshot', seq: ownHeadSeq(), state: values, collections });
   };
@@ -1081,6 +1224,7 @@ export function createWireSession(
 
   const handleFrame = (frame: WireFrame): void => {
     if (disposed || sc.disposed) return;
+    clearPongTimer();
     // An authority introduces itself before it sends anything but answers.
     if (confirms === undefined && !/^(welcome|n?ack)$/.test(frame.type)) setConfirms(false);
 
@@ -1117,10 +1261,16 @@ export function createWireSession(
         if (moved || (resumed !== undefined && headSeq < helloSeq)) {
           forgetLog();
           lastAppliedSeq = 0n;
-          awaitingSnapshot = resumed === false;
-          if (awaitingSnapshot) state = 'resuming';
+          awaitingSnapshot = false;
           // This peer ignores log identity, so the whole log is the most it can be asked for.
-          else if (helloSeq > 0n && (headSeq > 0n || resumed === undefined)) sendResume(0n);
+          if (resumed !== false && helloSeq > 0n && (headSeq > 0n || resumed === undefined)) {
+            sendResume(0n);
+          }
+        }
+        if (resumed === false) {
+          // Should the snapshot get lost, there is still nothing to resume from.
+          awaitingSnapshot = true;
+          state = 'resuming';
         }
         if (resumed === undefined && state === 'ready' && lastAppliedSeq === 0n) {
           lastAppliedSeq = headSeq;
@@ -1171,6 +1321,15 @@ export function createWireSession(
             Object.keys(frame.state).map((key) => ({ key, origin: 'remote', txId: '' })),
             seq,
           );
+          supersedeRows(
+            Object.keys(frame.collections ?? {}).map((collection) => ({
+              collection,
+              op: 'clear',
+              origin: 'remote',
+              txId: '',
+            })),
+            seq,
+          );
         }, true);
         drainGapBuffer();
         break;
@@ -1204,10 +1363,6 @@ export function createWireSession(
       }
 
       case 'pong': {
-        if (pongTimer !== undefined) {
-          clearTimeout(pongTimer);
-          pongTimer = undefined;
-        }
         if (frame.ts !== undefined) {
           const sentTs = Number(frame.ts);
           lastRttMs = Math.max(0, Date.now() - sentTs);
@@ -1261,6 +1416,7 @@ export function createWireSession(
     if (disposed) return;
     state = 'handshaking';
     epoch++;
+    clearPongTimer();
     if (rebaseLost()) {
       awaitingSnapshot = true;
       afterSeq = undefined;
@@ -1285,26 +1441,39 @@ export function createWireSession(
     txId: string,
     layer: OptimisticLayerLike,
     patches: readonly StatePatch[],
+    rows: readonly CollectionPatch[],
     bindOpts?: BindOptimisticOptions,
-  ): Promise<AckFrame> =>
-    new Promise((resolve, reject) => {
+  ): Promise<AckFrame> => {
+    const sentRows = new Map<string, SentRows>();
+    for (const row of rows) {
+      const { collection: name, op } = row;
+      let sent = sentRows.get(name);
+      if (!sent) sentRows.set(name, (sent = { keys: new Set(), newer: new Map() }));
+      const key = op === 'clear' ? undefined : rowKeyOfPatch(row);
+      if (op === 'clear') sent.keys = undefined;
+      else if (key !== undefined) sent.keys?.add(key);
+    }
+    return new Promise((resolve, reject) => {
       pendingOptimistic.set(txId, {
         layer,
         patches,
+        rows,
         keys: new Set(patches.map((p) => p.key)),
         newer: new Map(),
+        sentRows,
         resolve,
         reject,
         onAck: bindOpts?.onAck,
         onNack: bindOpts?.onNack,
       });
     });
+  };
 
   let unsubReconnect: Unsubscribe | undefined;
   if (role === 'client' && opts?.autoResume !== false && adapter.onReconnect) {
     unsubReconnect = adapter.onReconnect(() => {
       if (!disposed && !sc.disposed) {
-        doHandshake(toWireSeq(resumePoint()));
+        doHandshake();
       }
     });
   }
@@ -1388,23 +1557,32 @@ export function createWireSession(
       if (disposed) {
         return Promise.reject(new Error('WireSession is disposed'));
       }
-      return track(txId, layer, [], bindOpts);
+      return track(txId, layer, [], [], bindOpts);
     },
     sendOptimistic(
       layer: OptimisticLayerLike,
       rawPatches: readonly Omit<StatePatch, 'txId' | 'origin'>[],
-      bindOpts?: BindOptimisticOptions,
+      sendOpts?: SendOptimisticOptions,
     ): SendOptimisticResult {
+      const deltas = new Map<string, CollectionDelta[]>();
+      for (const [name, changes] of Object.entries(sendOpts?.collections ?? {})) {
+        if (!collectionBindings.has(name)) {
+          throw new TypeError(`Collection '${name}' is not bound to this session`);
+        }
+        deltas.set(name, [...changes]);
+      }
       const txId = mkTxId();
       if (disposed) return { txId, ack: Promise.reject(new Error('WireSession is disposed')) };
       remember(history.sent, txId, history.limit);
       const patches = rawPatches.map((p): StatePatch => ({ ...p, origin: 'local', txId }));
-      const ack = track(txId, layer, patches, bindOpts);
+      const rows = materializeCollectionDeltas(deltas, collectionBindings, txId);
+      const ack = track(txId, layer, patches, rows, sendOpts);
       const frame: PatchFrame = {
         v: WIRE_PROTOCOL_VERSION,
         type: 'patch',
         txId,
-        patches,
+        ...(patches.length || !rows.length ? { patches } : {}),
+        ...(rows.length ? { collections: rows } : {}),
         requiresAck: true,
       };
       unanswered.set(txId, { frame, plain: false, epoch });

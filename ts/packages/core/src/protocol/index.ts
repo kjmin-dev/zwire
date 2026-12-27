@@ -87,6 +87,7 @@ export {
   createWireSession,
   type AckOptions,
   type BindOptimisticOptions,
+  type SendOptimisticOptions,
   type NackOptions,
   type OptimisticLayerLike,
   type SendErrorOptions,

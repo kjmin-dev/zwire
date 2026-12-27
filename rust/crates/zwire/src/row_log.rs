@@ -119,6 +119,9 @@ pub(crate) trait Overlay<T, K: Ord> {
     fn is_empty(&self) -> bool;
     /// Whether every row below is deleted.
     fn cleared(&self) -> bool;
+    /// Keys of the rows that may be edited.
+    #[cfg(feature = "protocol")]
+    fn keys<'a>(&'a self) -> Box<dyn Iterator<Item = &'a K> + 'a>;
     /// Edited rows that pass the filter, in order.
     fn sorted<'a>(&'a self, policy: &Policy<'_, T, K>) -> Box<dyn Iterator<Item = &'a T> + 'a>;
     /// Counts the rows seen through the edits, given those `below`.
@@ -194,6 +197,11 @@ impl<T, K: Ord + Clone> Overlay<T, K> for Rows<T, K> {
 
     fn cleared(&self) -> bool {
         self.cleared
+    }
+
+    #[cfg(feature = "protocol")]
+    fn keys<'a>(&'a self) -> Box<dyn Iterator<Item = &'a K> + 'a> {
+        Box::new(self.edits.keys())
     }
 
     fn sorted<'a>(&'a self, policy: &Policy<'_, T, K>) -> Box<dyn Iterator<Item = &'a T> + 'a> {
@@ -486,6 +494,11 @@ where
         up_to(&self.journal.clears, self.rev, |clear| *clear).is_some()
     }
 
+    #[cfg(feature = "protocol")]
+    fn keys<'a>(&'a self) -> Box<dyn Iterator<Item = &'a K> + 'a> {
+        Box::new(self.journal.rows.keys())
+    }
+
     fn sorted<'a>(&'a self, _: &Policy<'_, T, K>) -> Box<dyn Iterator<Item = &'a T> + 'a> {
         let sorted = self.journal.sorted.iter();
         Box::new(sorted.flat_map(|(_, col)| col.iter_sorted()))
@@ -588,6 +601,26 @@ where
             }
         }
         counts
+    }
+
+    /// Every row seen through `overlays`: the ones that pass the filter in order, then the others
+    /// by key.
+    #[cfg(feature = "protocol")]
+    pub(crate) fn all(&self, overlays: &[&dyn Overlay<T, K>], policy: &Policy<'_, T, K>) -> Vec<T> {
+        if overlays.iter().all(|overlay| overlay.is_empty()) {
+            return self.col.iter_all().cloned().collect();
+        }
+        let mut rows = self.range(overlays, policy, 0, usize::MAX);
+        let mut keys: alloc::collections::BTreeSet<K> = overlays
+            .iter()
+            .flat_map(|overlay| overlay.keys())
+            .cloned()
+            .collect();
+        let others = self.col.iter_all().skip(self.col.indexed_len());
+        keys.extend(others.map(policy.get_id));
+        let hidden = keys.iter().filter_map(|id| self.row(overlays, id));
+        rows.extend(hidden.filter(|row| !(policy.filter)(row)).cloned());
+        rows
     }
 
     pub(crate) fn range(

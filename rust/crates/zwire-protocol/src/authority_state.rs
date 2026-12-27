@@ -1,17 +1,19 @@
 //! Log, decisions, and wire forms shared by the single-threaded and the thread-safe authority.
 //! Nothing here runs user code, so callers may hold their borrow or lock.
 
-use alloc::borrow::ToOwned;
+use alloc::borrow::{Cow, ToOwned};
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::checkpoint::WireDecision;
 use crate::collection::{CollectionPatch, CollectionPatchOp};
 use crate::frame::{WireCapability, WireErrorCode, WireFrame};
 use crate::sync_bridge::{PatchOp, PatchOrigin, StatePatch};
-use crate::wire::WireValue;
+use crate::wire::{WireError, WireValue};
 
 core::cfg_select! {
     feature = "std" => {
@@ -74,6 +76,74 @@ pub(crate) enum Decision {
         reason: Option<String>,
         retryable: Option<bool>,
     },
+}
+
+impl Decision {
+    pub(crate) fn invalid(name: &str) -> Self {
+        Self::Refused {
+            code: WireErrorCode::invalid_value(),
+            reason: Some(format!("invalid value for '{name}'")),
+            retryable: None,
+        }
+    }
+
+    fn to_public(&self, tx_id: &str) -> WireDecision {
+        let tx_id = tx_id.to_owned();
+        match self.clone() {
+            Self::Committed(seq) => WireDecision::Committed { tx_id, seq },
+            Self::Refused {
+                code,
+                reason,
+                retryable,
+            } => WireDecision::Refused {
+                tx_id,
+                code,
+                reason,
+                retryable,
+            },
+        }
+    }
+}
+
+/// Name of the first key or collection of `sent` with a value that does not decode, and why.
+///
+/// `read` gives the present value of a key, and `check` tells whether a value of it decodes.
+pub(crate) fn find_invalid(
+    sent: &SentTx,
+    read: impl Fn(&str) -> Option<WireValue>,
+    check: impl Fn(&str, &WireValue) -> Result<(), WireError>,
+    check_row: impl Fn(&CollectionPatch) -> Result<(), WireError>,
+) -> Option<(&str, WireError)> {
+    // Later changes of a key build on earlier ones.
+    let mut values: BTreeMap<&str, Option<Cow<'_, WireValue>>> = BTreeMap::new();
+    for patch in &sent.patches {
+        let key = &*patch.key;
+        let value = match patch.op {
+            PatchOp::Delete => None,
+            PatchOp::Set => Some(Cow::Borrowed(&patch.value)),
+            PatchOp::Fields => {
+                let now = values.remove(key);
+                let now = now.unwrap_or_else(|| read(key).map(Cow::Owned));
+                let mut object = match now.map(Cow::into_owned) {
+                    Some(WireValue::Object(object)) => object,
+                    _ => BTreeMap::new(),
+                };
+                object.retain(|field, _| !patch.deletes.contains(field));
+                object.extend(patch.fields.clone());
+                Some(Cow::Owned(WireValue::Object(object)))
+            }
+        };
+        if let Some(value) = &value
+            && let Err(error) = check(key, value)
+        {
+            return Some((key, error));
+        }
+        values.insert(key, value);
+    }
+    sent.rows.iter().find_map(|row| {
+        let error = check_row(row).err()?;
+        Some((&*row.collection, error))
+    })
 }
 
 /// What to tell the sender of a decided transaction.
@@ -192,6 +262,42 @@ impl AuthorityLog {
 
     pub(crate) fn decision(&self, tx_id: &str) -> Option<&Decision> {
         self.decided.get(tx_id).map(|(decision, _)| decision)
+    }
+
+    /// Decisions for clients that never use an id twice. Only the contents tell a repeat of the
+    /// others, and those do not send them again.
+    pub(crate) fn decisions(&self) -> Vec<WireDecision> {
+        let decided = self.order.iter().filter_map(|tx_id| {
+            let (decision, sent) = self.decided.get(tx_id)?;
+            sent.is_none().then(|| decision.to_public(tx_id))
+        });
+        decided.collect()
+    }
+
+    /// Takes the decisions of another log over, or of this one if `is_same`. Only then do its
+    /// numbers mean something; clients take the values that are there now for the outcome otherwise.
+    pub(crate) fn restore(&mut self, decisions: Vec<WireDecision>, is_same: bool) {
+        for decision in decisions {
+            let (tx_id, decision) = match decision {
+                WireDecision::Committed { tx_id, seq } => {
+                    (tx_id, Decision::Committed(seq.filter(|_| is_same)))
+                }
+                WireDecision::Refused {
+                    tx_id,
+                    code,
+                    reason,
+                    retryable,
+                } => (
+                    tx_id,
+                    Decision::Refused {
+                        code,
+                        reason,
+                        retryable,
+                    },
+                ),
+            };
+            self.decide(&Arc::new(sent_tx(&tx_id, &[], &[])), true, decision);
+        }
     }
 
     /// Whether `sent` has been decided before. `trusted` tells whether the id alone proves it.
@@ -386,7 +492,6 @@ pub(crate) fn rows_now(
 
 #[cfg(test)]
 mod tests {
-    use alloc::format;
     use alloc::vec;
 
     use super::*;

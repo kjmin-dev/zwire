@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use zwire::prelude::*;
+use zwire::protocol::WireError;
 
 const SPEC_JSON: &str = include_str!("conformance.json");
 
@@ -711,17 +712,85 @@ fn conformance_error_recovery_diamond() {
     }
 }
 
+#[derive(Clone)]
+enum RowChange {
+    Upsert(WireValue),
+    Delete(i64),
+    Clear,
+}
+
+fn row_changes(changes: &WireValue) -> Vec<RowChange> {
+    let changes = changes.as_array().unwrap().iter();
+    changes
+        .map(|change| {
+            let change = change.as_object().unwrap();
+            match change["op"].as_str().unwrap() {
+                "upsert" => RowChange::Upsert(change["item"].clone()),
+                "delete" => RowChange::Delete(change["id"].as_i64().unwrap()),
+                _ => RowChange::Clear,
+            }
+        })
+        .collect()
+}
+
+fn row_patches(changes: &[RowChange]) -> Vec<CollectionPatch> {
+    let changes = changes.iter().cloned();
+    changes
+        .map(|change| match change {
+            RowChange::Upsert(row) => CollectionPatch::upsert("rows", row, PatchOrigin::Local, ""),
+            RowChange::Delete(id) => {
+                CollectionPatch::delete("rows", WireValue::Int(id), PatchOrigin::Local, "")
+            }
+            RowChange::Clear => CollectionPatch::clear("rows", PatchOrigin::Local, ""),
+        })
+        .collect()
+}
+
+fn edit_rows(rows: &mut zwire::RowEdit<'_, WireValue, i64>, changes: &[RowChange]) {
+    for change in changes {
+        match change {
+            RowChange::Upsert(row) => rows.upsert(row.clone()),
+            RowChange::Delete(id) => drop(rows.delete(id)),
+            RowChange::Clear => rows.clear(),
+        }
+    }
+}
+
+fn case_row_id(row: &WireValue) -> i64 {
+    row.as_object().unwrap()["id"].as_i64().unwrap()
+}
+
+fn by_row_id(a: &WireValue, b: &WireValue) -> core::cmp::Ordering {
+    case_row_id(a).cmp(&case_row_id(b))
+}
+
+fn initial_rows(case: &BTreeMap<String, WireValue>) -> Vec<RowChange> {
+    let rows = case.get("rows").and_then(WireValue::as_array);
+    let rows = rows.into_iter().flatten().cloned();
+    rows.map(RowChange::Upsert).collect()
+}
+
 /// One session under test, driven by `wireSessionCases`.
 trait SessionPeer {
     fn handshake(&self);
     fn resume(&self);
     fn write(&self, key: &str, value: WireValue);
     fn batch(&self, f: &dyn Fn());
-    /// Starts a layer adding to integers and sends `patches` as its transaction.
-    fn optimistic(&self, add: &BTreeMap<String, WireValue>, patches: Vec<(String, WireValue)>);
+    /// Commits changes of rows in one batch.
+    fn write_rows(&self, changes: &[RowChange]);
+    /// Starts a layer adding to integers and changing rows, and sends `patches` and `rows` as its
+    /// transaction.
+    fn optimistic(
+        &self,
+        add: &BTreeMap<String, WireValue>,
+        patches: Vec<(String, WireValue)>,
+        rows: Vec<RowChange>,
+    );
     fn deliver(&self, frame: &WireFrame);
     fn state(&self) -> BTreeMap<String, WireValue>;
     fn committed(&self) -> BTreeMap<String, WireValue>;
+    fn rows(&self) -> Vec<WireValue>;
+    fn committed_rows(&self) -> Vec<WireValue>;
     fn seq(&self) -> u64;
     fn status(&self) -> WireSessionState;
     fn take_sent(&self) -> Vec<WireValue>;
@@ -754,7 +823,11 @@ fn run_session_cases<P: SessionPeer>(new_peer: impl Fn(&BTreeMap<String, WireVal
                     let p = p.as_object().unwrap();
                     (p["key"].as_str().unwrap().to_owned(), p["value"].clone())
                 });
-                peer.optimistic(tx["add"].as_object().unwrap(), patches.collect());
+                let rows = tx.get("rows").map_or_else(Vec::new, row_changes);
+                peer.optimistic(tx["add"].as_object().unwrap(), patches.collect(), rows);
+            }
+            if let Some(changes) = step.get("writeRows") {
+                peer.write_rows(&row_changes(changes));
             }
             if let Some(frame) = step.get("deliver") {
                 peer.deliver(&WireFrame::from_json(&frame.to_json()).unwrap());
@@ -780,6 +853,13 @@ fn run_session_cases<P: SessionPeer>(new_peer: impl Fn(&BTreeMap<String, WireVal
             if let Some(committed) = expected.get("committed") {
                 let committed = committed.as_object().unwrap();
                 assert_eq!(&peer.committed(), committed, "{name}, step {i}");
+            }
+            if let Some(rows) = expected.get("rows") {
+                assert_eq!(peer.rows(), rows.as_array().unwrap(), "{name}, step {i}");
+            }
+            if let Some(rows) = expected.get("committedRows") {
+                let committed = peer.committed_rows();
+                assert_eq!(committed, rows.as_array().unwrap(), "{name}, step {i}");
             }
             if let Some(seq) = expected.get("seq") {
                 assert_eq!(peer.seq(), u64::from_wire(seq).unwrap(), "{name}, step {i}");
@@ -814,6 +894,41 @@ fn capabilities(case: &BTreeMap<String, WireValue>) -> Vec<WireCapability> {
         .collect()
 }
 
+/// A row that only takes integers.
+#[derive(Clone, Debug, PartialEq)]
+struct IntRow {
+    id: i64,
+    v: i64,
+}
+
+impl WireCodec for IntRow {
+    fn to_wire(&self) -> WireValue {
+        let fields = [("id", self.id), ("v", self.v)];
+        let fields = fields.map(|(name, value)| (name.to_owned(), WireValue::Int(value)));
+        WireValue::Object(fields.into())
+    }
+    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
+        let row = value.as_object();
+        let field = |name| {
+            let value = row.and_then(|row| row.get(name));
+            i64::from_wire(value.ok_or(WireError::MissingField(name))?)
+        };
+        Ok(Self {
+            id: field("id")?,
+            v: field("v")?,
+        })
+    }
+}
+
+/// Initial values of the keys that take integers, or of the others.
+fn initial(case: &BTreeMap<String, WireValue>, integers: bool) -> BTreeMap<String, WireValue> {
+    let typed = case.get("integers").and_then(WireValue::as_array);
+    let typed: Vec<_> = typed.into_iter().flatten().collect();
+    let mut state = case["initial"].as_object().unwrap().clone();
+    state.retain(|key, _| typed.iter().any(|t| t.as_str() == Some(key)) == integers);
+    state
+}
+
 /// One authority under test, driven by `wireAuthorityCases`.
 trait AuthorityUnderTest {
     fn write(&self, key: &str, value: WireValue);
@@ -821,6 +936,8 @@ trait AuthorityUnderTest {
     fn disconnect(&mut self, peer: &str);
     fn deliver(&self, peer: &str, frame: &WireFrame);
     fn state(&self) -> BTreeMap<String, WireValue>;
+    fn rows(&self) -> Vec<IntRow>;
+    fn checkpoint(&self) -> WireCheckpoint;
     fn seq(&self) -> u64;
     fn take_sent(&self) -> BTreeMap<String, Vec<WireValue>>;
 }
@@ -855,9 +972,15 @@ fn run_authority_cases<A: AuthorityUnderTest>(new: impl Fn(&BTreeMap<String, Wir
                 let frame = WireFrame::from_json(&deliver["frame"].to_json()).unwrap();
                 authority.deliver(deliver["peer"].as_str().unwrap(), &frame);
             }
+            if let Some(expected) = step.get("checkpoint") {
+                assert_eq!(&authority.checkpoint().to_wire(), expected, "{at}");
+            }
             let Some(expected) = part("expect") else {
                 continue;
             };
+            if let Some(rows) = expected.get("rows") {
+                assert_eq!(authority.rows().to_wire(), *rows, "{at}");
+            }
             if let Some(seq) = expected.get("seq") {
                 assert_eq!(authority.seq(), u64::from_wire(seq).unwrap(), "{at}");
             }
@@ -904,6 +1027,7 @@ mod local_session {
     struct Peer {
         scope: Scope,
         atoms: BTreeMap<String, Atom<WireValue>>,
+        rows: TransactionalCollection<WireValue, i64>,
         link: Link,
         session: WireSession,
     }
@@ -940,11 +1064,17 @@ mod local_session {
         if let Some(field_deltas) = case.get("fieldDeltas") {
             options = options.field_deltas(field_deltas.as_bool().unwrap());
         }
+        let rows = TransactionalCollection::new(&scope, case_row_id, by_row_id);
+        rows.edit(|edit| edit_rows(edit, &initial_rows(case)));
+        if case.contains_key("rows") {
+            options = options.bind_collection("rows", rows.clone());
+        }
         let link = Link::default();
         Peer {
             session: create_wire_session(&scope, link.clone(), options),
             scope,
             atoms,
+            rows,
             link,
         }
     }
@@ -962,16 +1092,30 @@ mod local_session {
         fn batch(&self, f: &dyn Fn()) {
             self.scope.batch(f);
         }
-        fn optimistic(&self, add: &BTreeMap<String, WireValue>, patches: Vec<(String, WireValue)>) {
+        fn write_rows(&self, changes: &[RowChange]) {
+            self.rows.edit(|edit| edit_rows(edit, changes));
+        }
+        fn optimistic(
+            &self,
+            add: &BTreeMap<String, WireValue>,
+            patches: Vec<(String, WireValue)>,
+            rows: Vec<RowChange>,
+        ) {
             let mut layer = OptimisticLayer::new(&self.scope);
             for (key, add) in add {
                 let add = add.as_i64().unwrap();
                 layer.update(self.atoms[key], move |v| add_int(v, add));
             }
+            let row_patches = row_patches(&rows);
+            if !rows.is_empty() {
+                self.rows
+                    .optimistic(&mut layer, move |edit| edit_rows(edit, &rows));
+            }
             let settled = Rc::new(RefCell::new(layer));
             let reverted = Rc::clone(&settled);
-            self.session.send_optimistic(
+            self.session.send_optimistic_with_collections(
                 patches,
+                row_patches,
                 SettlementCallbacks::new(
                     move |apply| settled.borrow_mut().settle_with(apply),
                     move || reverted.borrow_mut().revert(),
@@ -990,6 +1134,12 @@ mod local_session {
         }
         fn committed(&self) -> BTreeMap<String, WireValue> {
             dehydrate(&self.scope)
+        }
+        fn rows(&self) -> Vec<WireValue> {
+            self.rows.get_range(0, usize::MAX)
+        }
+        fn committed_rows(&self) -> Vec<WireValue> {
+            CollectionBridgeTarget::snapshot_wire(&self.rows)
         }
         fn seq(&self) -> u64 {
             self.session.last_applied_seq()
@@ -1028,6 +1178,7 @@ mod local_session {
     struct Server {
         scope: Scope,
         atoms: BTreeMap<String, Atom<WireValue>>,
+        rows: TransactionalCollection<IntRow, i64>,
         authority: WireAuthority,
         peers: BTreeMap<String, (WirePeer, Line)>,
         sent: Arc<Mutex<BTreeMap<String, Vec<WireValue>>>>,
@@ -1035,22 +1186,30 @@ mod local_session {
 
     fn new_server(case: &BTreeMap<String, WireValue>) -> Server {
         let scope = Scope::new();
-        let atoms: BTreeMap<String, _> = case["initial"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(key, value)| {
-                let atom = hydratable(&scope, key.clone(), value.clone());
-                (key.clone(), atom)
-            })
+        let atoms: BTreeMap<String, _> = initial(case, false)
+            .into_iter()
+            .map(|(key, value)| (key.clone(), hydratable(&scope, key, value)))
             .collect();
+        for (key, value) in initial(case, true) {
+            let _ = hydratable(&scope, key, value.as_i64().unwrap());
+        }
+        let rows =
+            TransactionalCollection::new(&scope, |row: &IntRow| row.id, |a, b| a.id.cmp(&b.id));
+        for row in case
+            .get("rows")
+            .and_then(WireValue::as_array)
+            .into_iter()
+            .flatten()
+        {
+            rows.edit(|rows| rows.upsert(IntRow::from_wire(row).unwrap()));
+        }
         let part = |name| case.get(name).and_then(WireValue::as_object).cloned();
         let reject = part("reject").unwrap_or_default();
         let commit = part("commit").unwrap_or_default();
         let (writer, targets) = (scope.clone(), atoms.clone());
         let tx_seq = Cell::new(0);
         let mut options = WireAuthorityOptions::new()
-            .log_id("1")
+            .log_id(case.get("logId").map_or("1", |id| id.as_str().unwrap()))
             .peer_id("srv")
             .capabilities(vec![
                 WireCapability::Ack,
@@ -1077,6 +1236,12 @@ mod local_session {
                     tx.accept();
                 }
             });
+        if case.contains_key("rows") {
+            options = options.bind_collection("rows", rows.clone());
+        }
+        if let Some(from) = case.get("restore") {
+            options = options.restore(WireCheckpoint::from_wire(from).unwrap());
+        }
         if let Some(size) = case.get("replaySize") {
             options = options.replay_size(usize::try_from(size.as_i64().unwrap()).unwrap());
         }
@@ -1084,6 +1249,7 @@ mod local_session {
             authority: create_wire_authority(&scope, options),
             scope,
             atoms,
+            rows,
             peers: BTreeMap::new(),
             sent: Arc::default(),
         }
@@ -1117,6 +1283,12 @@ mod local_session {
         }
         fn state(&self) -> BTreeMap<String, WireValue> {
             dehydrate(&self.scope)
+        }
+        fn rows(&self) -> Vec<IntRow> {
+            self.rows.get_range(0, usize::MAX)
+        }
+        fn checkpoint(&self) -> WireCheckpoint {
+            self.authority.checkpoint()
         }
         fn seq(&self) -> u64 {
             self.authority.head_seq()
@@ -1159,6 +1331,7 @@ mod concurrent_session {
     struct Peer {
         scope: SyncScope,
         atoms: BTreeMap<String, SyncAtom<WireValue>>,
+        rows: SyncTransactionalCollection<WireValue, i64>,
         link: Link,
         session: SyncWireSession,
     }
@@ -1195,11 +1368,17 @@ mod concurrent_session {
         if let Some(field_deltas) = case.get("fieldDeltas") {
             options = options.field_deltas(field_deltas.as_bool().unwrap());
         }
+        let rows = SyncTransactionalCollection::new(&scope, case_row_id, by_row_id);
+        rows.edit(|edit| edit_rows(edit, &initial_rows(case)));
+        if case.contains_key("rows") {
+            options = options.bind_collection("rows", rows.clone());
+        }
         let link = Link::default();
         Peer {
             session: create_sync_wire_session(&scope, link.clone(), options),
             scope,
             atoms,
+            rows,
             link,
         }
     }
@@ -1217,19 +1396,33 @@ mod concurrent_session {
         fn batch(&self, f: &dyn Fn()) {
             self.scope.batch(f);
         }
-        fn optimistic(&self, add: &BTreeMap<String, WireValue>, patches: Vec<(String, WireValue)>) {
+        fn write_rows(&self, changes: &[RowChange]) {
+            self.rows.edit(|edit| edit_rows(edit, changes));
+        }
+        fn optimistic(
+            &self,
+            add: &BTreeMap<String, WireValue>,
+            patches: Vec<(String, WireValue)>,
+            rows: Vec<RowChange>,
+        ) {
             let mut layer = SyncOptimisticLayer::new(&self.scope);
             for (key, add) in add {
                 let add = add.as_i64().unwrap();
                 layer.update(self.atoms[key], move |v| add_int(v, add));
             }
+            let row_patches = row_patches(&rows);
+            if !rows.is_empty() {
+                self.rows
+                    .optimistic(&mut layer, move |edit| edit_rows(edit, &rows));
+            }
             let settled = Arc::new(Mutex::new(layer));
             let reverted = Arc::clone(&settled);
             let patches = patches.into_iter();
-            self.session.send_optimistic(
+            self.session.send_optimistic_with_collections(
                 patches
                     .map(|(key, value)| StatePatch::set(key, value, PatchOrigin::Local, ""))
                     .collect(),
+                row_patches,
                 SyncSettlementCallbacks::new(
                     move |apply| {
                         settled.lock().unwrap().settle();
@@ -1251,6 +1444,12 @@ mod concurrent_session {
         }
         fn committed(&self) -> BTreeMap<String, WireValue> {
             sync_dehydrate(&self.scope)
+        }
+        fn rows(&self) -> Vec<WireValue> {
+            self.rows.get_range(0, usize::MAX)
+        }
+        fn committed_rows(&self) -> Vec<WireValue> {
+            SyncCollectionBridgeTarget::snapshot_wire(&self.rows)
         }
         fn seq(&self) -> u64 {
             self.session.last_applied_seq()
@@ -1289,6 +1488,7 @@ mod concurrent_session {
     struct Server {
         scope: SyncScope,
         atoms: BTreeMap<String, SyncAtom<WireValue>>,
+        rows: SyncTransactionalCollection<IntRow, i64>,
         authority: SyncWireAuthority,
         peers: BTreeMap<String, (SyncWirePeer, Line)>,
         sent: Arc<Mutex<BTreeMap<String, Vec<WireValue>>>>,
@@ -1296,22 +1496,30 @@ mod concurrent_session {
 
     fn new_server(case: &BTreeMap<String, WireValue>) -> Server {
         let scope = SyncScope::new();
-        let atoms: BTreeMap<String, _> = case["initial"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(key, value)| {
-                let atom = sync_hydratable(&scope, key.clone(), value.clone());
-                (key.clone(), atom)
-            })
+        let atoms: BTreeMap<String, _> = initial(case, false)
+            .into_iter()
+            .map(|(key, value)| (key.clone(), sync_hydratable(&scope, key, value)))
             .collect();
+        for (key, value) in initial(case, true) {
+            let _ = sync_hydratable(&scope, key, value.as_i64().unwrap());
+        }
+        let rows =
+            SyncTransactionalCollection::new(&scope, |row: &IntRow| row.id, |a, b| a.id.cmp(&b.id));
+        for row in case
+            .get("rows")
+            .and_then(WireValue::as_array)
+            .into_iter()
+            .flatten()
+        {
+            rows.edit(|rows| rows.upsert(IntRow::from_wire(row).unwrap()));
+        }
         let part = |name| case.get(name).and_then(WireValue::as_object).cloned();
         let reject = part("reject").unwrap_or_default();
         let commit = part("commit").unwrap_or_default();
         let (writer, targets) = (scope.clone(), atoms.clone());
         let tx_seq = AtomicU64::new(0);
         let mut options = SyncWireAuthorityOptions::new()
-            .log_id("1")
+            .log_id(case.get("logId").map_or("1", |id| id.as_str().unwrap()))
             .peer_id("srv")
             .capabilities(vec![
                 WireCapability::Ack,
@@ -1335,6 +1543,12 @@ mod concurrent_session {
                     tx.accept();
                 }
             });
+        if case.contains_key("rows") {
+            options = options.bind_collection("rows", rows.clone());
+        }
+        if let Some(from) = case.get("restore") {
+            options = options.restore(WireCheckpoint::from_wire(from).unwrap());
+        }
         if let Some(size) = case.get("replaySize") {
             options = options.replay_size(usize::try_from(size.as_i64().unwrap()).unwrap());
         }
@@ -1342,6 +1556,7 @@ mod concurrent_session {
             authority: create_sync_wire_authority(&scope, options),
             scope,
             atoms,
+            rows,
             peers: BTreeMap::new(),
             sent: Arc::default(),
         }
@@ -1377,6 +1592,12 @@ mod concurrent_session {
         fn state(&self) -> BTreeMap<String, WireValue> {
             sync_dehydrate(&self.scope)
         }
+        fn rows(&self) -> Vec<IntRow> {
+            self.rows.get_range(0, usize::MAX)
+        }
+        fn checkpoint(&self) -> WireCheckpoint {
+            self.authority.checkpoint()
+        }
         fn seq(&self) -> u64 {
             self.authority.head_seq()
         }
@@ -1388,5 +1609,20 @@ mod concurrent_session {
     #[test]
     fn follows_the_shared_authority_cases() {
         run_authority_cases(new_server);
+    }
+}
+
+#[test]
+fn conformance_checkpoint_json() {
+    let root = WireValue::from_json(SPEC_JSON).unwrap();
+    let texts = |name: &str| {
+        let texts = root.as_object().unwrap()[name].as_array().unwrap().iter();
+        texts.map(|text| text.as_str().unwrap())
+    };
+    for json in texts("checkpoints") {
+        assert_eq!(WireCheckpoint::from_json(json).unwrap().to_json(), json);
+    }
+    for json in texts("invalidCheckpoints") {
+        assert!(WireCheckpoint::from_json(json).is_err(), "{json}");
     }
 }
