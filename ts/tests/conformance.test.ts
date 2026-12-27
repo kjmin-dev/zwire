@@ -23,6 +23,7 @@ import {
   createWireAuthority,
   decodeCheckpoint,
   encodeCheckpoint,
+  type WireTransaction,
 } from '../packages/core/src/protocol/authority.ts';
 import { decodePatches } from '../packages/core/src/protocol/transports/wire.ts';
 import {
@@ -362,12 +363,18 @@ interface WireAuthorityCase {
   reject?: Record<string, string>;
   /** Transactions for which something else is written. */
   commit?: Record<string, Record<string, unknown>>;
+  /** Transactions that stay undecided until a step with `accept`. */
+  hold?: string[];
+  /** Undecided transactions that a connection may have. */
+  maxUndecided?: number;
   steps: {
     write?: { key: string; value: unknown };
     /** `keys` are those that the peer may read and write, all by default. */
     connect?: { peer: string; keys?: string[] };
     disconnect?: string;
     deliver?: { peer: string; frame: object };
+    /** Accepts a transaction of `hold` as it was sent. */
+    accept?: string;
     /** What another authority would start from now, in the wire form. */
     checkpoint?: object;
     /** `sent` lists the frames for each peer since the last step with `sent`. */
@@ -392,6 +399,7 @@ function runWireAuthorityCase(tc: WireAuthorityCase): void {
   );
   const { rows } = createCaseRows(scope, tc.rows ?? []);
   let txSeq = 0;
+  const held = new Map<string, WireTransaction>();
   const authority = createWireAuthority(scope, {
     logId: tc.logId ?? '1',
     onError() {},
@@ -402,7 +410,12 @@ function runWireAuthorityCase(tc: WireAuthorityCase): void {
     capabilities: ['ack', 'resume', 'retry'],
     createTxId: () => `srv:${++txSeq}`,
     ...(tc.replaySize !== undefined ? { replaySize: tc.replaySize } : {}),
+    ...(tc.maxUndecided !== undefined ? { maxUndecided: tc.maxUndecided } : {}),
     onTransaction(tx) {
+      if (tc.hold?.includes(tx.txId)) {
+        held.set(tx.txId, tx);
+        return;
+      }
       const code = tc.reject?.[tx.txId];
       const values = tc.commit?.[tx.txId];
       if (code !== undefined) tx.reject(code);
@@ -442,6 +455,7 @@ function runWireAuthorityCase(tc: WireAuthorityCase): void {
       const { peer, frame } = step.deliver;
       peers.get(peer)!.deliver(decodeFrame(JSON.stringify(frame)));
     }
+    if (step.accept) assert.ok(held.get(step.accept)!.accept(), at);
     if (step.checkpoint) {
       const taken: unknown = JSON.parse(encodeCheckpoint(authority.checkpoint()));
       assert.deepStrictEqual(taken, step.checkpoint, at);

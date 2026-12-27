@@ -935,6 +935,7 @@ trait AuthorityUnderTest {
     fn connect(&mut self, peer: &str, keys: Option<Vec<String>>);
     fn disconnect(&mut self, peer: &str);
     fn deliver(&self, peer: &str, frame: &WireFrame);
+    fn accept(&self, tx_id: &str);
     fn state(&self) -> BTreeMap<String, WireValue>;
     fn rows(&self) -> Vec<IntRow>;
     fn checkpoint(&self) -> WireCheckpoint;
@@ -971,6 +972,9 @@ fn run_authority_cases<A: AuthorityUnderTest>(new: impl Fn(&BTreeMap<String, Wir
             if let Some(deliver) = part("deliver") {
                 let frame = WireFrame::from_json(&deliver["frame"].to_json()).unwrap();
                 authority.deliver(deliver["peer"].as_str().unwrap(), &frame);
+            }
+            if let Some(tx_id) = step.get("accept") {
+                authority.accept(tx_id.as_str().unwrap());
             }
             if let Some(expected) = step.get("checkpoint") {
                 assert_eq!(&authority.checkpoint().to_wire(), expected, "{at}");
@@ -1182,6 +1186,7 @@ mod local_session {
         authority: WireAuthority,
         peers: BTreeMap<String, (WirePeer, Line)>,
         sent: Arc<Mutex<BTreeMap<String, Vec<WireValue>>>>,
+        held: Rc<RefCell<Vec<WireTransaction>>>,
     }
 
     fn new_server(case: &BTreeMap<String, WireValue>) -> Server {
@@ -1206,6 +1211,10 @@ mod local_session {
         let part = |name| case.get(name).and_then(WireValue::as_object).cloned();
         let reject = part("reject").unwrap_or_default();
         let commit = part("commit").unwrap_or_default();
+        let hold = case.get("hold").and_then(WireValue::as_array);
+        let hold = hold.map_or_default(<[_]>::to_vec);
+        let held = Rc::<RefCell<Vec<WireTransaction>>>::default();
+        let keep = Rc::clone(&held);
         let (writer, targets) = (scope.clone(), atoms.clone());
         let tx_seq = Cell::new(0);
         let mut options = WireAuthorityOptions::new()
@@ -1221,7 +1230,10 @@ mod local_session {
                 format!("srv:{}", tx_seq.get())
             })
             .on_transaction(move |tx| {
-                if let Some(code) = reject.get(tx.tx_id()) {
+                let is_held = |id: &WireValue| id.as_str() == Some(tx.tx_id());
+                if hold.iter().any(is_held) {
+                    keep.borrow_mut().push(tx);
+                } else if let Some(code) = reject.get(tx.tx_id()) {
                     let code = WireErrorCode::parse(code.as_str().unwrap()).unwrap();
                     tx.reject(code, None, None);
                 } else if let Some(values) = commit.get(tx.tx_id()) {
@@ -1245,6 +1257,9 @@ mod local_session {
         if let Some(size) = case.get("replaySize") {
             options = options.replay_size(usize::try_from(size.as_i64().unwrap()).unwrap());
         }
+        if let Some(max) = case.get("maxUndecided") {
+            options = options.max_undecided(usize::try_from(max.as_i64().unwrap()).unwrap());
+        }
         Server {
             authority: create_wire_authority(&scope, options),
             scope,
@@ -1252,6 +1267,7 @@ mod local_session {
             rows,
             peers: BTreeMap::new(),
             sent: Arc::default(),
+            held,
         }
     }
 
@@ -1280,6 +1296,13 @@ mod local_session {
         fn deliver(&self, peer: &str, frame: &WireFrame) {
             let on_frame = self.peers[peer].1.on_frame.borrow().clone().unwrap();
             on_frame(frame);
+        }
+        fn accept(&self, tx_id: &str) {
+            let mut held = self.held.borrow_mut();
+            let at = held.iter().position(|tx| tx.tx_id() == tx_id).unwrap();
+            let tx = held.remove(at);
+            drop(held);
+            tx.accept();
         }
         fn state(&self) -> BTreeMap<String, WireValue> {
             dehydrate(&self.scope)
@@ -1492,6 +1515,7 @@ mod concurrent_session {
         authority: SyncWireAuthority,
         peers: BTreeMap<String, (SyncWirePeer, Line)>,
         sent: Arc<Mutex<BTreeMap<String, Vec<WireValue>>>>,
+        held: Arc<Mutex<Vec<SyncWireTransaction>>>,
     }
 
     fn new_server(case: &BTreeMap<String, WireValue>) -> Server {
@@ -1516,6 +1540,10 @@ mod concurrent_session {
         let part = |name| case.get(name).and_then(WireValue::as_object).cloned();
         let reject = part("reject").unwrap_or_default();
         let commit = part("commit").unwrap_or_default();
+        let hold = case.get("hold").and_then(WireValue::as_array);
+        let hold = hold.map_or_default(<[_]>::to_vec);
+        let held = Arc::<Mutex<Vec<SyncWireTransaction>>>::default();
+        let keep = Arc::clone(&held);
         let (writer, targets) = (scope.clone(), atoms.clone());
         let tx_seq = AtomicU64::new(0);
         let mut options = SyncWireAuthorityOptions::new()
@@ -1528,7 +1556,10 @@ mod concurrent_session {
             ])
             .create_tx_id(move || format!("srv:{}", tx_seq.fetch_add(1, Ordering::Relaxed) + 1))
             .on_transaction(move |tx| {
-                if let Some(code) = reject.get(tx.tx_id()) {
+                let is_held = |id: &WireValue| id.as_str() == Some(tx.tx_id());
+                if hold.iter().any(is_held) {
+                    keep.lock().unwrap().push(tx);
+                } else if let Some(code) = reject.get(tx.tx_id()) {
                     let code = WireErrorCode::parse(code.as_str().unwrap()).unwrap();
                     tx.reject(code, None, None);
                 } else if let Some(values) = commit.get(tx.tx_id()) {
@@ -1552,6 +1583,9 @@ mod concurrent_session {
         if let Some(size) = case.get("replaySize") {
             options = options.replay_size(usize::try_from(size.as_i64().unwrap()).unwrap());
         }
+        if let Some(max) = case.get("maxUndecided") {
+            options = options.max_undecided(usize::try_from(max.as_i64().unwrap()).unwrap());
+        }
         Server {
             authority: create_sync_wire_authority(&scope, options),
             scope,
@@ -1559,6 +1593,7 @@ mod concurrent_session {
             rows,
             peers: BTreeMap::new(),
             sent: Arc::default(),
+            held,
         }
     }
 
@@ -1588,6 +1623,13 @@ mod concurrent_session {
         fn deliver(&self, peer: &str, frame: &WireFrame) {
             let on_frame = self.peers[peer].1.on_frame.lock().unwrap().clone().unwrap();
             on_frame(frame);
+        }
+        fn accept(&self, tx_id: &str) {
+            let mut held = self.held.lock().unwrap();
+            let at = held.iter().position(|tx| tx.tx_id() == tx_id).unwrap();
+            let tx = held.remove(at);
+            drop(held);
+            tx.accept();
         }
         fn state(&self) -> BTreeMap<String, WireValue> {
             sync_dehydrate(&self.scope)

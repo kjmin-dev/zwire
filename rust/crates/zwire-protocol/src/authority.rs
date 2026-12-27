@@ -48,6 +48,7 @@ pub struct WireAuthorityOptions {
     restore: Option<WireCheckpoint>,
     replay_size: usize,
     history_size: usize,
+    max_undecided: usize,
     peer_id: Option<String>,
     capabilities: Vec<WireCapability>,
     collections: BTreeMap<String, Rc<dyn CollectionBridgeTarget>>,
@@ -66,6 +67,7 @@ impl Default for WireAuthorityOptions {
             restore: None,
             replay_size: 1024,
             history_size: 8192,
+            max_undecided: 8192,
             peer_id: None,
             capabilities: vec![
                 WireCapability::Ack,
@@ -93,6 +95,7 @@ impl fmt::Debug for WireAuthorityOptions {
             .field("initial_seq", &self.initial_seq)
             .field("replay_size", &self.replay_size)
             .field("history_size", &self.history_size)
+            .field("max_undecided", &self.max_undecided)
             .finish_non_exhaustive()
     }
 }
@@ -138,6 +141,14 @@ impl WireAuthorityOptions {
     /// Decided transactions kept to recognize repeated ones (8192 by default).
     pub const fn history_size(mut self, transactions: usize) -> Self {
         self.history_size = transactions;
+        self
+    }
+
+    /// Transactions of one connection that may wait for the decision of [`Self::on_transaction`]
+    /// (8192 by default). While there are that many, further ones are refused with
+    /// [`WireErrorCode::RateLimited`].
+    pub const fn max_undecided(mut self, transactions: usize) -> Self {
+        self.max_undecided = transactions;
         self
     }
 
@@ -195,6 +206,7 @@ impl WireAuthorityOptions {
 }
 
 struct Peer {
+    id: u64,
     adapter: Box<dyn WireFrameAdapter>,
     filter: Option<Filter>,
     link: RefCell<Link>,
@@ -249,6 +261,9 @@ struct Inner {
     heartbeat_ms: Option<u64>,
     mk_tx_id: Rc<dyn Fn() -> String>,
     on_transaction: Option<OnTransaction>,
+    max_undecided: usize,
+    /// Number of connections so far.
+    connections: Cell<u64>,
     log: RefCell<AuthorityLog>,
     open: RefCell<BTreeMap<String, Open>>,
     /// Replaced when it changes, so that sending needs no copy.
@@ -618,6 +633,8 @@ impl Inner {
         }
         let earlier = self.open.borrow_mut().get_mut(&sent.tx_id).map(|open| {
             open.repeated = true;
+            open.peer.link.borrow_mut().undecided -= 1;
+            peer.link.borrow_mut().undecided += 1;
             core::mem::replace(&mut open.peer, Rc::clone(peer))
         });
         if earlier.is_some() {
@@ -625,6 +642,11 @@ impl Inner {
         }
         let peer = Rc::clone(peer);
         let sent = Arc::new(sent);
+        let undecided = peer.link.borrow().undecided;
+        if undecided >= self.max_undecided {
+            self.refuse_with(peer, sent, Decision::too_many());
+            return;
+        }
         if let Some(code) = self.refusal_of(&scope, &peer, &sent) {
             self.refuse(peer, sent, code, None, None);
             return;
@@ -642,9 +664,12 @@ impl Inner {
             self.refuse_with(open.peer, sent, decision);
             return;
         }
+        let connection = open.peer.id;
+        open.peer.link.borrow_mut().undecided += 1;
         self.open.borrow_mut().insert(sent.tx_id.clone(), open);
         on_transaction(WireTransaction {
             sent,
+            connection,
             authority: Rc::downgrade(self),
             decided: false,
         });
@@ -782,6 +807,7 @@ impl Inner {
 #[must_use = "accept or reject the transaction; dropping it rejects it"]
 pub struct WireTransaction {
     sent: Arc<SentTx>,
+    connection: u64,
     authority: Weak<Inner>,
     decided: bool,
 }
@@ -800,6 +826,12 @@ impl WireTransaction {
         &self.sent.tx_id
     }
 
+    /// Connection that it came from: the [`WirePeer::connection_id`] of its client. If the client
+    /// comes back and repeats it before it is decided, its new connection gets the answer.
+    pub const fn connection_id(&self) -> u64 {
+        self.connection
+    }
+
     /// Changes of keys to commit.
     pub fn patches(&self) -> &[StatePatch] {
         &self.sent.patches
@@ -814,6 +846,7 @@ impl WireTransaction {
         self.decided = true;
         let authority = self.authority.upgrade()?;
         let open = authority.open.borrow_mut().remove(&self.sent.tx_id)?;
+        open.peer.link.borrow_mut().undecided -= 1;
         Some((authority, open))
     }
 
@@ -869,6 +902,11 @@ impl fmt::Debug for WirePeer {
 }
 
 impl WirePeer {
+    /// Tells the connections of one authority apart. A client that comes back gets a new one.
+    pub fn connection_id(&self) -> u64 {
+        self.peer.id
+    }
+
     /// Name the client gave itself, once it said `hello`.
     pub fn peer_id(&self) -> Option<String> {
         self.peer.link.borrow().name.clone()
@@ -953,7 +991,9 @@ impl WireAuthority {
     }
 
     fn serve(&self, adapter: Box<dyn WireFrameAdapter>, filter: Option<Filter>) -> WirePeer {
+        self.inner.connections.update(|n| n + 1);
         let peer = Rc::new(Peer {
+            id: self.inner.connections.get(),
             adapter,
             filter,
             link: RefCell::new(Link::new()),
@@ -1136,6 +1176,8 @@ pub fn create_wire_authority(scope: &Scope, options: WireAuthorityOptions) -> Wi
         heartbeat_ms: options.heartbeat_ms,
         mk_tx_id,
         on_transaction: options.on_transaction,
+        max_undecided: options.max_undecided.max(1),
+        connections: Cell::new(0),
         log: RefCell::new(AuthorityLog::new(
             options.initial_seq.or(head).unwrap_or(0),
             options.replay_size,

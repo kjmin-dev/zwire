@@ -16,8 +16,9 @@ use crate::wire::{JsonError, WireCodec, WireError, WireValue};
 /// Wire Protocol v5 envelope version constant.
 pub const WIRE_PROTOCOL_VERSION: u8 = 5;
 
-/// Capability identifier exchanged during `hello`/`welcome` negotiation.
+/// Capability identifier exchanged during `hello`/`welcome` negotiation. More may be added.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum WireCapability {
     /// Authoritative `ack`/`nack` settlement linked to `OptimisticLayer`.
     Ack,
@@ -80,8 +81,9 @@ impl fmt::Display for WireCapability {
     }
 }
 
-/// Structured protocol or application error code used in `nack` and `error` frames.
+/// Structured protocol or application error code used in `nack` and `error` frames. More may be added.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum WireErrorCode {
     /// Peer sent an unsupported protocol version.
     UnsupportedVersion,

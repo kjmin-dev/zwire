@@ -285,7 +285,8 @@ impl SyncWireSessionOptions {
     }
 
     /// Callback invoked with the `nack` that refused plain writes. Their keys and rows have the
-    /// values of the server again.
+    /// values of the server again, except for those that the server does not show to this client:
+    /// they keep what was written.
     pub fn on_rejected(mut self, f: impl Fn(&WireFrame) + Send + Sync + 'static) -> Self {
         self.on_rejected = Some(Arc::new(f));
         self

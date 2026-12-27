@@ -146,7 +146,10 @@ export interface WireSessionOptions {
   onReady?: (capabilities: readonly WireCapability[], headSeq: WireSeq) => void;
   onGap?: (expectedSeq: WireSeq, receivedSeq: WireSeq) => void;
   onProtocolError?: (frame: ErrorFrame) => void;
-  /** A plain write was refused. Its keys and rows have the values of the server again. */
+  /**
+   * A plain write was refused. Its keys and rows have the values of the server again, except for
+   * those that the server does not show to this client: they keep what was written.
+   */
   onRejected?: (frame: NackFrame) => void;
   /**
    * The peer sent nothing for `heartbeatTimeoutMs` (twice the interval by default) after a `ping`.

@@ -12,7 +12,9 @@ use std::thread;
 
 use zwire::core::SyncCleanupFn;
 use zwire::prelude::*;
-use zwire::protocol::WireError;
+
+mod order;
+use order::V5Order;
 
 type RemoteListener = Rc<dyn Fn(&[StatePatch])>;
 type FrameListener = Rc<dyn Fn(&WireFrame)>;
@@ -73,37 +75,6 @@ impl SyncWireFrameAdapter for StdoutSyncFrameAdapter {
         Box::new(move || {
             *slot.lock().unwrap() = None;
         })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct V5Order {
-    id: String,
-    price: i64,
-}
-
-impl WireCodec for V5Order {
-    fn to_wire(&self) -> WireValue {
-        let mut m = BTreeMap::new();
-        m.insert("id".to_owned(), WireValue::String(self.id.clone()));
-        m.insert("price".to_owned(), WireValue::Int(self.price));
-        WireValue::Object(m)
-    }
-
-    fn from_wire(value: &WireValue) -> Result<Self, WireError> {
-        let obj = value
-            .as_object()
-            .ok_or(WireError::TypeMismatch { expected: "Object" })?;
-        let id = obj
-            .get("id")
-            .and_then(WireValue::as_str)
-            .ok_or(WireError::MissingField("id"))?
-            .to_owned();
-        let price = obj
-            .get("price")
-            .and_then(WireValue::as_i64)
-            .ok_or(WireError::MissingField("price"))?;
-        Ok(Self { id, price })
     }
 }
 

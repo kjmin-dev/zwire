@@ -87,6 +87,15 @@ impl Decision {
         }
     }
 
+    /// For a client that already has as many undecided transactions as it may have.
+    pub(crate) fn too_many() -> Self {
+        Self::Refused {
+            code: WireErrorCode::RateLimited,
+            reason: Some("too many undecided transactions".to_owned()),
+            retryable: Some(true),
+        }
+    }
+
     fn to_public(&self, tx_id: &str) -> WireDecision {
         let tx_id = tx_id.to_owned();
         match self.clone() {
@@ -163,6 +172,8 @@ pub(crate) struct Link {
     pub(crate) capabilities: Vec<WireCapability>,
     /// Head of the log that it was brought up to when it introduced itself.
     pub(crate) joined: Option<u64>,
+    /// Number of its transactions that wait for a decision.
+    pub(crate) undecided: usize,
 }
 
 impl Link {
@@ -171,6 +182,7 @@ impl Link {
             name: None,
             capabilities: Vec::new(),
             joined: None,
+            undecided: 0,
         }
     }
 

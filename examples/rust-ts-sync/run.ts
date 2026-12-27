@@ -309,7 +309,7 @@ async function main(): Promise<void> {
       child.stdin.write('V5_CMD:FIELD_DELTA\n');
       const fieldsFrame = await nextV5Frame();
       assert.strictEqual(fieldsFrame.type, 'patch');
-      assert.strictEqual(fieldsFrame.patches[0]?.op, 'fields');
+      assert.strictEqual(fieldsFrame.patches?.[0]?.op, 'fields');
       deliverV5!(fieldsFrame);
       assert.strictEqual(v5Prefs.field('theme').get(), 'dark');
       assert.strictEqual(v5Prefs.field('lang').get(), 'en');
@@ -528,3 +528,5 @@ async function main(): Promise<void> {
 }
 
 await main();
+// Many clients of one Rust authority, over TCP.
+await import('./authority.ts');
