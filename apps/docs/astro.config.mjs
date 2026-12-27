@@ -263,6 +263,7 @@ export default defineConfig({
                 { slug: "architecture/overview" },
                 { slug: "architecture/benchmarks" },
                 { slug: "architecture/adr-001" },
+                { slug: "architecture/adr-003" },
               ],
             },
             {

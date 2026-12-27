@@ -14,6 +14,7 @@ src/content/docs/reference/
 src/content/docs/architecture/overview.md
 src/content/docs/architecture/benchmarks.md
 src/content/docs/architecture/adr-002.md
+src/content/docs/architecture/adr-003.md
 src/content/docs/architecture/rust-guidelines.md
 src/content/docs/ko/architecture/
 src/content/docs/project/

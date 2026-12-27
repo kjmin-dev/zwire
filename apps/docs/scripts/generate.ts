@@ -8,7 +8,7 @@
 //   examples/*/README.md                       -> src/content/docs/examples/*.md
 //   spec/protocol.md                           -> src/content/docs/protocol/specification.md
 //   docs/API.md                                -> src/content/docs/reference/*.md (split by section)
-//   docs/{ARCHITECTURE,BENCHMARKS,ADR-002,
+//   docs/{ARCHITECTURE,BENCHMARKS,ADR-002,ADR-003,
 //     RUST-1.100-GUIDELINES}.md                -> src/content/docs/architecture/*.md
 //   docs/ADR-001-empirical-selection.md        -> src/content/docs/ko/architecture/adr-001.md
 //   CONTRIBUTING.md, docs/RELEASING.md         -> src/content/docs/project/*.md
@@ -99,6 +99,7 @@ const siteLinks: LinkRule[] = [
   [/\]\((?:\.\.\/)*ADR-001-empirical-selection\.md(#[^)]+)?\)/g, "](/architecture/adr-001/$1)"],
   [/\]\((?:\.\.\/)*docs\/ADR-002-adapter-ergonomics\.md(#[^)]+)?\)/g, "](/architecture/adr-002/$1)"],
   [/\]\((?:\.\.\/)*ADR-002-adapter-ergonomics\.md(#[^)]+)?\)/g, "](/architecture/adr-002/$1)"],
+  [/\]\((?:\.\.\/)*(?:docs\/)?ADR-003-wire-intents\.md(#[^)]+)?\)/g, "](/architecture/adr-003/$1)"],
   [/\]\((?:\.\.\/)*docs\/RUST-1\.100-GUIDELINES\.md(#[^)]+)?\)/g, "](/architecture/rust-guidelines/$1)"],
   [/\]\((?:\.\.\/)*RUST-1\.100-GUIDELINES\.md(#[^)]+)?\)/g, "](/architecture/rust-guidelines/$1)"],
   [/\]\((?:\.\.\/)*docs\/RELEASING\.md(#[^)]+)?\)/g, "](/project/releasing/$1)"],
@@ -596,6 +597,13 @@ await docPage("docs/ADR-002-adapter-ergonomics.md", "architecture/adr-002.md", {
   description:
     "Adapter dependency rule, mirror subpaths (/tx, /collections, /resource, /protocol, /devtools), hook conventions, and per-flow APIs.",
   order: 3,
+});
+
+await docPage("docs/ADR-003-wire-intents.md", "architecture/adr-003.md", {
+  title: "ADR-003: Wire Intents",
+  description:
+    "Proposal to send named intents instead of values, so that concurrent changes of one key add up at the authority.",
+  order: 5,
 });
 
 // ADR-001 Korean original -> /ko/architecture/adr-001/ (English summary is committed at architecture/adr-001.md)

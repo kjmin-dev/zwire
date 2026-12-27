@@ -49,6 +49,21 @@ const peer = authority.connect(adapter);
 
 A client keeps every write, plain or optimistic, until the authority has answered it. After a reconnect it catches up first and then sends the unanswered ones again, and the authority applies each of them once. Until then the client's own plain writes stay visible on top of what others have committed before them. If the authority refuses one, its value comes back and `onRejected` is called.
 
+One optimistic transaction can change keys and rows. Edit both through the same layer and send the same changes:
+
+```ts
+import { createOptimisticLayer } from '@zwire/core/tx';
+
+const layer = createOptimisticLayer(scope);
+layer.update(balance, (value) => value - order.price);
+orders.upsert(order, layer);
+session.sendOptimistic(layer, [{ key: 'balance', value: balance.get() }], {
+  collections: { orders: [{ op: 'upsert', item: order }] },
+});
+```
+
+In Rust, use `send_optimistic_with_collections`. What is sent are values: if two clients subtract from the same balance at the same time, the later one overwrites the earlier one. Decide such changes in `onTransaction`, where `tx.accept(write)` can compute the result from the current value. [ADR-003](../ADR-003-wire-intents.md) proposes sending the intent instead.
+
 If you answer transactions yourself, on a session for a single peer (`role: 'server'`), three rules matter. Give it a `sessionId` that lives and dies with its `ReplayLog`. Do not share that log between several sessions on one scope: each would log every commit. And send the right patches: an `ack` without patches commits exactly what `sendOptimistic` sent, unless a newer value for the same key arrived in the meantime. If the server stored something else, or if others write the same keys concurrently, pass the resulting values: `session.ack(txId, { patches })`. A transaction that you send yourself and only bind with `bindOptimistic(txId, layer)` always needs those patches (or a sequenced broadcast under the same `txId`): the session never saw what was sent, so a plain `ack` removes the layer and commits nothing. The [protocol specification](../../spec/protocol.md) lists the precise rules.
 
 ## Lossless 64-bit integers (`i64` / `u64`)

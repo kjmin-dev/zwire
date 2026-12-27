@@ -87,6 +87,7 @@ export function trackForPathname(pathname: string): TrackId {
     path === "/architecture/overview/" ||
     path === "/architecture/benchmarks/" ||
     path === "/architecture/adr-001/" ||
+    path === "/architecture/adr-003/" ||
     path.startsWith("/project/") ||
     path === "/hosting/"
   ) {

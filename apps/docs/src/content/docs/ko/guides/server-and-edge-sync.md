@@ -35,7 +35,7 @@ sidebar:
 use std::sync::{Arc, Mutex};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::{Duration, timeout}};
 use zwire::core::SyncCleanupFn;
 use zwire::prelude::*;
 
@@ -69,6 +69,7 @@ impl SyncWireFrameAdapter for WsFrameAdapter {
 pub fn create_room(scope: &SyncScope, orders: Orders) -> Arc<SyncWireAuthority> {
     let options = SyncWireAuthorityOptions::new()
         .replay_size(1024)
+        .heartbeat_ms(15_000)
         .bind_collection("orders", orders)
         .on_transaction(|tx| {
             if is_allowed(tx.patches(), tx.collections()) {
@@ -96,7 +97,8 @@ pub async fn handle_socket(socket: WebSocket, room: Arc<SyncWireAuthority>) {
         }
     });
 
-    while let Some(Ok(message)) = ws_stream.next().await {
+    // 끊긴 연결도 몇 분 동안 열린 것처럼 보일 수 있습니다. 클라이언트는 15초마다 핑을 보냅니다.
+    while let Ok(Some(Ok(message))) = timeout(Duration::from_secs(45), ws_stream.next()).await {
         let Message::Text(text) = message else { continue };
         if let Ok(frame) = WireFrame::from_json(text.as_str()) {
             // 트랜잭션과 이펙트가 실행될 수 있으므로 호출 전에 뮤텍스를 해제합니다.
@@ -120,6 +122,8 @@ pub async fn handle_socket(socket: WebSocket, room: Arc<SyncWireAuthority>) {
 - **`tx.accept_with(|| { … })`**: 대신 클로저가 스코프에 쓴 내용을 커밋합니다. 클라이언트는 최종 값을 받습니다.
 - **`tx.reject(code, reason, retryable)`**: 아무것도 커밋하지 않고 클라이언트를 현재 값으로 되돌립니다. 트랜잭션을 그냥 드롭해도 같습니다.
 
+키나 컬렉션의 Rust 타입으로 디코딩되지 않는 값과 행은 여기까지 오지 않고, 트랜잭션이 `INVALID_VALUE`로 거절됩니다. TypeScript는 런타임에 타입이 없으므로 `validate` 옵션에 검사를 지정하세요. 지정하지 않으면 클라이언트가 공유 키에 어떤 JSON 값이든 저장할 수 있습니다.
+
 거절된 옵티미스틱 트랜잭션은 해당 레이어로, 거절된 일반 쓰기는 `on_rejected` / `onRejected`로 클라이언트에 알려집니다.
 
 일부 키만 읽고 쓰게 하려면 `room.connect_filtered(adapter, filter)`로 연결하세요. 권한이 같은 클라이언트끼리 하나의 `filter`를 공유하면 인코딩된 프레임도 공유합니다.
@@ -128,36 +132,37 @@ pub async fn handle_socket(socket: WebSocket, room: Arc<SyncWireAuthority>) {
 
 ## 3. Cloudflare Workers & Durable Objects (`createWireAuthority`)
 
-Durable Object는 단일 스레드 액터이므로 `ReactiveScope`와 그 권한 노드에 1:1로 대응됩니다. `dehydrate(scope)`로 확정 상태를 체크포인트하세요. 축출된 액터는 새 권한 노드, 즉 새 로그로 깨어나므로 돌아온 클라이언트가 스냅샷을 받습니다:
+Durable Object는 단일 스레드 액터이므로 `ReactiveScope`와 그 권한 노드에 1:1로 대응됩니다. `authority.checkpoint()`가 반환하는 값(상태, 커밋된 모든 행, 최근 트랜잭션에 대한 결정)을 저장하세요. 축출된 액터는 새 권한 노드, 즉 새 로그로 깨어나므로 돌아온 클라이언트가 스냅샷을 받습니다. 응답을 놓친 클라이언트가 트랜잭션을 다시 보내면 새 권한 노드가 체크포인트를 보고 이미 처리한 것임을 알아봅니다:
 
 ```ts
 import { createScope, disposeScope, type ReactiveScope } from '@zwire/core';
+import { decodeFrame, encodeFrame, hydratable, type WireFrame } from '@zwire/core/protocol';
 import {
-  decodeFrame,
-  dehydrate,
-  encodeFrame,
-  hydratable,
-  hydrate,
-  type HydratedState,
-  type WireFrame,
-} from '@zwire/core/protocol';
-import { createWireAuthority, type WireAuthorityHandle } from '@zwire/core/protocol/authority';
+  createWireAuthority,
+  decodeCheckpoint,
+  encodeCheckpoint,
+  type WireAuthorityHandle,
+} from '@zwire/core/protocol/authority';
 
 export class RoomAuthority {
   private readonly scope: ReactiveScope;
   private readonly authority: WireAuthorityHandle;
 
-  constructor(initialSnapshot?: HydratedState) {
+  constructor(saved?: string) {
     this.scope = createScope();
-    if (initialSnapshot) hydrate(this.scope, initialSnapshot);
     const balance = hydratable('balance', 1000, { scope: this.scope });
     // 기본값으로 새 로그 이름을 만듭니다. 축출 후 재시작에 맞는 동작입니다.
     this.authority = createWireAuthority(this.scope, {
+      ...(saved && { restore: decodeCheckpoint(saved) }),
+      // 이 키에 다른 값이 오면 INVALID_VALUE로 거절합니다.
+      validate: { balance: Number.isSafeInteger as (value: unknown) => boolean },
+      heartbeatMs: 15_000,
+      heartbeatTimeoutMs: 45_000,
       onTransaction(tx) {
-        const next = tx.patches.find((p) => p.key === 'balance')?.value;
-        if (typeof next === 'number' && next < 0) tx.reject('CONFLICT', { reason: 'overdrawn' });
-        else if (typeof next === 'number') tx.accept(() => balance.set(Math.min(next, 5000)));
-        else tx.accept();
+        const next = tx.patches.find((p) => p.key === 'balance')?.value as number | undefined;
+        if (next === undefined) tx.accept();
+        else if (next < 0) tx.reject('CONFLICT', { reason: 'overdrawn' });
+        else tx.accept(() => balance.set(Math.min(next, 5000)));
       },
     });
   }
@@ -175,6 +180,8 @@ export class RoomAuthority {
           onFrame = undefined;
         };
       },
+      // 응답이 끊긴 클라이언트에 대해 호출됩니다.
+      close: () => ws.close(),
     });
     ws.addEventListener('message', (ev) => {
       if (typeof ev.data === 'string') onFrame?.(decodeFrame(ev.data));
@@ -182,8 +189,8 @@ export class RoomAuthority {
     ws.addEventListener('close', () => peer.dispose());
   }
 
-  checkpoint(): HydratedState {
-    return dehydrate(this.scope);
+  checkpoint(): string {
+    return encodeCheckpoint(this.authority.checkpoint());
   }
 
   dispose(): void {
@@ -202,18 +209,12 @@ export class RoomAuthority {
 읽기 비중이 높고 WebSocket이 불필요한 엣지/CDN 환경에서는 `createEventSourceFrameAdapter`(`@zwire/core/protocol/transports`)로 SSE 스트림과 HTTP `POST` 쓰기를 결합할 수 있습니다:
 
 ```ts
-import { createWireSession, encodeFrame } from '@zwire/core/protocol';
+import { createWireSession } from '@zwire/core/protocol';
 import { createEventSourceFrameAdapter } from '@zwire/core/protocol/transports';
 
 const adapter = createEventSourceFrameAdapter({
   url: '/api/rooms/42/events',
-  async send(frame) {
-    await fetch('/api/rooms/42/frames', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: encodeFrame(frame),
-    });
-  },
+  pushUrl: '/api/rooms/42/frames',
 });
 
 const session = createWireSession(scope, adapter, {
@@ -228,8 +229,10 @@ const session = createWireSession(scope, adapter, {
 
 ## 5. 프로덕션 체크리스트
 
-- **필요 없이 `logId` / `log_id`를 지정하지 않기:** 무작위 기본값 덕분에 프로세스를 시작할 때마다 새 로그가 되어 돌아온 클라이언트가 `snapshot`으로 복구됩니다. 이미 보낸 프레임을 하나도 잃지 않고 상태와 `initialSeq`를 복원할 때만 식별자를 유지하세요.
-- **"한 번만 적용"은 프로세스가 살아 있는 동안만 보장:** 권한 노드는 결정을 메모리에 기억합니다(`historySize`, 기본 8192개 트랜잭션). 서버가 비정상 종료되어 응답이 유실되면 클라이언트는 새 권한 노드에 트랜잭션을 다시 보내고, 새 권한 노드는 이를 다시 결정합니다. 이것이 문제라면 상태와 함께 `txId`를 저장하고 `onTransaction`에서 확인하세요. 변경은 값을 대입하는 방식이므로, 그 사이 다른 쪽이 같은 키를 바꾸지 않았다면 반복해도 문제가 없습니다.
+- **필요 없이 `logId` / `log_id`를 지정하지 않기:** 무작위 기본값 덕분에 프로세스를 시작할 때마다 새 로그가 되어 돌아온 클라이언트가 `snapshot`으로 복구됩니다. 체크포인트 이후 커밋이 하나도 없을 때만 식별자를 유지하세요. 그 체크포인트의 `logId`를 전달하면 돌아온 클라이언트가 스냅샷 없이 이어 갑니다.
+- **"한 번만 적용"은 마지막 체크포인트까지 보장:** 권한 노드는 결정을 기억하며(`historySize`, 기본 8192개 트랜잭션), 체크포인트에는 상태와 결정이 함께 들어갑니다. 비정상 종료되면 체크포인트 이후의 커밋은 그 결정과 함께 사라집니다. 이때 응답을 받지 못한 클라이언트는 트랜잭션을 다시 보내고 새 권한 노드가 다시 결정하지만, 이미 응답을 받은 클라이언트는 다시 보내지 않습니다. 커밋을 하나도 잃으면 안 된다면 `tx.accept()`를 호출하기 전에 체크포인트나 변경 내용을 저장하세요.
+- **체크포인트는 트랜잭션 사이에 생성:** 멀티스레드 Rust 서버에서는 그 순간 다른 스레드가 쓰거나 프레임을 전달하지 않아야 합니다.
+- **끊긴 연결을 양쪽에서 감지:** `heartbeatMs`를 지정하면 클라이언트가 핑을 보냅니다. 핑에 응답이 없으면 어댑터에 `reconnect()`가 있는 클라이언트는 연결을 교체하며, `@zwire/core/protocol/transports`의 어댑터가 이를 지원합니다. TypeScript 서버에서는 `heartbeatTimeoutMs`가 응답 없는 클라이언트의 연결을 끊고, Rust에서는 읽기에 타임아웃을 두세요.
 - **연결 끊김 시간에 맞춘 리플레이 로그 크기 산정:** 모바일 일시 단절 시 스냅샷 재전송을 피할 만큼 `replaySize`(기본 커밋 1024개)를 크게 잡되, 윈도우 밖 `afterSeq`는 자동으로 `snapshot` 폴백됩니다.
 - **64비트 `WireSeq` (`number | bigint`) 무손실 유지:** 서버가 `2^53 - 1`을 초과하는 64비트 DB/Snowflake LSN을 사용한다면 `lastAppliedSeq`를 `Number(...)`로 강제 변환하지 마세요.
 - **같은 `txId`를 두 번 쓰지 않기:** 권한 노드는 이미 아는 `txId`를 재전송으로 보고 적용하지 않습니다. 기본 ID는 고유합니다. `createTxId`를 직접 지정한다면 사용자·기기 이름과 페이지를 열 때마다 처음부터 세는 카운터만으로는 부족하며, 세션마다 무작위 값을 포함해야 합니다.

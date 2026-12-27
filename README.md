@@ -127,6 +127,7 @@ zwire/
 - [React + Rust WASM order book](examples/wasm-orderbook/README.md) — reserve funds, apply a Rust update and inspect the optimistic rebase in the DevTools graph and timeline.
 - [Order board in Vue, Solid and Svelte](examples/adapter-orders/README.md) — per-scope state, hydration, optimistic actions, Top-K lists and a lazy resource through each adapter.
 - **[ADR-002: Adapter Ergonomics](docs/ADR-002-adapter-ergonomics.md)** — adapter dependency rule, hook conventions and per-flow APIs
+- **[ADR-003: Wire Intents](docs/ADR-003-wire-intents.md)** — proposal: send intents instead of values, so that concurrent changes add up
 - **[Architecture Specification](docs/ARCHITECTURE.md)** — 3-layer star topology, 5 lazy slots, TS & Rust invariants
 - **[Complete API Reference](docs/API.md)** — the `@zwire/core` subpaths, 4 UI adapters, and the `zwire*` Rust crates
 - **[Wire Protocol Specification](spec/protocol.md)** — canonical JSON rules, `i64`/`u64` boundaries, hydration, and `StatePatch`
