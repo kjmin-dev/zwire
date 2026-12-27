@@ -107,6 +107,8 @@ pub async fn handle_socket(socket: WebSocket, room: Arc<SyncWireAuthority>) {
 }
 ```
 
+The [Rust ↔ TypeScript example](../../examples/rust-ts-sync/README.md) has the same server over plain TCP and without dependencies.
+
 Use a bounded channel and close the connection when it is full if clients may be too slow for an unbounded queue. They get what they missed when they return.
 
 ### Deciding on transactions
@@ -122,6 +124,29 @@ Values and rows that do not decode as the Rust type of their key or collection n
 A client is told about refused optimistic transactions through their layer, and about refused plain writes through `on_rejected` / `onRejected`.
 
 To show or accept only some keys, connect the client with `room.connect_filtered(adapter, filter)`. Share one `filter` between the clients with the same rights, so that they share the encoded frames, too.
+
+### Limits for each client
+
+- **Undecided transactions:** If deciding takes time, for example because of a database, a client can send transactions faster than you decide on them. While `max_undecided` / `maxUndecided` of them (8192 by default) wait on one connection, further ones are refused with `RATE_LIMITED`. Other clients are not affected.
+- **Rate:** The transaction tells which connection it came from: `tx.connection_id()` in Rust is the one of the `SyncWirePeer` that `connect` returned, and `tx.peer` in TypeScript is that handle itself. Count per connection, and refuse what is too much:
+
+```ts
+import { type WirePeerHandle, type WireTransaction } from '@zwire/core/protocol/authority';
+
+const spent = new WeakMap<WirePeerHandle, { second: number; count: number }>();
+
+function decide(tx: WireTransaction): void {
+  const second = Math.floor(Date.now() / 1000);
+  let now = spent.get(tx.peer);
+  if (now?.second !== second) spent.set(tx.peer, (now = { second, count: 0 }));
+  if (++now.count > 100) tx.reject('RATE_LIMITED', { retryable: true });
+  else tx.accept();
+}
+```
+
+- **Size and number:** Limit the size of a message where your server reads it, such as `max_message_size` of the WebSocket, and the number of connections of a user where you authenticate them. A new connection starts with a new allowance.
+
+A refused transaction is undone on the client, which can offer to try again if the answer is `retryable`. Leave room for clients that worked offline: they send everything at once when they come back.
 
 ---
 
@@ -228,6 +253,7 @@ On the server, `connect` one adapter per event stream whose `send` writes `data:
 - **Exactly once reaches as far as your last checkpoint:** The authority remembers its decisions (`historySize`, 8192 transactions by default), and a checkpoint has them together with the state. What was committed after the checkpoint is gone after a crash, together with its decisions. A client whose answer got lost repeats its transaction then, and the new authority decides it again; a client that did get its answer does not repeat it. If no commit may be lost, save a checkpoint, or the change itself, before you call `tx.accept()`.
 - **Take checkpoints between transactions:** In a multi-threaded Rust server, no other thread may write or deliver frames at that moment.
 - **Notice dead connections on both sides:** `heartbeatMs` makes clients ping. A client whose ping is not answered replaces its connection if its adapter has `reconnect()`, as those of `@zwire/core/protocol/transports` do. `heartbeatTimeoutMs` drops silent clients on a TypeScript server; in Rust, put a timeout around the read.
+- **Bound what one client can cost:** Set `maxUndecided`, a rate, and a message size ([limits for each client](#limits-for-each-client)).
 - **Size the replay log to your disconnect window:** A larger `replaySize` (1024 commits by default) avoids `snapshot` transfers after brief mobile drops; evicted `afterSeq` requests fall back to `snapshot` automatically.
 - **Keep `WireSeq` lossless (`number | bigint`):** Do not coerce `lastAppliedSeq` or `ReplayLog` sequence numbers with `Number(...)` if your server initializes LSNs from 64-bit database/Snowflake counters above `2^53 - 1`.
 - **Never use a `txId` twice:** The authority takes a known one for a repeat and does not apply it. The default ids are unique. A custom `createTxId` needs something random per session, not only a user or device name and a counter that starts over with every page load.

@@ -2,7 +2,7 @@
 title: "v0.4에서 v0.5로 마이그레이션"
 description: "v0.4에서 v0.5 업그레이드 가이드: 자유 함수 기반 코어 API, Wire Protocol v5, WASM 푸시·배치·트랜잭션·컬렉션 바인딩, UI 어댑터 훅."
 sidebar:
-  order: 8
+  order: 9
 ---
 
 `v0.5.0`은 트리쉐이킹에 최적화된 자유 함수(free-function) 코어 API, 선택적 Wire Protocol v5(프레임 세션, LSN 재개, ACK/NACK 정산, 톰스톤, 필드 델타, 증분 컬렉션 동기화), Rust `SyncScope` 및 derive/serde v2, DevTools v2, WASM 푸시/배치/트랜잭션/컬렉션 바인딩, 그리고 4개 UI 어댑터의 `useSyncBridge` 및 Vue/Svelte `useSuspenseResource`를 도입했습니다.

@@ -358,6 +358,13 @@ for (const [index, entry] of [
       "Production patterns connecting Rust SyncWireSession (axum WebSockets) and Edge ReactiveScope authorities (Cloudflare Durable Objects, SSE) to browser clients.",
   },
   {
+    source: "docs/guides/migration-v07.md",
+    path: "migration-v07",
+    title: "Migrating from v0.6 to v0.7",
+    description:
+      "Upgrade guide from v0.6 to v0.7: one authority instead of a session per client, every committed row in snapshots, open Rust enums, and dead connections that are replaced.",
+  },
+  {
     source: "docs/guides/migration-v06.md",
     path: "migration-v06",
     title: "Migrating from v0.5 to v0.6",

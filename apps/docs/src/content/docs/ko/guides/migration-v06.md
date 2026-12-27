@@ -2,7 +2,7 @@
 title: "v0.5에서 v0.6으로 마이그레이션"
 description: "v0.5에서 v0.6 업그레이드 가이드: Wire Protocol v5 ack·ReplayLog 규칙, 순수 업데이터, 최소 범위 드래프트 커밋, 캐시된 computed 오류, Rust Sync 리스너."
 sidebar:
-  order: 7
+  order: 8
 ---
 
 `v0.6.0`은 v0.5에서 오류 없이 상태가 유실되거나 남을 수 있던 동기화·트랜잭션·해제 경계를 안전하게 만들고, 상태 크기에 비례해 느려지던 경로를 제거했습니다. 대부분의 애플리케이션은 수정 없이 업그레이드할 수 있습니다. Wire Protocol v5 세션, 옵티미스틱 레이어, STM 드래프트, Rust `Sync` 컬렉션을 사용한다면 1절을 확인하세요.
