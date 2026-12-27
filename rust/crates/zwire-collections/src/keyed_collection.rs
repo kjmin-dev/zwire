@@ -452,6 +452,24 @@ where
         out
     }
 
+    /// Iterates over every stored item: the indexed ones in sorted order, then those that the
+    /// filter leaves out in key order.
+    pub fn iter_all(&self) -> impl Iterator<Item = &T> {
+        let hidden = self.by_id.len() - self.sorted.len();
+        let mut indexed = Vec::new();
+        if hidden > 0 {
+            indexed.resize(self.entries.len(), false);
+            for &(_, _, slot) in &self.sorted {
+                indexed[slot as usize] = true;
+            }
+        }
+        let others = self.by_id.values();
+        let others = others.filter(move |&&slot| !indexed[slot as usize]);
+        let slots = self.sorted.iter().map(|&(_, _, slot)| slot);
+        let slots = slots.chain(others.take(hidden).copied());
+        slots.map(|slot| &self.entry(slot).value)
+    }
+
     /// Registers an incremental Top-K view with `O(1)` boundary pruning.
     pub fn watch_top_k(&mut self, k: usize) -> TopKViewId {
         let (slots, boundary) = self.extract_slots_and_boundary(k);

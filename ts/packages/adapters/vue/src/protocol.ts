@@ -25,6 +25,7 @@ import {
   type NackOptions,
   type OptimisticLayerLike,
   type SendErrorOptions,
+  type SendOptimisticOptions,
   type SendOptimisticResult,
   type StatePatch,
   type SyncAdapter,
@@ -97,7 +98,7 @@ export interface WireSessionControl {
   sendOptimistic(
     layer: OptimisticLayerLike,
     patches: readonly Omit<StatePatch, 'txId' | 'origin'>[],
-    options?: BindOptimisticOptions,
+    options?: SendOptimisticOptions,
   ): SendOptimisticResult | undefined;
   ack(txId: string, options?: AckOptions): void;
   nack(txId: string, code: WireErrorCode, options?: NackOptions): void;
@@ -237,6 +238,7 @@ function observeAdapter(raw: WireFrameAdapter, onActivity: () => void): WireFram
             }
           })
       : undefined,
+    reconnect: raw.reconnect ? () => raw.reconnect!() : undefined,
   };
 }
 

@@ -51,6 +51,8 @@ function validateSpecFiles(): string {
     v5DeltaFixtures?: Record<string, string>;
     invalidStatePatches?: string[];
     invalidWireFrames?: string[];
+    checkpoints?: string[];
+    invalidCheckpoints?: string[];
     invalidCollectionPatches?: string[];
     errorRecoveryDiamond?: { depth?: number; modulo?: number };
     differentialFuzz?: { seed?: number; steps?: number; expectedTraceHash?: string };
@@ -68,6 +70,8 @@ function validateSpecFiles(): string {
     spec.v5WireFixtures === undefined ||
     !Array.isArray(spec.invalidStatePatches) ||
     !Array.isArray(spec.invalidWireFrames) ||
+    !Array.isArray(spec.checkpoints) ||
+    !Array.isArray(spec.invalidCheckpoints) ||
     spec.errorRecoveryDiamond?.depth === undefined ||
     spec.differentialFuzz?.steps === undefined ||
     typeof spec.differentialFuzz.expectedTraceHash !== 'string'

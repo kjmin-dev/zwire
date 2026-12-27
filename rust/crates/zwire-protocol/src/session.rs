@@ -22,7 +22,8 @@ use zwire_core::{Atom, CleanupFn, ErrorSource, HookGuard, NodeId, Scope};
 
 use crate::authority_state::SharedFrame;
 use crate::collection::{
-    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, local_rows, patch_row_id,
+    CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, given_rows, local_rows,
+    patch_row_id,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
 use crate::outbox::Sent;
@@ -678,10 +679,10 @@ impl WireSession {
         if self.disposed.get() {
             return;
         }
-        let replaced =
-            self.shared
-                .borrow_mut()
-                .track(tx_id.into(), Vec::new(), Box::new(settlement));
+        let replaced = self
+            .shared
+            .borrow_mut()
+            .track(tx_id.into(), None, Box::new(settlement));
         drop(replaced);
     }
 
@@ -692,6 +693,17 @@ impl WireSession {
         entries: Vec<(String, WireValue)>,
         settlement: impl OptimisticSettlement,
     ) -> String {
+        self.send_optimistic_with_collections(entries, Vec::new(), settlement)
+    }
+
+    /// Same as [`Self::send_optimistic`] with changes of rows in the same transaction. Their
+    /// collections have to be bound to this session, and their `origin` and `tx_id` are filled in.
+    pub fn send_optimistic_with_collections(
+        &self,
+        entries: Vec<(String, WireValue)>,
+        rows: Vec<CollectionPatch>,
+        settlement: impl OptimisticSettlement,
+    ) -> String {
         let tx_id = (self.mk_tx_id)();
         if self.disposed.get() {
             return tx_id;
@@ -700,18 +712,23 @@ impl WireSession {
             .into_iter()
             .map(|(key, value)| StatePatch::set(key, value, PatchOrigin::Local, tx_id.clone()))
             .collect();
-        let replaced =
-            self.shared
-                .borrow_mut()
-                .track(tx_id.clone(), patches.clone(), Box::new(settlement));
-        drop(replaced);
+        let rows = given_rows(rows, &tx_id, |row| {
+            let target = self.collections.get(&row.collection)?;
+            patch_row_id(row, |item| target.row_id(item))
+        });
         let frame = WireFrame::Patch {
             tx_id: tx_id.clone(),
             seq: None,
-            patches,
-            collections: Vec::new(),
+            patches: patches.clone(),
+            collections: rows.iter().map(|row| row.patch.clone()).collect(),
             requires_ack: Some(true),
         };
+        let sent = Some(Sent { patches, rows });
+        let replaced = self
+            .shared
+            .borrow_mut()
+            .track(tx_id.clone(), sent, Box::new(settlement));
+        drop(replaced);
         self.adapter.send(&frame);
         tx_id
     }
@@ -1209,12 +1226,12 @@ pub fn create_wire_session<A: WireFrameAdapter>(
             }
         };
 
-    // Ids of inbound rows, which only matter while unanswered writes hold some of them.
+    // Ids of inbound rows, which only matter while unanswered transactions change some of them.
     let row_ids = {
         let shared = Rc::clone(&shared);
         let collections = Rc::clone(&collections);
         move |rows: &[CollectionPatch]| -> Vec<Option<String>> {
-            if rows.is_empty() || !shared.borrow().holds_rows() {
+            if rows.is_empty() || !shared.borrow().needs_row_ids() {
                 return Vec::new();
             }
             let id = |row: &CollectionPatch| {
@@ -1465,7 +1482,8 @@ pub fn create_wire_session<A: WireFrameAdapter>(
                                     );
                                 }
                             }
-                            shared.borrow_mut().commit_snapshot(*seq, state.keys());
+                            let mut st = shared.borrow_mut();
+                            st.commit_snapshot(*seq, state.keys(), snap_cols.keys());
                             committed = true;
                         });
                     });

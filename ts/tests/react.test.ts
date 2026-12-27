@@ -1100,7 +1100,11 @@ async function testClientHooksWithDom(): Promise<void> {
               deliverFrame = undefined;
             };
           },
+          reconnect() {
+            reconnects++;
+          },
         };
+        let reconnects = 0;
         const sumQty = (rows: readonly Row[]): number => rows.reduce((s, r) => s + r.qty, 0);
         const bySide = (r: Row): 'buy' | 'sell' => r.side;
         let dtRef: ReturnType<typeof useDevtools> | undefined;
@@ -1113,6 +1117,7 @@ async function testClientHooksWithDom(): Promise<void> {
           const session = useWireSession(frameAdapter, {
             role: 'client',
             peerId: 'react_cli',
+            heartbeatTimeoutMs: 5,
             onRejected: (frame) => refused.push(frame.txId),
           });
           const dt = useDevtools();
@@ -1187,6 +1192,9 @@ async function testClientHooksWithDom(): Promise<void> {
         disposeScope(dtScope);
 
         assert.strictEqual(extContainer.querySelector('#ext-summary')?.textContent, '50:3:ready:1');
+        sessionRef!.ping();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        assert.strictEqual(reconnects, 1, 'a peer that does not answer is given up');
         await act(async () => {
           deliverFrame?.({
             v: 5,

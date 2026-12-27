@@ -44,3 +44,4 @@
 - [`docs/RUST-1.100-GUIDELINES.md`](docs/RUST-1.100-GUIDELINES.md): Rust 1.100 patterns, Clippy baseline (`rust/Cargo.toml`, `rust/clippy.toml`), and non-lintable Rust rules.
 - [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) & [`docs/ADR-001-empirical-selection.md`](docs/ADR-001-empirical-selection.md): V8/JSC benchmark methodology and architectural ADRs.
 - [`docs/ADR-002-adapter-ergonomics.md`](docs/ADR-002-adapter-ergonomics.md): UI adapter dependency rule (mirror subpaths), hook conventions, and per-flow adapter APIs.
+- [`docs/ADR-003-wire-intents.md`](docs/ADR-003-wire-intents.md): Proposed (not implemented) named intents over the wire, for concurrent changes that depend on the present value.

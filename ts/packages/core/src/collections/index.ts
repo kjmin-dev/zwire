@@ -72,8 +72,11 @@ export interface QueryCollection<T, K = number> extends Collection<T, K> {
   hasSignal(id: K): Computed<boolean>;
   range(offset: number, limit: number, options?: TopKOptions<T>): Computed<readonly T[]>;
   getRange(offset: number, limit: number, options?: TopKOptions<T>): readonly T[];
+  /** Rows that match the filter, in sort order. */
   values(): IterableIterator<T>;
   [Symbol.iterator](): IterableIterator<T>;
+  /** Every row: the ones of `values()`, then those that the filter leaves out. */
+  rows(): IterableIterator<T>;
   setFilter(filter?: (item: T) => boolean): void;
   setCompare(compare: (a: T, b: T) => number): void;
   subscribeChanges(listener: (changes: readonly CollectionChange<T, K>[]) => void): Unsubscribe;
@@ -1481,6 +1484,14 @@ class QueryCollectionImpl<T, K> extends CollectionImpl<T, K> implements QueryCol
     return this.values();
   }
 
+  *rows(): IterableIterator<T> {
+    yield* this.values();
+    if (this.size === this.indexedSize) return;
+    for (const item of this._dense ?? this._by.values()) {
+      if (item !== undefined && !this._fl!(item)) yield item;
+    }
+  }
+
   setFilter(filter?: (item: T) => boolean): void {
     this.reindex(this._cmp, filter);
   }
@@ -1540,6 +1551,13 @@ export interface TransactionalCollection<T, K> {
   range(offset: number, limit: number, options?: TopKOptions<T>): Computed<readonly T[]>;
   getSignal(id: K): Computed<T | undefined>;
   hasSignal(id: K): Computed<boolean>;
+  /** Rows that match the filter, in sort order, including optimistic and draft edits. */
+  values(): IterableIterator<T>;
+  [Symbol.iterator](): IterableIterator<T>;
+  /** Every committed row, also those that the filter leaves out. */
+  rows(): IterableIterator<T>;
+  /** The committed row, without optimistic and draft edits. */
+  getCommitted(id: K): T | undefined;
   upsert(item: T, layer?: IntentWriter): void;
   upsertMany(items: Iterable<T>, layer?: IntentWriter): void;
   update(id: K, change: (previous: T) => T, layer?: IntentWriter): void;
@@ -1857,6 +1875,7 @@ export function createTransactionalCollection<T, K = number>(
 
   let sizeSig: Computed<number> | undefined;
   let indexedSizeSig: Computed<number> | undefined;
+  const values = () => getRangeWithDelta(0, ALL_ROWS_LIMIT, currentDelta()).values();
 
   return {
     get(id) {
@@ -1890,6 +1909,10 @@ export function createTransactionalCollection<T, K = number>(
     hasSignal(id) {
       return rowSignal(id, (entry) => entry !== TOMBSTONE);
     },
+    values,
+    [Symbol.iterator]: values,
+    rows: () => base.rows(),
+    getCommitted: (id) => base.get(id),
     get sizeSignal() {
       return (sizeSig ??= sizeOf(base.sizeSignal, computeSize));
     },

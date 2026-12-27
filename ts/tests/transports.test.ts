@@ -1,18 +1,27 @@
 import assert from 'node:assert/strict';
 import { IDBFactory as MemoryDatabase } from 'fake-indexeddb';
 import { createScope, disposeScope } from '../packages/core/src/index.ts';
+import { createWireAuthority } from '../packages/core/src/protocol/authority.ts';
 import {
   createSyncBridge,
+  createWireSession,
+  decodeFrame,
+  encodeFrame,
   hydratable,
   type StatePatch,
   type SyncAdapter,
+  type WireFrame,
+  type WireFrameAdapter,
+  type WireSessionOptions,
 } from '../packages/core/src/protocol/index.ts';
 import {
   createBroadcastChannelAdapter,
   createEventSourceAdapter,
+  createEventSourceFrameAdapter,
   createIndexedDbAdapter,
   createLocalStorageAdapter,
   createWebSocketAdapter,
+  createWebSocketFrameAdapter,
 } from '../packages/core/src/protocol/transports/index.ts';
 import { createObjectStore } from '../packages/core/src/store/index.ts';
 
@@ -489,6 +498,196 @@ async function testHardeningEdgeCases(): Promise<void> {
   disposeScope(sc);
 }
 
+/** An authority and connections to it that can be cut, or stop working while they look open. */
+function createFrameServer(heartbeatMs?: number) {
+  const scope = createScope();
+  const n = hydratable('n', 0, { scope });
+  const live = hydratable('live', 0, { scope });
+  const authority = createWireAuthority(scope, { ...(heartbeatMs && { heartbeatMs }) });
+  let online = true;
+  let current: { cut: () => void; stall: () => void } | undefined;
+  const received: string[] = [];
+  /** Connects `target`, which hears of it by events, and returns how to send to the server. */
+  const serve = (target: EventTarget, onOpen: () => void, onClose: () => void) => {
+    let toServer: ((frame: WireFrame) => void) | undefined;
+    let works = true;
+    const peer = authority.connect({
+      send(frame) {
+        const data = encodeFrame(frame);
+        queueMicrotask(() => works && target.dispatchEvent(new MessageEvent('message', { data })));
+      },
+      subscribe(listener) {
+        toServer = listener;
+        return () => (toServer = undefined);
+      },
+    });
+    const close = (): void => {
+      works = false;
+      peer.dispose();
+      onClose();
+    };
+    current = { cut: close, stall: () => (works = false) };
+    onOpen();
+    return {
+      close,
+      send(text: string) {
+        received.push(decodeFrame(text).type);
+        queueMicrotask(() => works && toServer?.(decodeFrame(text)));
+      },
+    };
+  };
+  return {
+    n,
+    live,
+    authority,
+    received,
+    opened: 0,
+    serve,
+    isOnline: () => online,
+    offline() {
+      online = false;
+      current?.cut();
+    },
+    online: () => (online = true),
+    /** Everything sent from now on over the current connection gets lost. */
+    stall: () => current?.stall(),
+    dispose: () => authority.dispose(),
+  };
+}
+type FrameServer = ReturnType<typeof createFrameServer>;
+
+const retryFast = { initialDelayMs: 1, maxDelayMs: 4 };
+
+function webSocketTo(server: FrameServer): WireFrameAdapter {
+  return createWebSocketFrameAdapter({
+    url: 'ws://test',
+    ...retryFast,
+    open() {
+      server.opened++;
+      const socket = Object.assign(new EventTarget(), {
+        readyState: 0,
+        send: (_text: string): void => assert.fail('not open yet'),
+        close(): void {},
+      });
+      setTimeout(() => {
+        if (!server.isOnline()) {
+          socket.dispatchEvent(new Event('close'));
+          return;
+        }
+        const connection = server.serve(
+          socket,
+          () => (socket.readyState = 1),
+          () => {
+            socket.readyState = 3;
+            socket.dispatchEvent(new Event('close'));
+          },
+        );
+        Object.assign(socket, connection);
+        socket.dispatchEvent(new Event('open'));
+      }, 0);
+      return socket as unknown as WebSocket;
+    },
+  });
+}
+
+function eventSourceTo(server: FrameServer): WireFrameAdapter {
+  let post: ((text: string) => void) | undefined;
+  return createEventSourceFrameAdapter({
+    url: '/events',
+    pushUrl: '/frames',
+    ...retryFast,
+    open() {
+      server.opened++;
+      const source = Object.assign(new EventTarget(), { close(): void {} });
+      setTimeout(() => {
+        if (!server.isOnline()) {
+          source.dispatchEvent(new Event('error'));
+          return;
+        }
+        const connection = server.serve(
+          source,
+          () => {},
+          () => {
+            post = undefined;
+            source.dispatchEvent(new Event('error'));
+          },
+        );
+        post = (text) => connection.send(text);
+        Object.assign(source, connection);
+        source.dispatchEvent(new Event('open'));
+      }, 0);
+      return source as unknown as EventSource;
+    },
+    fetch: (async (url: string, init: RequestInit) => {
+      assert.equal(url, '/frames');
+      if (!post) throw new Error('offline');
+      post(init.body as string);
+      return { ok: true, status: 200 };
+    }) as unknown as typeof fetch,
+  });
+}
+
+async function testFrameAdapter(connect: (server: FrameServer) => WireFrameAdapter): Promise<void> {
+  const start = (server: FrameServer, options?: WireSessionOptions) => {
+    const scope = createScope();
+    const n = hydratable('n', 0, { scope });
+    const live = hydratable('live', 0, { scope });
+    const failed: string[] = [];
+    const session = createWireSession(scope, connect(server), {
+      onSendError: (_error, { type }) => failed.push(type),
+      ...options,
+    });
+    return { n, live, session, failed };
+  };
+
+  // More writes than fit in the queue do not keep the session from coming back.
+  {
+    const server = createFrameServer();
+    const client = start(server);
+    await until(() => client.session.state === 'ready');
+    server.offline();
+    for (let i = 1; i <= 300; i++) client.n.set(i);
+    assert.equal(client.session.unansweredCount, 300);
+    assert.ok(client.failed.length > 0 && client.failed.every((type) => type === 'patch'));
+    for (let i = 0; i < 9; i++) client.session.ping();
+    server.live.set(7);
+    server.online();
+    await until(() => client.session.unansweredCount === 0 && client.live.get() === 7);
+    assert.equal(client.session.state, 'ready');
+    assert.equal(server.n.get(), 300);
+    const count = (wanted: string) => server.received.filter((type) => type === wanted).length;
+    assert.deepEqual([count('hello'), count('ping')], [2, 1], 'only the latest ones are kept');
+    server.live.set(8);
+    await until(() => client.live.get() === 8);
+    client.session.dispose();
+    server.dispose();
+  }
+
+  // A connection that looks open but does not work anymore is replaced.
+  {
+    const server = createFrameServer(5);
+    let timeouts = 0;
+    const client = start(server, {
+      heartbeatTimeoutMs: 40,
+      onHeartbeatTimeout: () => timeouts++,
+    });
+    await until(() => client.session.state === 'ready');
+    // It works, so it stays.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual([timeouts, server.opened], [0, 1]);
+    server.stall();
+    server.live.set(1);
+    client.n.set(2);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await until(() => client.live.get() === 1 && server.n.get() === 2);
+    assert.deepEqual([timeouts, server.opened], [1, 2]);
+    assert.equal(client.session.unansweredCount, 0);
+    assert.equal(server.authority.peers.size, 1);
+    client.session.dispose();
+    server.dispose();
+  }
+}
+
 export async function testBrowserSyncAdapters(): Promise<void> {
   testDefaultPeerIds();
   testReplayWindow();
@@ -498,4 +697,5 @@ export async function testBrowserSyncAdapters(): Promise<void> {
   await testBroadcast();
   await testNetworks();
   await testHardeningEdgeCases();
+  await Promise.all([testFrameAdapter(webSocketTo), testFrameAdapter(eventSourceTo)]);
 }

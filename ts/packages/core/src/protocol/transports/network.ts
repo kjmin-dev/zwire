@@ -345,9 +345,44 @@ export function createEventSourceAdapter(options: EventSourceOptions): SyncAdapt
 }
 
 interface OutboundFrame {
+  readonly type: WireFrame['type'];
   text: string;
   resolve(): void;
   reject(error: unknown): void;
+}
+
+/** Frames about the connection, of which only the latest one says anything. */
+const CONTROL: ReadonlySet<WireFrame['type']> = /* @__PURE__ */ new Set([
+  'hello',
+  'ping',
+  'pong',
+  'resume',
+]);
+
+/** Queues a frame to be sent in its turn. `inFlight` tells whether the first one already is. */
+function enqueueFrame(
+  queue: OutboundFrame[],
+  frame: WireFrame,
+  maxPending: number,
+  inFlight: boolean,
+): Promise<void> {
+  const { type } = frame;
+  if (CONTROL.has(type)) {
+    // They always fit in, as nothing works without a handshake.
+    for (let i = queue.length - 1; i >= (inFlight ? 1 : 0); i--) {
+      const old = queue[i]!;
+      if (old.type === type || (old.type === 'resume' && type === 'hello')) {
+        queue.splice(i, 1);
+        old.resolve();
+      }
+    }
+  } else if (queue.length >= maxPending) {
+    throw new RangeError('Frame adapter queue is full');
+  }
+  const text = encodeFrame(frame);
+  return new Promise<void>((resolve, reject) => {
+    queue.push({ type, text, resolve, reject });
+  });
 }
 
 /** WebSocket transport exchanging Wire Protocol v5 JSON envelope frames with reconnect backoff. */
@@ -507,16 +542,16 @@ export function createWebSocketFrameAdapter(options: WebSocketFrameOptions): Wir
     },
     send(frame) {
       if (!listener) throw new Error('WebSocket frame adapter is detached');
-      if (queue.length >= maxPending) throw new RangeError('WebSocket frame adapter queue is full');
-      const text = encodeFrame(frame);
       if (ready && socket && socket.readyState === 1 && queue.length === 0) {
-        socket.send(text);
+        socket.send(encodeFrame(frame));
         return undefined;
       }
-      return new Promise<void>((resolve, reject) => {
-        queue.push({ text, resolve, reject });
-        drain();
-      });
+      const sent = enqueueFrame(queue, frame, maxPending, false);
+      drain();
+      return sent;
+    },
+    reconnect() {
+      if (ready) reconnect();
     },
   };
 }
@@ -703,14 +738,12 @@ export function createEventSourceFrameAdapter(options: EventSourceFrameOptions):
     },
     send(frame) {
       if (!listener) throw new Error('EventSource frame adapter is detached');
-      if (queue.length >= maxPending) {
-        throw new RangeError('EventSource frame adapter queue is full');
-      }
-      const text = encodeFrame(frame);
-      return new Promise<void>((resolve, reject) => {
-        queue.push({ text, resolve, reject });
-        void drain();
-      });
+      const sent = enqueueFrame(queue, frame, maxPending, sending);
+      void drain();
+      return sent;
+    },
+    reconnect() {
+      if (ready) reconnect();
     },
   };
 }

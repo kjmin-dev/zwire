@@ -54,6 +54,21 @@ const peer = authority.connect(adapter);
 
 클라이언트는 일반 쓰기와 옵티미스틱 쓰기를 모두 권한 노드가 응답할 때까지 보관합니다. 재연결하면 먼저 최신 상태를 따라잡은 뒤 응답받지 못한 것을 다시 보내고, 권한 노드는 각각 한 번만 적용합니다. 그동안 클라이언트 자신의 일반 쓰기는 먼저 커밋된 다른 쓰기 위에 그대로 보입니다. 권한 노드가 거절하면 서버 값으로 돌아가고 `onRejected`가 호출됩니다.
 
+옵티미스틱 트랜잭션 하나로 키와 행을 함께 바꿀 수 있습니다. 같은 레이어로 둘을 편집하고 같은 변경을 보내세요:
+
+```ts
+import { createOptimisticLayer } from '@zwire/core/tx';
+
+const layer = createOptimisticLayer(scope);
+layer.update(balance, (value) => value - order.price);
+orders.upsert(order, layer);
+session.sendOptimistic(layer, [{ key: 'balance', value: balance.get() }], {
+  collections: { orders: [{ op: 'upsert', item: order }] },
+});
+```
+
+Rust에서는 `send_optimistic_with_collections`를 사용합니다. 전송되는 것은 값이므로, 두 클라이언트가 같은 잔액에서 동시에 차감하면 나중 것이 먼저 것을 덮어씁니다. 이런 변경은 `onTransaction`에서 `tx.accept(write)`로 현재 값을 기준으로 계산하세요. [ADR-003](/architecture/adr-003/)은 값 대신 의도를 보내는 방식을 제안합니다.
+
 단일 피어용 세션(`role: 'server'`)에서 직접 응답한다면 세 가지를 지키세요. `ReplayLog`와 수명을 함께하는 `sessionId`를 부여하고, 한 스코프의 여러 세션이 로그를 공유하지 않게 하고(세션마다 모든 커밋을 기록합니다), 알맞은 패치를 보내야 합니다. 패치 없는 `ack`는 중간에 같은 키의 더 최신 값이 도착하지 않았다면 `sendOptimistic`이 보낸 값을 그대로 확정합니다. 서버가 다른 값을 저장했거나 다른 피어가 같은 키를 동시에 쓸 수 있다면 결과 값을 `session.ack(txId, { patches })`로 함께 전달하세요. 직접 전송하고 `bindOptimistic(txId, layer)`(Rust: `bind_optimistic_layer`)로만 바인딩한 트랜잭션은 세션이 송신 내용을 모르므로 항상 `ack.patches` 또는 같은 `txId`의 시퀀스 브로드캐스트가 필요합니다. 자세한 규칙은 [Wire Protocol v5](/ko/protocol/specification/) 명세를 참고하세요.
 
 ## 무손실 64비트 정수 (`i64` / `u64`)

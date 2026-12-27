@@ -762,6 +762,13 @@ where
         true
     }
 
+    fn check_patch(
+        &self,
+        patch: &zwire_protocol::CollectionPatch,
+    ) -> Result<(), zwire_protocol::WireError> {
+        patch.check::<T, K>()
+    }
+
     fn apply_patch(
         &self,
         patch: &zwire_protocol::CollectionPatch,
@@ -834,8 +841,7 @@ where
                 .state
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            let total = state.index.indexed_len();
-            state.index.range(0, total).into_iter().cloned().collect()
+            state.index.iter_all().cloned().collect()
         };
         rows.into_iter().map(|r| (*r).to_wire()).collect()
     }

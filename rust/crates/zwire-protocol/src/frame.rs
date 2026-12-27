@@ -104,6 +104,11 @@ pub enum WireErrorCode {
 }
 
 impl WireErrorCode {
+    /// What an authority answers if a client sent a value that does not decode.
+    pub(crate) fn invalid_value() -> Self {
+        Self::Custom("INVALID_VALUE".to_owned())
+    }
+
     /// Returns the canonical wire string representation.
     #[inline]
     pub const fn as_str(&self) -> &str {
@@ -330,7 +335,7 @@ impl WireMessage {
     }
 }
 
-fn check_allowed_keys(
+pub(crate) fn check_allowed_keys(
     obj: &BTreeMap<String, WireValue>,
     allowed: &[&str],
 ) -> Result<(), WireError> {
@@ -344,7 +349,7 @@ fn check_allowed_keys(
     Ok(())
 }
 
-fn req_non_empty_str(
+pub(crate) fn req_non_empty_str(
     obj: &BTreeMap<String, WireValue>,
     field: &'static str,
 ) -> Result<String, WireError> {
@@ -374,7 +379,7 @@ fn opt_non_empty_str(
     Ok(Some(s.to_owned()))
 }
 
-fn opt_str(
+pub(crate) fn opt_str(
     obj: &BTreeMap<String, WireValue>,
     field: &'static str,
 ) -> Result<Option<String>, WireError> {
@@ -387,7 +392,7 @@ fn opt_str(
     Ok(Some(s.to_owned()))
 }
 
-fn opt_bool(
+pub(crate) fn opt_bool(
     obj: &BTreeMap<String, WireValue>,
     field: &'static str,
 ) -> Result<Option<bool>, WireError> {
@@ -399,12 +404,15 @@ fn opt_bool(
         .ok_or(WireError::TypeMismatch { expected: "bool" })
 }
 
-fn req_u64(obj: &BTreeMap<String, WireValue>, field: &'static str) -> Result<u64, WireError> {
+pub(crate) fn req_u64(
+    obj: &BTreeMap<String, WireValue>,
+    field: &'static str,
+) -> Result<u64, WireError> {
     let val = obj.get(field).ok_or(WireError::MissingField(field))?;
     u64::from_wire(val)
 }
 
-fn opt_u64(
+pub(crate) fn opt_u64(
     obj: &BTreeMap<String, WireValue>,
     field: &'static str,
 ) -> Result<Option<u64>, WireError> {

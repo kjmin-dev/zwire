@@ -26,6 +26,24 @@ struct NewerMark {
     value: Option<WireValue>,
 }
 
+/// A change of a row that is newer than a transaction.
+struct RowMark {
+    mark: NewerMark,
+    /// The change, if a `clear` of the transaction has to spare the row.
+    patch: Option<CollectionPatch>,
+}
+
+/// Rows of one collection that a transaction changes, and what reached them since it was sent.
+#[derive(Default)]
+struct SentRows {
+    /// The transaction clears the collection, which concerns all rows.
+    clears: bool,
+    ids: BTreeSet<String>,
+    /// The collection was cleared or replaced.
+    whole: Option<NewerMark>,
+    newer: BTreeMap<String, RowMark>,
+}
+
 #[derive(Default)]
 struct NewerValues {
     whole: Option<NewerMark>,
@@ -38,16 +56,52 @@ struct InFlight<S: ?Sized> {
     settlement: Option<Box<S>>,
     keys: BTreeSet<String>,
     newer: BTreeMap<String, NewerValues>,
+    rows: BTreeMap<String, SentRows>,
     /// Settled at this LSN, whose own frame may still arrive.
     settled_at: Option<u64>,
     /// Settled by its broadcast. The answer, which may be lost, only completes it.
     broadcast: bool,
 }
 
+/// A change of a row to write.
+pub(crate) struct RowWrite<'a> {
+    patch: Cow<'a, CollectionPatch>,
+    /// Id of the row in canonical JSON, if it matters to anything in flight.
+    id: Option<String>,
+    /// Whether this only puts back what has outlived a `clear`. It stays as new as it is.
+    is_back: bool,
+}
+
+impl core::ops::Deref for RowWrite<'_> {
+    type Target = CollectionPatch;
+    fn deref(&self) -> &CollectionPatch {
+        &self.patch
+    }
+}
+
+impl RowWrite<'_> {
+    fn owned(row: &Row) -> Self {
+        Self {
+            patch: Cow::Owned(row.patch.clone()),
+            id: row.id.clone(),
+            is_back: false,
+        }
+    }
+
+    /// Puts an unanswered change back, which has been accounted for when it was made.
+    const fn kept(patch: CollectionPatch) -> Self {
+        Self {
+            patch: Cow::Owned(patch),
+            id: None,
+            is_back: false,
+        }
+    }
+}
+
 /// What to write for one inbound `patch`, `ack`, or `nack`.
 pub(crate) struct Delivery<'a, S: ?Sized> {
     pub(crate) patches: Vec<Cow<'a, StatePatch>>,
-    pub(crate) collections: Vec<Cow<'a, CollectionPatch>>,
+    pub(crate) collections: Vec<RowWrite<'a>>,
     pub(crate) settlement: Option<Box<S>>,
     /// Plain writes that are settled by it, and whether they were refused.
     pub(crate) plain: Option<(Arc<Sent>, bool)>,
@@ -61,6 +115,29 @@ impl<S: ?Sized> Delivery<'_, S> {
     pub(crate) const fn is_empty(&self) -> bool {
         self.patches.is_empty() && self.collections.is_empty()
     }
+
+    fn rows(&self) -> impl Iterator<Item = RowChange<'_>> {
+        self.collections.iter().map(|row| RowChange {
+            patch: &row.patch,
+            id: row.id.as_ref(),
+            is_back: row.is_back,
+        })
+    }
+}
+
+/// A change of a row that was written, see [`RowWrite`].
+struct RowChange<'a> {
+    patch: &'a CollectionPatch,
+    id: Option<&'a String>,
+    is_back: bool,
+}
+
+fn rows_of(sent: &Sent) -> impl Iterator<Item = RowChange<'_>> {
+    sent.rows.iter().map(|row| RowChange {
+        patch: &row.patch,
+        id: row.id.as_ref(),
+        is_back: false,
+    })
 }
 
 /// How a sequenced `patch` relates to the stream.
@@ -221,29 +298,74 @@ fn under_newer<'a>(
 /// Leaves out inbound changes of rows that unanswered plain writes changed.
 fn rows_under<'a>(
     held: &Outbox,
-    rows: impl IntoIterator<Item = (&'a CollectionPatch, Option<&'a String>)>,
-) -> Vec<Cow<'a, CollectionPatch>> {
+    rows: impl IntoIterator<Item = RowWrite<'a>>,
+) -> Vec<RowWrite<'a>> {
     let mut out = Vec::new();
-    for (patch, id) in rows {
-        if held.hides_row(&patch.collection, id) {
+    for row in rows {
+        if held.hides_row(&row.collection, row.id.as_ref()) {
             continue;
         }
-        out.push(Cow::Borrowed(patch));
-        if patch.op == CollectionPatchOp::Clear {
-            let kept = held.held_rows(&patch.collection);
-            out.extend(kept.into_iter().map(Cow::Owned));
+        let clears = (row.op == CollectionPatchOp::Clear).then(|| row.collection.clone());
+        out.push(row);
+        if let Some(name) = clears {
+            let kept = held.held_rows(&name);
+            out.extend(kept.into_iter().map(RowWrite::kept));
         }
     }
     out
 }
 
-/// Pairs inbound row changes with their ids, which are only known if some rows are held.
+/// Leaves out changes of rows that `sent` has something newer for according to `is_newer`.
+fn rows_under_newer<'a>(
+    sent: Option<&BTreeMap<String, SentRows>>,
+    rows: impl IntoIterator<Item = RowWrite<'a>>,
+    is_newer: impl Fn(&NewerMark) -> bool,
+) -> Vec<RowWrite<'a>> {
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(marks) = sent.and_then(|sent| sent.get(&row.collection)) else {
+            out.push(row);
+            continue;
+        };
+        if marks.whole.as_ref().is_some_and(&is_newer) {
+            continue;
+        }
+        if row.op != CollectionPatchOp::Clear {
+            let own = row.id.as_ref().and_then(|id| marks.newer.get(id));
+            if !own.is_some_and(|own| is_newer(&own.mark)) {
+                out.push(row);
+            }
+            continue;
+        }
+        out.push(row);
+        // Rows that were written since outlive it.
+        for (id, RowMark { mark, patch }) in &marks.newer {
+            if let Some(patch) = patch
+                && patch.op == CollectionPatchOp::Upsert
+                && is_newer(mark)
+            {
+                out.push(RowWrite {
+                    patch: Cow::Owned(patch.clone()),
+                    id: Some(id.clone()),
+                    is_back: true,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Pairs inbound row changes with their ids, which are only known if they matter.
 fn with_ids<'a>(
     rows: &'a [CollectionPatch],
     ids: &'a [Option<String>],
-) -> impl Iterator<Item = (&'a CollectionPatch, Option<&'a String>)> {
-    let ids = ids.iter().map(Option::as_ref);
-    rows.iter().zip(ids.chain(core::iter::repeat(None)))
+) -> impl Iterator<Item = RowWrite<'a>> {
+    let ids = ids.iter().cloned().chain(core::iter::repeat(None));
+    rows.iter().zip(ids).map(|(patch, id)| RowWrite {
+        patch: Cow::Borrowed(patch),
+        id,
+        is_back: false,
+    })
 }
 
 impl<S: ?Sized> SessionState<S> {
@@ -350,13 +472,17 @@ impl<S: ?Sized> SessionState<S> {
         if moved || (resumed.is_some() && seq < self.hello_seq) {
             self.forget_log();
             self.last_applied_seq = 0;
-            self.awaiting_snapshot = resumed == Some(false);
-            if self.awaiting_snapshot {
-                self.state = WireSessionState::Resuming;
-            } else if self.hello_seq > 0 && (seq > 0 || resumed.is_none()) {
+            self.awaiting_snapshot = false;
+            let is_answered = resumed == Some(false);
+            if !is_answered && self.hello_seq > 0 && (seq > 0 || resumed.is_none()) {
                 // This peer ignores log identity, so its whole log is the most it can be asked for.
                 return Some(self.begin_resume(Some(0)));
             }
+        }
+        if resumed == Some(false) {
+            // Should the snapshot get lost, there is still nothing to resume from.
+            self.awaiting_snapshot = true;
+            self.state = WireSessionState::Resuming;
         }
         if resumed.is_none() && self.last_applied_seq == 0 {
             self.last_applied_seq = seq;
@@ -395,8 +521,8 @@ impl<S: ?Sized> SessionState<S> {
     }
 
     /// Whether the ids of inbound rows matter.
-    pub(crate) fn holds_rows(&self) -> bool {
-        self.outbox.holds_rows()
+    pub(crate) fn needs_row_ids(&self) -> bool {
+        self.outbox.holds_rows() || self.in_flight.values().any(|tx| !tx.rows.is_empty())
     }
 
     pub(crate) fn unanswered_count(&self) -> usize {
@@ -496,16 +622,29 @@ impl<S: ?Sized> SessionState<S> {
         self.outbox.held_rows(collection)
     }
 
-    /// Records an applied snapshot of `keys` at `seq`.
+    /// Records an applied snapshot of `keys` and `collections` at `seq`.
     pub(crate) fn commit_snapshot<'k>(
         &mut self,
         seq: u64,
         keys: impl IntoIterator<Item = &'k String>,
+        collections: impl IntoIterator<Item = &'k String>,
     ) {
         self.continue_from(seq);
+        if self.in_flight.is_empty() {
+            return;
+        }
         for key in keys {
             let gone = StatePatch::delete(key, PatchOrigin::Remote, "");
             self.supersede([&gone], seq, false, None);
+        }
+        for name in collections {
+            let gone = CollectionPatch::clear(name, PatchOrigin::Remote, "");
+            let gone = RowChange {
+                patch: &gone,
+                id: None,
+                is_back: false,
+            };
+            self.supersede_rows([gone], seq, false, None);
         }
     }
 
@@ -604,6 +743,7 @@ impl<S: ?Sized> SessionState<S> {
         remember(&mut self.sent_tx_ids, tx_id);
         let seq = self.last_applied_seq;
         self.supersede(&sent.patches, seq, true, None);
+        self.supersede_rows(rows_of(&sent), seq, true, None);
         if answerable && self.retries() {
             self.outbox.push(tx_id, sent, true);
         }
@@ -616,18 +756,24 @@ impl<S: ?Sized> SessionState<S> {
         }
     }
 
-    /// Registers an in-flight transaction. `patches` is empty if the caller sent it elsewhere.
+    /// Registers an in-flight transaction. `sent` is `None` if the caller sent it elsewhere.
     pub(crate) fn track(
         &mut self,
         tx_id: String,
-        patches: Vec<StatePatch>,
+        sent: Option<Sent>,
         settlement: Box<S>,
     ) -> Option<impl Sized + use<S>> {
-        let keys = patches.iter().map(|p| p.key.clone()).collect();
-        if !patches.is_empty() {
+        let mut keys = BTreeSet::new();
+        let mut rows: BTreeMap<String, SentRows> = BTreeMap::new();
+        if let Some(sent) = sent {
+            keys.extend(sent.patches.iter().map(|p| p.key.clone()));
+            for Row { id, patch } in &sent.rows {
+                let own = rows.entry(patch.collection.clone()).or_default();
+                own.clears |= patch.op == CollectionPatchOp::Clear;
+                own.ids.extend(id.clone());
+            }
             remember(&mut self.sent_tx_ids, &tx_id);
-            let rows = Vec::new();
-            self.outbox.push(&tx_id, Sent { patches, rows }, false);
+            self.outbox.push(&tx_id, sent, false);
         }
         self.next_order += 1;
         self.in_flight.insert(
@@ -637,6 +783,7 @@ impl<S: ?Sized> SessionState<S> {
                 settlement: Some(settlement),
                 keys,
                 newer: BTreeMap::new(),
+                rows,
                 settled_at: None,
                 broadcast: false,
             },
@@ -701,6 +848,60 @@ impl<S: ?Sized> SessionState<S> {
         }
     }
 
+    /// Same as [`Self::supersede`] for rows.
+    fn supersede_rows<'p>(
+        &mut self,
+        rows: impl IntoIterator<Item = RowChange<'p>>,
+        seq: u64,
+        local: bool,
+        by: Option<u64>,
+    ) {
+        if self.in_flight.values().all(|tx| tx.rows.is_empty()) {
+            return;
+        }
+        let rows: Vec<_> = rows.into_iter().collect();
+        let back: BTreeSet<_> = rows
+            .iter()
+            .filter(|row| row.is_back)
+            .filter_map(|row| Some((&*row.patch.collection, row.id?)))
+            .collect();
+        for RowChange { patch, id, is_back } in &rows {
+            let name = &*patch.collection;
+            for tx in self.in_flight.values_mut() {
+                if Some(tx.order) == by || *is_back {
+                    continue;
+                }
+                let Some(sent) = tx.rows.get_mut(name) else {
+                    continue;
+                };
+                let sent_later = by.is_some_and(|order| tx.order > order);
+                let mark = |old: Option<&NewerMark>| NewerMark {
+                    seq,
+                    local,
+                    early: sent_later && old.is_none_or(|old| old.early),
+                    value: None,
+                };
+                if patch.op == CollectionPatchOp::Clear {
+                    sent.newer.retain(|id, old| {
+                        if back.contains(&(name, id)) {
+                            return true;
+                        }
+                        old.mark = mark(Some(&old.mark));
+                        old.patch = None;
+                        sent_later
+                    });
+                    sent.whole = Some(mark(sent.whole.as_ref()));
+                } else if let Some(id) = id.filter(|id| sent.clears || sent.ids.contains(*id)) {
+                    let new = RowMark {
+                        mark: mark(sent.newer.get(id).map(|old| &old.mark)),
+                        patch: sent.clears.then(|| (*patch).clone()),
+                    };
+                    sent.newer.insert(id.clone(), new);
+                }
+            }
+        }
+    }
+
     /// Plans an inbound `patch`. A sequenced broadcast of an in-flight transaction is its commit,
     /// not an echo, and settles it.
     pub(crate) fn plan_patch<'a>(
@@ -756,7 +957,11 @@ impl<S: ?Sized> SessionState<S> {
             ),
             collections: rows_under(
                 &self.outbox,
-                with_ids(collections, ids).filter(|(c, _)| accepted.contains(&*c.tx_id)),
+                rows_under_newer(
+                    entry.as_ref().map(|tx| &tx.rows),
+                    with_ids(collections, ids).filter(|row| accepted.contains(&*row.tx_id)),
+                    |mark| mark.local,
+                ),
             ),
             settlement: entry.as_mut().and_then(|tx| tx.settlement.take()),
             plain: plain.map(|released| (released.sent, false)),
@@ -783,6 +988,7 @@ impl<S: ?Sized> SessionState<S> {
         }
         let at = seq.unwrap_or(self.last_applied_seq);
         self.supersede(plan.patches.iter().map(|p| &**p), at, false, plan.order);
+        self.supersede_rows(plan.rows(), at, false, plan.order);
         if let Some(seq) = seq {
             self.advance(seq);
         }
@@ -860,15 +1066,23 @@ impl<S: ?Sized> SessionState<S> {
             .iter()
             .filter(|p| accepted.contains(&*p.tx_id))
             .map(Cow::Borrowed);
-        let rows = with_ids(collections, ids).filter(|(c, _)| accepted.contains(&*c.tx_id));
+        let rows = with_ids(collections, ids).filter(|row| accepted.contains(&*row.tx_id));
         let mut entry = self.in_flight.get_mut(tx_id);
         let newer = entry.as_ref().map(|tx| &tx.newer);
+        let sent_rows = entry.as_ref().map(|tx| &tx.rows);
         let is_local = |mark: &NewerMark| mark.local;
         let held = Some(&self.outbox);
         let unnamed = |sent: &&StatePatch| {
             !patches
                 .iter()
                 .any(|p| p.key == sent.key && p.op != PatchOp::Fields)
+        };
+        let unnamed_row = |sent: &&Row| {
+            !with_ids(collections, ids).any(|row| {
+                row.collection == sent.patch.collection
+                    && (row.op == CollectionPatchOp::Clear
+                        || (sent.id.is_some() && row.id == sent.id))
+            })
         };
         let mut out = Vec::new();
         let mut out_rows = Vec::new();
@@ -878,13 +1092,13 @@ impl<S: ?Sized> SessionState<S> {
                 let undone = payload.map(|p| Cow::Owned(self.outbox.under_held(&p)));
                 out = under_newer(None, undone, unsent, None, is_local);
                 let mut names = BTreeSet::new();
-                for (row, _) in rows {
-                    names.insert(&*row.collection);
-                    out_rows.push(Cow::Borrowed(row));
+                for row in rows {
+                    names.insert(row.collection.clone());
+                    out_rows.push(row);
                 }
                 for name in names {
-                    let kept = self.outbox.held_rows(name);
-                    out_rows.extend(kept.into_iter().map(Cow::Owned));
+                    let kept = self.outbox.held_rows(&name);
+                    out_rows.extend(kept.into_iter().map(RowWrite::kept));
                 }
             }
             released => {
@@ -896,10 +1110,15 @@ impl<S: ?Sized> SessionState<S> {
                     && confirms
                 {
                     if !plain {
-                        let as_sent = sent.patches.iter().filter(unnamed).cloned();
-                        out = under_newer(newer, as_sent.map(Cow::Owned), unsent, held, |mark| {
+                        let outlives = |mark: &NewerMark| {
                             mark.local || seq.map_or(!mark.early, |s| mark.seq >= s)
-                        });
+                        };
+                        let as_sent = sent.patches.iter().filter(unnamed).cloned();
+                        let as_sent = as_sent.map(Cow::Owned);
+                        out = under_newer(newer, as_sent, unsent, held, outlives);
+                        let as_sent = sent.rows.iter().filter(unnamed_row).map(RowWrite::owned);
+                        let as_sent = rows_under_newer(sent_rows, as_sent, outlives);
+                        out_rows = rows_under(&self.outbox, as_sent);
                     } else if *overtaken || self.outbox.is_shared {
                         // A later write was committed first, and this one has replaced it.
                         if *overtaken {
@@ -909,14 +1128,12 @@ impl<S: ?Sized> SessionState<S> {
                         }
                         // Rows are sent as they were written, so inbound ones that another thread
                         // wrote before that can be in their place.
-                        for Row { id, patch } in &sent.rows {
-                            let kept = rows_under(&self.outbox, [(patch, id.as_ref())]);
-                            let kept = kept.into_iter().map(|row| Cow::Owned(row.into_owned()));
-                            out_rows.extend(kept);
-                        }
+                        let as_sent = sent.rows.iter().map(RowWrite::owned);
+                        out_rows = rows_under(&self.outbox, as_sent);
                     }
                 }
                 out.extend(under_newer(newer, payload, unsent, held, is_local));
+                let rows = rows_under_newer(sent_rows, rows, is_local);
                 out_rows.extend(rows_under(&self.outbox, rows));
             }
         }
@@ -943,9 +1160,11 @@ impl<S: ?Sized> SessionState<S> {
     pub(crate) fn commit_answer(&mut self, tx_id: &str, seq: Option<u64>, plan: &Delivery<'_, S>) {
         let at = seq.unwrap_or(self.last_applied_seq);
         self.supersede(plan.patches.iter().map(|p| &**p), at, false, plan.order);
+        self.supersede_rows(plan.rows(), at, false, plan.order);
         if let Some((sent, false)) = &plan.plain {
             // Transactions committed after these writes replace them now, and older ones do not.
             self.supersede(&sent.patches, at, false, None);
+            self.supersede_rows(rows_of(sent), at, false, None);
         }
         match seq {
             Some(s) if self.awaiting_snapshot || s > self.last_applied_seq => {
@@ -1076,6 +1295,11 @@ mod tests {
 
     use super::*;
 
+    fn only(patches: Vec<StatePatch>) -> Sent {
+        let rows = Vec::new();
+        Sent { patches, rows }
+    }
+
     #[test]
     fn answers_release_their_transactions_without_a_broadcast() {
         let none = BTreeMap::new();
@@ -1083,7 +1307,7 @@ mod tests {
         for seq in 1..=50 {
             let tx_id = format!("cli:{seq}");
             let sent = StatePatch::set("x", WireValue::Int(1), PatchOrigin::Local, &*tx_id);
-            drop(state.track(tx_id.clone(), vec![sent], Box::new(())));
+            drop(state.track(tx_id.clone(), Some(only(vec![sent])), Box::new(())));
             let plan = state.plan_answer(true, &tx_id, Some(seq), &[], &[], &[], &none);
             state.commit_answer(&tx_id, Some(seq), &plan);
             assert_eq!(state.last_applied_seq, seq);
@@ -1094,7 +1318,7 @@ mod tests {
         }
 
         let sent = StatePatch::set("x", WireValue::Int(1), PatchOrigin::Local, "cli:51");
-        drop(state.track("cli:51".to_owned(), vec![sent], Box::new(())));
+        drop(state.track("cli:51".to_owned(), Some(only(vec![sent])), Box::new(())));
         state.abandon("cli:51");
         assert!(!state.in_flight.contains_key("cli:51"));
         assert!(!contains(&state.sent_tx_ids, "cli:51"));
@@ -1105,7 +1329,7 @@ mod tests {
         let none = BTreeMap::new();
         let mut state = SessionState::<()>::new(0, None, false);
         let open = StatePatch::set("y", WireValue::Int(1), PatchOrigin::Local, "open");
-        drop(state.track("open".to_owned(), vec![open], Box::new(())));
+        drop(state.track("open".to_owned(), Some(only(vec![open])), Box::new(())));
         for seq in 1..=200 {
             let tx_id = format!("cli:{seq}");
             let sent = [StatePatch::set(
@@ -1114,7 +1338,7 @@ mod tests {
                 PatchOrigin::Local,
                 &*tx_id,
             )];
-            drop(state.track(tx_id.clone(), sent.to_vec(), Box::new(())));
+            drop(state.track(tx_id.clone(), Some(only(sent.to_vec())), Box::new(())));
             let plan = state.plan_patch(&tx_id, Some(seq), &sent, &[], &[], &none);
             assert!(plan.settlement.is_some());
             state.commit_patch(&tx_id, Some(seq), &plan);
@@ -1138,7 +1362,7 @@ mod tests {
         for seq in 1..=count {
             let tx_id = format!("cli:{seq}");
             let sent = [x_patch(&tx_id)];
-            drop(state.track(tx_id.clone(), sent.to_vec(), Box::new(())));
+            drop(state.track(tx_id.clone(), Some(only(sent.to_vec())), Box::new(())));
             let plan = state.plan_patch(&tx_id, Some(seq), &sent, &[], &[], &none);
             state.commit_patch(&tx_id, Some(seq), &plan);
         }

@@ -956,6 +956,23 @@ where
         self.by_id.values().map(|&slot| &self.entry(slot).value)
     }
 
+    /// Iterates over every stored item: the indexed ones in sorted order, then those that the
+    /// filter leaves out in key order.
+    pub fn iter_all(&self) -> impl Iterator<Item = &T> {
+        let hidden = self.by_id.len() - self.indexed_len;
+        let mut indexed = Vec::new();
+        if hidden > 0 {
+            indexed.resize(self.entries.len(), false);
+            for &item in self.blocks.iter().flatten() {
+                indexed[Sk::slot(item) as usize] = true;
+            }
+        }
+        let others = self.by_id.values();
+        let others = others.filter(move |&&slot| !indexed[slot as usize]);
+        let others = others.take(hidden).map(|&slot| &self.entry(slot).value);
+        self.iter_sorted().chain(others)
+    }
+
     /// Number of leaf blocks in the index.
     pub const fn block_count(&self) -> usize {
         self.blocks.len()

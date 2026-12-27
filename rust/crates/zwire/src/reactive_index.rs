@@ -79,6 +79,13 @@ impl<T: Clone + 'static, K: Ord + Clone + 'static> Index<T, K> {
         values.into_iter().map(|v| (*v).clone()).collect()
     }
 
+    /// Every row, also those that the filter leaves out.
+    #[cfg(feature = "protocol")]
+    pub(super) fn all(&self) -> Vec<Rc<T>> {
+        let data = self.data.borrow();
+        data.iter_all().map(|r| Rc::clone(&r.item)).collect()
+    }
+
     /// Block-chunked detached scan returning top `k` items matching `filter` plus the K-th
     /// `(rank, id)` boundary. Releases the `RefCell` borrow before invoking `filter`.
     pub(super) fn filtered_snapshot(

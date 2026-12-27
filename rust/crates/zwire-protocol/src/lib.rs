@@ -9,6 +9,7 @@ extern crate alloc;
 
 mod authority;
 mod authority_state;
+mod checkpoint;
 mod collection;
 #[cfg(feature = "derive")]
 mod derive;
@@ -33,6 +34,7 @@ pub use authority::{
     WireAuthority, WireAuthorityOptions, WirePeer, WireTransaction, create_wire_authority,
 };
 pub use authority_state::SharedFrame;
+pub use checkpoint::{WireCheckpoint, WireDecision};
 #[cfg(feature = "sync")]
 pub use collection::SyncCollectionBridgeTarget;
 pub use collection::{

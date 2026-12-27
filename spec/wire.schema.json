@@ -4,6 +4,66 @@
   "title": "zwire Open Wire Protocol Schema",
   "description": "JSON Schema definitions for zwire HydratedState snapshots, StatePatch sync batches, and cross-language conformance vectors.",
   "$defs": {
+    "WireDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["txId"],
+      "properties": {
+        "txId": { "type": "string", "minLength": 1 },
+        "seq": { "$ref": "#/$defs/WireSeq" },
+        "code": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string" },
+        "retryable": { "type": "boolean" }
+      },
+      "if": { "required": ["code"] },
+      "then": { "properties": { "seq": false } },
+      "else": { "properties": { "reason": false, "retryable": false } }
+    },
+    "WireCheckpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "logId", "seq", "state", "deleted", "collections", "decisions"],
+      "properties": {
+        "v": { "const": 5 },
+        "logId": { "type": "string", "minLength": 1 },
+        "seq": { "$ref": "#/$defs/WireSeq" },
+        "state": { "$ref": "#/$defs/HydratedState" },
+        "deleted": { "type": "array", "items": { "type": "string" } },
+        "collections": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "$ref": "#/$defs/WireValue" } }
+        },
+        "decisions": { "type": "array", "items": { "$ref": "#/$defs/WireDecision" } }
+      }
+    },
+    "ConformanceRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "v"],
+      "properties": { "id": { "type": "integer" }, "v": { "type": "integer" } }
+    },
+    "ConformanceRowChange": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "item"],
+          "properties": { "op": { "const": "upsert" }, "item": { "$ref": "#/$defs/ConformanceRow" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "id"],
+          "properties": { "op": { "const": "delete" }, "id": { "type": "integer" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op"],
+          "properties": { "op": { "const": "clear" } }
+        }
+      ]
+    },
     "WireValue": {
       "description": "Any valid RFC-8259 JSON value. Signed/unsigned 64-bit integers outside ±(2^53 - 1) are encoded as base-10 decimal strings.",
       "type": ["null", "boolean", "number", "string", "array", "object"]
@@ -366,6 +426,8 @@
         "invalidWireFrames",
         "wireSessionCases",
         "wireAuthorityCases",
+        "checkpoints",
+        "invalidCheckpoints",
         "errorRecoveryDiamond",
         "differentialFuzz"
       ],
@@ -607,6 +669,7 @@
               "name": { "type": "string" },
               "role": { "enum": ["client", "server"] },
               "initial": { "$ref": "#/$defs/HydratedState" },
+              "rows": { "type": "array", "items": { "$ref": "#/$defs/ConformanceRow" } },
               "sessionId": { "type": "string", "minLength": 1 },
               "capabilities": { "type": "array", "items": { "type": "string", "minLength": 1 } },
               "fieldDeltas": { "type": "boolean" },
@@ -635,9 +698,11 @@
                             "type": "object", "required": ["key", "value"], "additionalProperties": false,
                             "properties": { "key": { "type": "string" }, "value": { "$ref": "#/$defs/WireValue" } }
                           }
-                        }
+                        },
+                        "rows": { "type": "array", "items": { "$ref": "#/$defs/ConformanceRowChange" } }
                       }
                     },
+                    "writeRows": { "type": "array", "items": { "$ref": "#/$defs/ConformanceRowChange" } },
                     "unsent": {
                       "type": "object", "required": ["key", "value", "deliver"], "additionalProperties": false,
                       "properties": {
@@ -652,6 +717,8 @@
                       "properties": {
                         "state": { "$ref": "#/$defs/HydratedState" },
                         "committed": { "$ref": "#/$defs/HydratedState" },
+                        "rows": { "type": "array", "items": { "$ref": "#/$defs/ConformanceRow" } },
+                        "committedRows": { "type": "array", "items": { "$ref": "#/$defs/ConformanceRow" } },
                         "seq": { "type": "integer", "minimum": 0 },
                         "status": { "enum": ["ready", "resuming"] },
                         "sent": { "type": "array", "items": { "$ref": "#/$defs/WireFrame" } }
@@ -673,6 +740,10 @@
               "name": { "type": "string" },
               "initial": { "$ref": "#/$defs/HydratedState" },
               "replaySize": { "type": "integer", "minimum": 1 },
+              "logId": { "type": "string", "minLength": 1 },
+              "restore": { "$ref": "#/$defs/WireCheckpoint" },
+              "rows": { "type": "array", "items": { "$ref": "#/$defs/ConformanceRow" } },
+              "integers": { "type": "array", "items": { "type": "string" } },
               "reject": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
               "commit": { "type": "object", "additionalProperties": { "$ref": "#/$defs/HydratedState" } },
               "steps": {
@@ -695,6 +766,7 @@
                       }
                     },
                     "disconnect": { "type": "string" },
+                    "checkpoint": { "$ref": "#/$defs/WireCheckpoint" },
                     "deliver": {
                       "type": "object", "required": ["peer", "frame"], "additionalProperties": false,
                       "properties": { "peer": { "type": "string" }, "frame": { "$ref": "#/$defs/WireFrame" } }
@@ -704,6 +776,7 @@
                       "properties": {
                         "seq": { "type": "integer", "minimum": 0 },
                         "state": { "$ref": "#/$defs/HydratedState" },
+                        "rows": { "type": "array", "items": { "$ref": "#/$defs/ConformanceRow" } },
                         "sent": {
                           "type": "object",
                           "additionalProperties": { "type": "array", "items": { "$ref": "#/$defs/WireFrame" } }
@@ -716,6 +789,8 @@
             }
           }
         },
+        "checkpoints": { "type": "array", "items": { "type": "string" } },
+        "invalidCheckpoints": { "type": "array", "items": { "type": "string" } },
         "errorRecoveryDiamond": {
           "type": "object",
           "additionalProperties": false,

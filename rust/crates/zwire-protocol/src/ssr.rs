@@ -3,6 +3,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::RefCell;
 
@@ -144,6 +145,16 @@ impl WireRegistry {
 
     pub(crate) fn is_tombstone(&self, key: &str) -> bool {
         self.tombstones.borrow().contains_key(key)
+    }
+
+    /// Hydrated values of keys that nobody has registered yet.
+    pub(crate) fn all_pending(&self) -> HydratedState {
+        self.pending_wire.borrow().clone()
+    }
+
+    /// Keys that are deleted.
+    pub(crate) fn deleted(&self) -> Vec<String> {
+        self.tombstones.borrow().keys().cloned().collect()
     }
 
     pub(crate) fn get_pending(&self, key: &str) -> Option<WireValue> {

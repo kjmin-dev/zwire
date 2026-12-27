@@ -20,16 +20,17 @@ use zwire_core::internal::{
 use zwire_core::{CleanupFn, ErrorSource, HookGuard, NodeId, Scope, WeakScope};
 
 use crate::authority_state::{
-    AuthorityLog, Decision, FrameRef, Link, Outcome, SentTx, SharedFrame, answer_frame, has_taken,
-    rows_now, same_rows, sent_tx, value_patch, view_of,
+    AuthorityLog, Decision, FrameRef, Link, Outcome, SentTx, SharedFrame, answer_frame,
+    find_invalid, has_taken, rows_now, same_rows, sent_tx, value_patch, view_of,
 };
+use crate::checkpoint::WireCheckpoint;
 use crate::collection::{
     CollectionBridgeTarget, CollectionPatch, CollectionWireDelta, local_patches,
 };
 use crate::frame::{WireCapability, WireErrorCode, WireFrame, negotiate_capabilities};
 use crate::session::{WireFrameAdapter, random_name};
 use crate::session_state::{HeldPanic, is_foreign_log, log_name};
-use crate::ssr::{WireRegistry, dehydrate, delete_keyed};
+use crate::ssr::{WireRegistry, dehydrate, delete_keyed, hydrate};
 use crate::sync_bridge::{
     PendingLocalPatch, StatePatch, apply_remote_state_patch, diff_object_into_pending,
     latest_committed, materialize_pending_patches,
@@ -43,7 +44,8 @@ type OnTransaction = Rc<dyn Fn(WireTransaction)>;
 /// Configuration of a [`WireAuthority`].
 pub struct WireAuthorityOptions {
     log_id: Option<String>,
-    initial_seq: u64,
+    initial_seq: Option<u64>,
+    restore: Option<WireCheckpoint>,
     replay_size: usize,
     history_size: usize,
     peer_id: Option<String>,
@@ -60,7 +62,8 @@ impl Default for WireAuthorityOptions {
     fn default() -> Self {
         Self {
             log_id: None,
-            initial_seq: 0,
+            initial_seq: None,
+            restore: None,
             replay_size: 1024,
             history_size: 8192,
             peer_id: None,
@@ -111,7 +114,18 @@ impl WireAuthorityOptions {
 
     /// Head LSN of the log that is continued.
     pub const fn initial_seq(mut self, seq: u64) -> Self {
-        self.initial_seq = seq;
+        self.initial_seq = Some(seq);
+        self
+    }
+
+    /// Takes over the state, the rows, and the decisions of an earlier authority.
+    ///
+    /// This one starts a new log, so clients get a snapshot. To continue the earlier log, pass its
+    /// `log_id` to [`Self::log_id`]. That requires that not a single commit was made after the
+    /// checkpoint. Values that do not decode are reported to the scope and left out, and so are all
+    /// rows of a collection with a row that does not decode.
+    pub fn restore(mut self, checkpoint: WireCheckpoint) -> Self {
+        self.restore = Some(checkpoint);
         self
     }
 
@@ -228,6 +242,8 @@ struct Inner {
     peer_id: String,
     capabilities: Vec<WireCapability>,
     collections: BTreeMap<String, Rc<dyn CollectionBridgeTarget>>,
+    /// Bound collections that are not shared.
+    hidden: BTreeMap<String, Rc<dyn CollectionBridgeTarget>>,
     filter: Option<Filter>,
     field_deltas: bool,
     heartbeat_ms: Option<u64>,
@@ -427,15 +443,16 @@ impl Inner {
         reason: Option<String>,
         retryable: Option<bool>,
     ) {
-        self.decide(
-            &peer,
-            &sent,
-            Decision::Refused {
-                code,
-                reason,
-                retryable,
-            },
-        );
+        let decision = Decision::Refused {
+            code,
+            reason,
+            retryable,
+        };
+        self.refuse_with(peer, sent, decision);
+    }
+
+    fn refuse_with(&self, peer: Rc<Peer>, sent: Arc<SentTx>, decision: Decision) {
+        self.decide(&peer, &sent, decision);
         self.emit(None, Some((peer, sent, Outcome::Now)));
     }
 
@@ -463,6 +480,13 @@ impl Inner {
         } = open;
         // Values written before this transaction get the lower numbers.
         self.flush();
+        // What was sent may not fit anymore if others have written since.
+        if write.is_none()
+            && let Some(decision) = self.invalid(&scope, &sent)
+        {
+            self.refuse_with(peer, sent, decision);
+            return;
+        }
         let mut held = HeldPanic::default();
         let mut failed = HeldPanic::default();
         held.guard(|| {
@@ -533,7 +557,7 @@ impl Inner {
                 if let Some(Err(err)) = written {
                     let message = format!("zwire-protocol: invalid row in '{tx_id}': {err}");
                     report_error(&scope, &message, ErrorSource::Effect);
-                    self.refuse(peer, sent, WireErrorCode::InvalidFrame, None, None);
+                    self.refuse(peer, sent, WireErrorCode::invalid_value(), None, None);
                 } else {
                     self.refuse(peer, sent, WireErrorCode::Internal, None, None);
                 }
@@ -541,6 +565,27 @@ impl Inner {
         });
         failed.absorb(held);
         failed.release();
+    }
+
+    /// Refuses a transaction with a value that does not decode.
+    fn invalid(&self, scope: &Scope, sent: &SentTx) -> Option<Decision> {
+        let row = |row: &CollectionPatch| {
+            let target = self.collections.get(&row.collection);
+            target.map_or(Ok(()), |target| target.check_patch(row))
+        };
+        let (name, error) = find_invalid(
+            sent,
+            |key| self.read_key(scope, key),
+            |key, value| {
+                let id = find_keyed_atom(scope, key);
+                id.map_or(Ok(()), |id| self.reg.decode(id, value).map(drop))
+            },
+            row,
+        )?;
+        let tx_id = &sent.tx_id;
+        let message = format!("zwire-protocol: invalid value for '{name}' in '{tx_id}': {error}");
+        report_error(scope, &message, ErrorSource::Effect);
+        Some(Decision::invalid(name))
     }
 
     /// Why a transaction cannot be committed, whatever the application thinks of it.
@@ -593,6 +638,10 @@ impl Inner {
             self.commit(open, None);
             return;
         };
+        if let Some(decision) = self.invalid(&scope, &sent) {
+            self.refuse_with(open.peer, sent, decision);
+            return;
+        }
         self.open.borrow_mut().insert(sent.tx_id.clone(), open);
         on_transaction(WireTransaction {
             sent,
@@ -951,6 +1000,27 @@ impl WireAuthority {
         self.inner.flush();
     }
 
+    /// Everything that [`WireAuthorityOptions::restore`] needs. Transactions that are not decided yet
+    /// are not part of it: clients send them again. Do not call it from within a transaction.
+    pub fn checkpoint(&self) -> WireCheckpoint {
+        self.inner.flush();
+        // Values of keys that nobody has registered yet are still waiting.
+        let mut state = self.inner.reg.all_pending();
+        state.extend(dehydrate(&self.scope));
+        let rows = self.inner.collections.iter().chain(&self.inner.hidden);
+        let log = self.inner.log.borrow();
+        WireCheckpoint {
+            log_id: self.inner.log_id.clone(),
+            seq: log.head_seq(),
+            state,
+            deleted: self.inner.reg.deleted(),
+            collections: rows
+                .map(|(name, target)| (name.clone(), target.snapshot_wire()))
+                .collect(),
+            decisions: log.decisions(),
+        }
+    }
+
     /// Disconnects all clients and stops following the scope.
     pub fn dispose(&mut self) {
         self.inner.dispose();
@@ -968,6 +1038,21 @@ impl Drop for WireAuthority {
 }
 
 impl Inner {
+    fn take_over(&self, scope: &Scope, from: WireCheckpoint, is_same: bool) {
+        hydrate(scope, from.state);
+        for key in &from.deleted {
+            delete_keyed(scope, key);
+        }
+        for (name, rows) in &from.collections {
+            let target = self.collections.get(name).or_else(|| self.hidden.get(name));
+            if let Some(Err(error)) = target.map(|target| target.replace_snapshot(rows)) {
+                let message = format!("zwire-protocol: invalid row in '{name}': {error}");
+                report_error(scope, &message, ErrorSource::Effect);
+            }
+        }
+        self.log.borrow_mut().restore(from.decisions, is_same);
+    }
+
     fn schedule(self: &Rc<Self>, scope: &Scope) {
         let weak = Rc::downgrade(self);
         let flush = move || {
@@ -1029,10 +1114,14 @@ pub fn create_wire_authority(scope: &Scope, options: WireAuthorityOptions) -> Wi
             format!("{prefix}:{}", seq.get())
         })
     });
-    let mut collections = options.collections;
-    if let Some(filter) = &options.filter {
-        collections.retain(|name, _| filter(name));
-    }
+    let is_shared = |name: &str| options.filter.as_ref().is_none_or(|f| f(name));
+    let (collections, hidden) = options
+        .collections
+        .into_iter()
+        .partition(|(name, _)| is_shared(name));
+    let restore = options.restore;
+    let is_same = restore.as_ref().is_some_and(|from| from.log_id == log_id);
+    let head = restore.as_ref().filter(|_| is_same).map(|from| from.seq);
     let inner = Rc::new(Inner {
         scope: scope.downgrade(),
         reg: WireRegistry::for_scope(scope),
@@ -1041,13 +1130,14 @@ pub fn create_wire_authority(scope: &Scope, options: WireAuthorityOptions) -> Wi
         peer_id,
         capabilities: options.capabilities,
         collections,
+        hidden,
         filter: options.filter,
         field_deltas: options.field_deltas,
         heartbeat_ms: options.heartbeat_ms,
         mk_tx_id,
         on_transaction: options.on_transaction,
         log: RefCell::new(AuthorityLog::new(
-            options.initial_seq,
+            options.initial_seq.or(head).unwrap_or(0),
             options.replay_size,
             options.history_size,
         )),
@@ -1062,6 +1152,17 @@ pub fn create_wire_authority(scope: &Scope, options: WireAuthorityOptions) -> Wi
         disposed: Cell::new(false),
         flush_token: alloc_token(scope),
     });
+    // Effects run once their writes are captured, but what is restored is not a commit.
+    scope.batch(|| {
+        if let Some(restore) = restore {
+            inner.take_over(scope, restore, is_same);
+        }
+        follow(scope, inner)
+    })
+}
+
+/// Logs what is written to `scope` from now on.
+fn follow(scope: &Scope, inner: Rc<Inner>) -> WireAuthority {
     let weak = Rc::downgrade(&inner);
     let hooks = register_instrumentation(
         scope,

@@ -1152,6 +1152,289 @@
         {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume"], "seq": 1, "sessionId": "log:1", "resumed": true}},
         {"expect": {"state": {"b": 50}, "seq": 1, "sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume", "retry"], "afterSeq": 1, "sessionId": "log:1"}]}}
       ]
+    },
+    {
+      "name": "an ack commits the rows that were sent and echoes nothing",
+      "role": "client",
+      "initial": {"b": 100},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {"b": 5}, "patches": [{"key": "b", "value": 105}], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "upsert", "item": {"id": 3, "v": 3}}, {"op": "delete", "id": 2}]}},
+        {"expect": {"rows": [{"id": 1, "v": 2}, {"id": 3, "v": 3}], "committedRows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}], "state": {"b": 105}, "sent": [{"v": 5, "type": "patch", "txId": "cli:1", "patches": [{"key": "b", "value": 105, "origin": "local", "txId": "cli:1"}], "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 2}, "origin": "local", "txId": "cli:1"}, {"collection": "rows", "op": "upsert", "item": {"id": 3, "v": 3}, "origin": "local", "txId": "cli:1"}, {"collection": "rows", "op": "delete", "id": 2, "origin": "local", "txId": "cli:1"}], "requiresAck": true}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"rows": [{"id": 1, "v": 2}, {"id": 3, "v": 3}], "committedRows": [{"id": 1, "v": 2}, {"id": 3, "v": 3}], "state": {"b": 105}, "committed": {"b": 105}, "sent": []}}
+      ]
+    },
+    {
+      "name": "rows alone make a transaction, with the last change of each",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "upsert", "item": {"id": 3, "v": 3}}, {"op": "upsert", "item": {"id": 1, "v": 4}}, {"op": "delete", "id": 3}]}},
+        {"expect": {"rows": [{"id": 1, "v": 4}, {"id": 2, "v": 1}], "committedRows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}], "sent": [{"v": 5, "type": "patch", "txId": "cli:1", "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 4}, "origin": "local", "txId": "cli:1"}, {"collection": "rows", "op": "delete", "id": 3, "origin": "local", "txId": "cli:1"}], "requiresAck": true}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1}},
+        {"expect": {"rows": [{"id": 1, "v": 4}, {"id": 2, "v": 1}], "committedRows": [{"id": 1, "v": 4}, {"id": 2, "v": 1}], "seq": 1, "sent": []}}
+      ]
+    },
+    {
+      "name": "a nack gives the rows back, corrected",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "delete", "id": 2}]}},
+        {"expect": {"rows": [{"id": 1, "v": 2}], "committedRows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}]}},
+        {"deliver": {"v": 5, "type": "nack", "txId": "cli:1", "code": "CONFLICT", "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 9}, "origin": "remote", "txId": "srv:fix"}]}},
+        {"expect": {"rows": [{"id": 1, "v": 9}, {"id": 2, "v": 1}], "committedRows": [{"id": 1, "v": 9}, {"id": 2, "v": 1}]}}
+      ]
+    },
+    {
+      "name": "the rows of an ack override only the ones they name",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "upsert", "item": {"id": 2, "v": 2}}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 7}, "origin": "remote", "txId": "cli:1"}]}},
+        {"expect": {"rows": [{"id": 1, "v": 7}, {"id": 2, "v": 2}], "committedRows": [{"id": 1, "v": 7}, {"id": 2, "v": 2}], "seq": 1}}
+      ]
+    },
+    {
+      "name": "a newer row wins over a plain ack",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "upsert", "item": {"id": 2, "v": 2}}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "seq": 1, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 50}, "origin": "remote", "txId": "srv:1"}]}},
+        {"expect": {"rows": [{"id": 1, "v": 2}, {"id": 2, "v": 2}], "committedRows": [{"id": 1, "v": 50}, {"id": 2, "v": 1}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"rows": [{"id": 1, "v": 50}, {"id": 2, "v": 2}], "committedRows": [{"id": 1, "v": 50}, {"id": 2, "v": 2}]}}
+      ]
+    },
+    {
+      "name": "an ack at a later LSN wins over an older row",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "delete", "id": 2}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "seq": 1, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 50}, "origin": "remote", "txId": "srv:1"}, {"collection": "rows", "op": "upsert", "item": {"id": 2, "v": 50}, "origin": "remote", "txId": "srv:1"}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 2}},
+        {"expect": {"rows": [{"id": 1, "v": 2}], "committedRows": [{"id": 1, "v": 2}], "seq": 2}}
+      ]
+    },
+    {
+      "name": "a row newer than the LSN of the ack wins",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "upsert", "item": {"id": 2, "v": 2}}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "seq": 1, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 9, "v": 9}, "origin": "remote", "txId": "srv:1"}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "seq": 2, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 50}, "origin": "remote", "txId": "srv:2"}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1}},
+        {"expect": {"rows": [{"id": 1, "v": 50}, {"id": 2, "v": 2}, {"id": 9, "v": 9}], "committedRows": [{"id": 1, "v": 50}, {"id": 2, "v": 2}, {"id": 9, "v": 9}], "seq": 2}}
+      ]
+    },
+    {
+      "name": "a local row written since the transaction outlives its answer",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "upsert", "item": {"id": 2, "v": 2}}]}},
+        {"writeRows": [{"op": "upsert", "item": {"id": 1, "v": 3}}]},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 2}, "origin": "remote", "txId": "cli:1"}, {"collection": "rows", "op": "upsert", "item": {"id": 2, "v": 8}, "origin": "remote", "txId": "cli:1"}]}},
+        {"expect": {"rows": [{"id": 1, "v": 3}, {"id": 2, "v": 8}], "committedRows": [{"id": 1, "v": 3}, {"id": 2, "v": 8}]}},
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 4}}]}},
+        {"writeRows": [{"op": "upsert", "item": {"id": 1, "v": 5}}]},
+        {"deliver": {"v": 5, "type": "nack", "txId": "cli:3", "code": "CONFLICT", "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 1}, "origin": "remote", "txId": "srv:fix"}]}},
+        {"expect": {"rows": [{"id": 1, "v": 5}, {"id": 2, "v": 8}], "committedRows": [{"id": 1, "v": 5}, {"id": 2, "v": 8}]}}
+      ]
+    },
+    {
+      "name": "transactions on one row settle in any order",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}]}},
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 3}}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:2"}},
+        {"expect": {"committedRows": [{"id": 1, "v": 3}, {"id": 2, "v": 1}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"rows": [{"id": 1, "v": 3}, {"id": 2, "v": 1}], "committedRows": [{"id": 1, "v": 3}, {"id": 2, "v": 1}]}},
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 4}}]}},
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 5}}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:3"}},
+        {"expect": {"rows": [{"id": 1, "v": 5}, {"id": 2, "v": 1}], "committedRows": [{"id": 1, "v": 4}, {"id": 2, "v": 1}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:4"}},
+        {"expect": {"rows": [{"id": 1, "v": 5}, {"id": 2, "v": 1}], "committedRows": [{"id": 1, "v": 5}, {"id": 2, "v": 1}]}}
+      ]
+    },
+    {
+      "name": "a clear that was sent spares newer rows only",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "clear"}, {"op": "upsert", "item": {"id": 5, "v": 5}}]}},
+        {"expect": {"rows": [{"id": 5, "v": 5}], "committedRows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "seq": 1, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 6, "v": 6}, "origin": "remote", "txId": "srv:1"}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"rows": [{"id": 5, "v": 5}, {"id": 6, "v": 6}], "committedRows": [{"id": 5, "v": 5}, {"id": 6, "v": 6}]}},
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "clear"}, {"op": "upsert", "item": {"id": 7, "v": 7}}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "seq": 2, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 6, "v": 8}, "origin": "remote", "txId": "srv:2"}]}},
+        {"writeRows": [{"op": "upsert", "item": {"id": 8, "v": 8}}]},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:2", "seq": 3}},
+        {"expect": {"rows": [{"id": 7, "v": 7}, {"id": 8, "v": 8}], "committedRows": [{"id": 7, "v": 7}, {"id": 8, "v": 8}], "seq": 3}}
+      ]
+    },
+    {
+      "name": "a newer clear wins over the rows that were sent",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "seq": 1, "collections": [{"collection": "rows", "op": "clear", "origin": "remote", "txId": "srv:1"}, {"collection": "rows", "op": "upsert", "item": {"id": 9, "v": 9}, "origin": "remote", "txId": "srv:1"}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1"}},
+        {"expect": {"rows": [{"id": 9, "v": 9}], "committedRows": [{"id": 9, "v": 9}]}}
+      ]
+    },
+    {
+      "name": "a sequenced broadcast commits the rows of a transaction in flight",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "upsert", "item": {"id": 3, "v": 3}}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "cli:1", "seq": 1, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 7}, "origin": "remote", "txId": "cli:1"}, {"collection": "rows", "op": "upsert", "item": {"id": 3, "v": 3}, "origin": "remote", "txId": "cli:1"}]}},
+        {"expect": {"rows": [{"id": 1, "v": 7}, {"id": 2, "v": 1}, {"id": 3, "v": 3}], "committedRows": [{"id": 1, "v": 7}, {"id": 2, "v": 1}, {"id": 3, "v": 3}], "seq": 1}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "seq": 2, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 8}, "origin": "remote", "txId": "srv:2"}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1}},
+        {"expect": {"rows": [{"id": 1, "v": 8}, {"id": 2, "v": 1}, {"id": 3, "v": 3}], "committedRows": [{"id": 1, "v": 8}, {"id": 2, "v": 1}, {"id": 3, "v": 3}], "seq": 2}}
+      ]
+    },
+    {
+      "name": "a snapshot is newer than the rows in flight",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "upsert", "item": {"id": 4, "v": 4}}]}},
+        {"deliver": {"v": 5, "type": "snapshot", "seq": 3, "state": {}, "collections": {"rows": [{"id": 1, "v": 8}]}}},
+        {"expect": {"rows": [{"id": 1, "v": 2}, {"id": 4, "v": 4}], "committedRows": [{"id": 1, "v": 8}], "seq": 3}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 2}},
+        {"expect": {"rows": [{"id": 1, "v": 8}], "committedRows": [{"id": 1, "v": 8}], "seq": 3}}
+      ]
+    },
+    {
+      "name": "a lost transaction with rows is sent again without what a later one has replaced",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "capabilities": ["ack", "resume", "retry"],
+      "steps": [
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 0, "sessionId": "log:1", "resumed": true}},
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}, {"op": "upsert", "item": {"id": 2, "v": 2}}]}},
+        {"expect": {"rows": [{"id": 1, "v": 2}, {"id": 2, "v": 2}], "committedRows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}], "sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume", "retry"]}, {"v": 5, "type": "patch", "txId": "cli:1", "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 2}, "origin": "local", "txId": "cli:1"}, {"collection": "rows", "op": "upsert", "item": {"id": 2, "v": 2}, "origin": "local", "txId": "cli:1"}], "requiresAck": true}]}},
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 0, "sessionId": "log:1", "resumed": true}},
+        {"expect": {"status": "ready", "sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume", "retry"], "afterSeq": 0, "sessionId": "log:1"}, {"v": 5, "type": "patch", "txId": "cli:1", "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 2}, "origin": "local", "txId": "cli:1"}, {"collection": "rows", "op": "upsert", "item": {"id": 2, "v": 2}, "origin": "local", "txId": "cli:1"}], "requiresAck": true}]}},
+        {"handshake": true},
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 3}}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:2", "seq": 1}},
+        {"expect": {"sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume", "retry"], "afterSeq": 0, "sessionId": "log:1"}, {"v": 5, "type": "patch", "txId": "cli:2", "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 3}, "origin": "local", "txId": "cli:2"}], "requiresAck": true}]}},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 1, "sessionId": "log:1", "resumed": true}},
+        {"expect": {"committedRows": [{"id": 1, "v": 3}, {"id": 2, "v": 1}], "seq": 1, "sent": [{"v": 5, "type": "patch", "txId": "cli:1", "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 2, "v": 2}, "origin": "local", "txId": "cli:1"}], "requiresAck": true}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 2}},
+        {"expect": {"rows": [{"id": 1, "v": 3}, {"id": 2, "v": 2}], "committedRows": [{"id": 1, "v": 3}, {"id": 2, "v": 2}], "seq": 2, "sent": []}}
+      ]
+    },
+    {
+      "name": "an ack of a plain clear keeps the rows that were written with it",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "capabilities": ["ack", "resume", "retry"],
+      "steps": [
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 0, "sessionId": "log:1", "resumed": true}},
+        {"writeRows": [{"op": "clear"}, {"op": "upsert", "item": {"id": 5, "v": 5}}]},
+        {"expect": {"rows": [{"id": 5, "v": 5}], "committedRows": [{"id": 5, "v": 5}], "sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume", "retry"]}, {"v": 5, "type": "patch", "txId": "cli:1", "collections": [{"collection": "rows", "op": "clear", "origin": "local", "txId": "cli:1"}, {"collection": "rows", "op": "upsert", "item": {"id": 5, "v": 5}, "origin": "local", "txId": "cli:1"}]}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1}},
+        {"expect": {"rows": [{"id": 5, "v": 5}], "committedRows": [{"id": 5, "v": 5}], "seq": 1, "sent": []}}
+      ]
+    },
+    {
+      "name": "a client that nobody has greeted yet has nothing to resume from",
+      "role": "client",
+      "initial": {"b": 0},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "capabilities": ["ack", "resume", "retry"],
+      "steps": [
+        {"handshake": true},
+        {"handshake": true},
+        {"expect": {"sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume", "retry"]}, {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume", "retry"]}]}},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 0, "sessionId": "log:1", "resumed": false}},
+        {"expect": {"status": "resuming", "sent": []}},
+        {"deliver": {"v": 5, "type": "snapshot", "seq": 0, "state": {"b": 5}, "collections": {"rows": [{"id": 3, "v": 3}]}}},
+        {"expect": {"rows": [{"id": 3, "v": 3}], "committedRows": [{"id": 3, "v": 3}], "status": "ready", "state": {"b": 5}, "seq": 0}}
+      ]
+    },
+    {
+      "name": "a client whose first snapshot was lost asks for another one",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "capabilities": ["ack", "resume", "retry"],
+      "steps": [
+        {"handshake": true},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 0, "sessionId": "log:1", "resumed": false}},
+        {"handshake": true},
+        {"expect": {"sent": [{"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume", "retry"]}, {"v": 5, "type": "hello", "peerId": "cli", "capabilities": ["ack", "resume", "retry"], "afterSeq": "18446744073709551615", "sessionId": "log:1"}]}},
+        {"deliver": {"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 1, "sessionId": "log:1", "resumed": false}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "seq": 2, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 4, "v": 4}, "origin": "remote", "txId": "srv:2"}]}},
+        {"expect": {"rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}], "committedRows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}], "seq": 0, "sent": [{"v": 5, "type": "resume", "afterSeq": "18446744073709551615", "sessionId": "log:1"}]}},
+        {"deliver": {"v": 5, "type": "snapshot", "seq": 1, "state": {}, "collections": {"rows": [{"id": 3, "v": 3}]}}},
+        {"expect": {"rows": [{"id": 3, "v": 3}, {"id": 4, "v": 4}], "committedRows": [{"id": 3, "v": 3}, {"id": 4, "v": 4}], "status": "ready", "seq": 2, "sent": []}}
+      ]
+    },
+    {
+      "name": "a local row outlives two transactions of which the first clears everything",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "clear"}]}},
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}]}},
+        {"writeRows": [{"op": "upsert", "item": {"id": 1, "v": 3}}]},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1}},
+        {"expect": {"committedRows": [{"id": 1, "v": 3}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:2", "seq": 2}},
+        {"expect": {"rows": [{"id": 1, "v": 3}], "committedRows": [{"id": 1, "v": 3}], "seq": 2}}
+      ]
+    },
+    {
+      "name": "a row that outlives a clear stays as new as it is",
+      "role": "client",
+      "initial": {},
+      "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 1}],
+      "steps": [
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "clear"}]}},
+        {"optimistic": {"add": {}, "patches": [], "rows": [{"op": "upsert", "item": {"id": 1, "v": 2}}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:1", "seq": 1, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 9, "v": 1}, "origin": "remote", "txId": "srv:1"}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:2", "seq": 2, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 9, "v": 2}, "origin": "remote", "txId": "srv:2"}]}},
+        {"deliver": {"v": 5, "type": "patch", "txId": "srv:3", "seq": 3, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 50}, "origin": "remote", "txId": "srv:3"}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:1", "seq": 1}},
+        {"expect": {"rows": [{"id": 1, "v": 2}, {"id": 9, "v": 2}], "committedRows": [{"id": 1, "v": 50}, {"id": 9, "v": 2}]}},
+        {"deliver": {"v": 5, "type": "ack", "txId": "cli:2", "seq": 2}},
+        {"expect": {"rows": [{"id": 1, "v": 50}, {"id": 9, "v": 2}], "committedRows": [{"id": 1, "v": 50}, {"id": 9, "v": 2}], "seq": 3}}
+      ]
     }
   ],
   "wireAuthorityCases": [
@@ -1307,7 +1590,119 @@
         {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:1", "patches": [{"key": "x", "origin": "local", "txId": "a:1", "value": 7}]}}},
         {"expect": {"seq": 3, "state": {"x": 7}, "sent": {"a": [{"v": 5, "type": "ack", "txId": "a:1", "seq": 3}]}}}
       ]
+    },
+    {
+      "name": "a value that does not fit its key is refused",
+      "initial": {"n": 1, "x": 0},
+      "integers": ["n"],
+      "steps": [
+        {"connect": {"peer": "a"}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "hello", "peerId": "a", "capabilities": ["ack", "resume", "retry"]}}},
+        {"expect": {"sent": {"a": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 0, "sessionId": "log:1", "resumed": false}, {"v": 5, "type": "snapshot", "seq": 0, "state": {"n": 1, "x": 0}}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:1", "patches": [{"origin": "local", "txId": "a:1", "key": "n", "value": "many"}, {"origin": "local", "txId": "a:1", "key": "x", "value": 5}]}}},
+        {"expect": {"seq": 0, "state": {"n": 1, "x": 0}, "sent": {"a": [{"v": 5, "type": "nack", "txId": "a:1", "code": "INVALID_VALUE", "reason": "invalid value for 'n'", "patches": [{"key": "n", "value": 1, "origin": "local", "txId": "a:1"}, {"key": "x", "value": 0, "origin": "local", "txId": "a:1"}]}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:2", "patches": [{"origin": "local", "txId": "a:2", "key": "n", "op": "fields", "fields": {"a": 1}}]}}},
+        {"expect": {"sent": {"a": [{"v": 5, "type": "nack", "txId": "a:2", "code": "INVALID_VALUE", "reason": "invalid value for 'n'", "patches": [{"key": "n", "value": 1, "origin": "local", "txId": "a:2"}]}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:3", "patches": [{"origin": "local", "txId": "a:3", "key": "n", "value": 2}]}}},
+        {"expect": {"seq": 1, "state": {"n": 2, "x": 0}, "sent": {"a": [{"v": 5, "type": "ack", "txId": "a:3", "seq": 1}]}}}
+      ]
+    },
+    {
+      "name": "a row that does not fit its collection is refused with everything else",
+      "initial": {"x": 0},
+      "rows": [{"id": 1, "v": 1}],
+      "steps": [
+        {"connect": {"peer": "a"}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "hello", "peerId": "a", "capabilities": ["ack", "resume", "retry"]}}},
+        {"expect": {"sent": {"a": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 0, "sessionId": "log:1", "resumed": false}, {"v": 5, "type": "snapshot", "seq": 0, "state": {"x": 0}, "collections": {"rows": [{"id": 1, "v": 1}]}}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:1", "patches": [{"origin": "local", "txId": "a:1", "key": "x", "value": 5}], "collections": [{"collection": "rows", "origin": "local", "txId": "a:1", "op": "upsert", "item": {"id": 2, "v": 2}}, {"collection": "rows", "origin": "local", "txId": "a:1", "op": "upsert", "item": {"id": 1, "v": "many"}}]}}},
+        {"expect": {"seq": 0, "state": {"x": 0}, "rows": [{"id": 1, "v": 1}], "sent": {"a": [{"v": 5, "type": "nack", "txId": "a:1", "code": "INVALID_VALUE", "reason": "invalid value for 'rows'", "patches": [{"key": "x", "value": 0, "origin": "local", "txId": "a:1"}], "collections": [{"collection": "rows", "op": "clear", "origin": "local", "txId": "a:1"}, {"collection": "rows", "op": "upsert", "item": {"id": 1, "v": 1}, "origin": "local", "txId": "a:1"}]}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:2", "collections": [{"collection": "rows", "origin": "local", "txId": "a:2", "op": "upsert", "item": {"id": 1, "v": 2}}]}}},
+        {"expect": {"seq": 1, "rows": [{"id": 1, "v": 2}], "sent": {"a": [{"v": 5, "type": "ack", "txId": "a:2", "seq": 1}]}}}
+      ]
+    },
+    {
+      "name": "a checkpoint has the state, the rows, and the decisions",
+      "initial": {"b": 7, "x": 0, "y": 0},
+      "rows": [{"id": 1, "v": 1}],
+      "reject": {"a:3": "CONFLICT"},
+      "steps": [
+        {"connect": {"peer": "a"}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "hello", "peerId": "a", "capabilities": ["ack", "resume", "retry"]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:1", "patches": [{"origin": "local", "txId": "a:1", "key": "x", "value": 1}]}}},
+        {"write": {"key": "x", "value": 2}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:2", "collections": [{"collection": "rows", "origin": "local", "txId": "a:2", "op": "upsert", "item": {"id": 2, "v": 5}}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:3", "patches": [{"origin": "local", "txId": "a:3", "key": "x", "value": 9}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:4", "patches": []}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "b:1", "patches": [{"key": "y", "op": "delete", "origin": "local", "txId": "b:1"}]}}},
+        {"checkpoint": {"v": 5, "logId": "1", "seq": 4, "state": {"b": 7, "x": 2}, "deleted": ["y"], "collections": {"rows": [{"id": 1, "v": 1}, {"id": 2, "v": 5}]}, "decisions": [{"txId": "a:1", "seq": 1}, {"txId": "a:2", "seq": 3}, {"txId": "a:3", "code": "CONFLICT"}, {"txId": "a:4"}, {"txId": "b:1", "seq": 4}]}}
+      ]
+    },
+    {
+      "name": "an authority that starts from a checkpoint has a new log",
+      "initial": {"b": 0, "x": 0, "y": 0},
+      "rows": [{"id": 9, "v": 9}],
+      "logId": "2",
+      "restore": {"v": 5, "logId": "1", "seq": 4, "state": {"b": 7, "x": 2}, "deleted": ["y"], "collections": {"rows": [{"id": 1, "v": 1}, {"id": 2, "v": 5}]}, "decisions": [{"txId": "a:1", "seq": 1}, {"txId": "a:2", "seq": 3}, {"txId": "a:3", "code": "CONFLICT"}, {"txId": "a:4"}]},
+      "steps": [
+        {"expect": {"seq": 0, "state": {"b": 7, "x": 2}, "rows": [{"id": 1, "v": 1}, {"id": 2, "v": 5}]}},
+        {"checkpoint": {"v": 5, "logId": "2", "seq": 0, "state": {"b": 7, "x": 2}, "deleted": ["y"], "collections": {"rows": [{"id": 1, "v": 1}, {"id": 2, "v": 5}]}, "decisions": [{"txId": "a:1"}, {"txId": "a:2"}, {"txId": "a:3", "code": "CONFLICT"}, {"txId": "a:4"}]}},
+        {"connect": {"peer": "a"}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "hello", "peerId": "a", "capabilities": ["ack", "resume", "retry"], "afterSeq": 4, "sessionId": "log:1"}}},
+        {"expect": {"sent": {"a": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 0, "sessionId": "log:2", "resumed": false}, {"v": 5, "type": "snapshot", "seq": 0, "state": {"b": 7, "x": 2}, "collections": {"rows": [{"id": 1, "v": 1}, {"id": 2, "v": 5}]}}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:1", "patches": [{"origin": "local", "txId": "a:1", "key": "x", "value": 1}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:3", "patches": [{"origin": "local", "txId": "a:3", "key": "x", "value": 9}]}}},
+        {"expect": {"seq": 0, "sent": {"a": [{"v": 5, "type": "ack", "txId": "a:1", "patches": [{"key": "x", "value": 2, "origin": "local", "txId": "a:1"}]}, {"v": 5, "type": "nack", "txId": "a:3", "code": "CONFLICT", "patches": [{"key": "x", "value": 2, "origin": "local", "txId": "a:3"}]}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:5", "patches": [{"origin": "local", "txId": "a:5", "key": "y", "value": 3}]}}},
+        {"expect": {"seq": 1, "state": {"b": 7, "x": 2, "y": 3}, "sent": {"a": [{"v": 5, "type": "ack", "txId": "a:5", "seq": 1}]}}}
+      ]
+    },
+    {
+      "name": "an authority that keeps the name of the log continues it",
+      "initial": {"b": 0, "x": 0, "y": 0},
+      "rows": [],
+      "restore": {"v": 5, "logId": "1", "seq": 4, "state": {"b": 7, "x": 2}, "deleted": ["y"], "collections": {"rows": [{"id": 1, "v": 1}, {"id": 2, "v": 5}]}, "decisions": [{"txId": "a:1", "seq": 1}, {"txId": "a:2", "seq": 3}, {"txId": "a:3", "code": "CONFLICT"}, {"txId": "a:4"}]},
+      "steps": [
+        {"expect": {"seq": 4}},
+        {"checkpoint": {"v": 5, "logId": "1", "seq": 4, "state": {"b": 7, "x": 2}, "deleted": ["y"], "collections": {"rows": [{"id": 1, "v": 1}, {"id": 2, "v": 5}]}, "decisions": [{"txId": "a:1", "seq": 1}, {"txId": "a:2", "seq": 3}, {"txId": "a:3", "code": "CONFLICT"}, {"txId": "a:4"}]}},
+        {"connect": {"peer": "a"}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "hello", "peerId": "a", "capabilities": ["ack", "resume", "retry"], "afterSeq": 4, "sessionId": "log:1"}}},
+        {"expect": {"sent": {"a": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 4, "sessionId": "log:1", "resumed": true}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "patch", "txId": "a:2", "collections": [{"collection": "rows", "origin": "local", "txId": "a:2", "op": "upsert", "item": {"id": 2, "v": 5}}]}}},
+        {"expect": {"seq": 4, "sent": {"a": [{"v": 5, "type": "ack", "txId": "a:2", "seq": 3, "collections": [{"collection": "rows", "op": "upsert", "item": {"id": 2, "v": 5}, "origin": "local", "txId": "a:2"}]}]}}},
+        {"write": {"key": "x", "value": 3}},
+        {"expect": {"seq": 5, "sent": {"a": [{"v": 5, "type": "patch", "txId": "srv:1", "seq": 5, "patches": [{"key": "x", "value": 3, "origin": "local", "txId": "srv:1"}]}]}}},
+        {"deliver": {"peer": "a", "frame": {"v": 5, "type": "hello", "peerId": "a", "capabilities": ["ack", "resume", "retry"], "afterSeq": 3, "sessionId": "log:1"}}},
+        {"expect": {"sent": {"a": [{"v": 5, "type": "welcome", "peerId": "srv", "capabilities": ["ack", "resume", "retry"], "seq": 5, "sessionId": "log:1", "resumed": false}, {"v": 5, "type": "snapshot", "seq": 5, "state": {"b": 7, "x": 3}, "collections": {"rows": [{"id": 1, "v": 1}, {"id": 2, "v": 5}]}}]}}}
+      ]
     }
+  ],
+  "checkpoints": [
+    "{\"collections\":{},\"decisions\":[],\"deleted\":[],\"logId\":\"1\",\"seq\":0,\"state\":{},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":\"9007199254740992\",\"txId\":\"a\"},{\"code\":\"MINE\",\"reason\":\"\",\"retryable\":false,\"txId\":\"b\"},{\"txId\":\"c\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":\"18446744073709551615\",\"state\":{\"b\":7,\"x\":2},\"v\":5}"
+  ],
+  "invalidCheckpoints": [
+    "[]",
+    "{}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":4}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2}}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":-1,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":[],\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[1],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":{}},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"txId\":\"\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"reason\":\"no code\",\"txId\":\"a\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"code\":\"CONFLICT\",\"seq\":1,\"txId\":\"a\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"code\":\"\",\"txId\":\"a\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}",
+    "{\"collections\":{\"rows\":[{\"id\":1,\"v\":1},{\"id\":2,\"v\":5}]},\"decisions\":[{\"seq\":1,\"txId\":\"a:1\"},{\"seq\":3,\"txId\":\"a:2\"},{\"code\":\"CONFLICT\",\"txId\":\"a:3\"},{\"txId\":\"a:4\"}],\"deleted\":[\"y\"],\"logId\":\"1\",\"more\":1,\"seq\":4,\"state\":{\"b\":7,\"x\":2},\"v\":5}"
   ],
   "errorRecoveryDiamond": {
     "depth": 28,

@@ -35,6 +35,7 @@ test("trackForPathname classifies English and Korean routes into the 4 documenta
   assert.equal(trackForPathname("/architecture/overview/"), "protocol");
   assert.equal(trackForPathname("/architecture/benchmarks/"), "protocol");
   assert.equal(trackForPathname("/architecture/adr-001/"), "protocol");
+  assert.equal(trackForPathname("/architecture/adr-003/"), "protocol");
   assert.equal(trackForPathname("/ko/architecture/adr-001/"), "protocol");
   assert.equal(trackForPathname("/project/contributing/"), "protocol");
   assert.equal(trackForPathname("/hosting/"), "protocol");

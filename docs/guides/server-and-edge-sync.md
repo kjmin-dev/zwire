@@ -30,7 +30,7 @@ Implement `SyncWireFrameAdapter` over a channel (`tokio::sync::mpsc`). `send` ru
 use std::sync::{Arc, Mutex};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::{Duration, timeout}};
 use zwire::core::SyncCleanupFn;
 use zwire::prelude::*;
 
@@ -64,6 +64,7 @@ impl SyncWireFrameAdapter for WsFrameAdapter {
 pub fn create_room(scope: &SyncScope, orders: Orders) -> Arc<SyncWireAuthority> {
     let options = SyncWireAuthorityOptions::new()
         .replay_size(1024)
+        .heartbeat_ms(15_000)
         .bind_collection("orders", orders)
         .on_transaction(|tx| {
             if is_allowed(tx.patches(), tx.collections()) {
@@ -91,7 +92,8 @@ pub async fn handle_socket(socket: WebSocket, room: Arc<SyncWireAuthority>) {
         }
     });
 
-    while let Some(Ok(message)) = ws_stream.next().await {
+    // A dead connection can look open for minutes. Clients ping every 15 seconds, see above.
+    while let Ok(Some(Ok(message))) = timeout(Duration::from_secs(45), ws_stream.next()).await {
         let Message::Text(text) = message else { continue };
         if let Ok(frame) = WireFrame::from_json(text.as_str()) {
             // Release the mutex before the call: it may run transactions and effects.
@@ -115,6 +117,8 @@ Without `on_transaction` every change of a shared key or collection is accepted.
 - **`tx.accept_with(|| { … })`** commits what the closure writes to the scope instead. The client gets the resulting values.
 - **`tx.reject(code, reason, retryable)`** commits nothing, and the client goes back to the current values. Dropping the transaction does the same.
 
+Values and rows that do not decode as the Rust type of their key or collection never get that far: the transaction is refused with `INVALID_VALUE`. TypeScript has no types at run time, so name the checks in the `validate` option. Without one, a client can store any JSON value under a shared key.
+
 A client is told about refused optimistic transactions through their layer, and about refused plain writes through `on_rejected` / `onRejected`.
 
 To show or accept only some keys, connect the client with `room.connect_filtered(adapter, filter)`. Share one `filter` between the clients with the same rights, so that they share the encoded frames, too.
@@ -123,36 +127,37 @@ To show or accept only some keys, connect the client with `room.connect_filtered
 
 ## 3. Cloudflare Workers & Durable Objects (`createWireAuthority`)
 
-A Durable Object is a single-threaded actor, which maps 1:1 to a `ReactiveScope` with its authority. Persist committed state with `dehydrate(scope)`. An evicted actor wakes up with a new authority and thereby a new log, so that returning clients get a snapshot:
+A Durable Object is a single-threaded actor, which maps 1:1 to a `ReactiveScope` with its authority. Persist what `authority.checkpoint()` returns: the state, all committed rows, and the decisions about the latest transactions. An evicted actor wakes up with a new authority and thereby a new log, so that returning clients get a snapshot. If one of them repeats a transaction whose answer it missed, the new authority recognizes it from the checkpoint:
 
 ```ts
 import { createScope, disposeScope, type ReactiveScope } from '@zwire/core';
+import { decodeFrame, encodeFrame, hydratable, type WireFrame } from '@zwire/core/protocol';
 import {
-  decodeFrame,
-  dehydrate,
-  encodeFrame,
-  hydratable,
-  hydrate,
-  type HydratedState,
-  type WireFrame,
-} from '@zwire/core/protocol';
-import { createWireAuthority, type WireAuthorityHandle } from '@zwire/core/protocol/authority';
+  createWireAuthority,
+  decodeCheckpoint,
+  encodeCheckpoint,
+  type WireAuthorityHandle,
+} from '@zwire/core/protocol/authority';
 
 export class RoomAuthority {
   private readonly scope: ReactiveScope;
   private readonly authority: WireAuthorityHandle;
 
-  constructor(initialSnapshot?: HydratedState) {
+  constructor(saved?: string) {
     this.scope = createScope();
-    if (initialSnapshot) hydrate(this.scope, initialSnapshot);
     const balance = hydratable('balance', 1000, { scope: this.scope });
     // Names a new log by default, which is right after an eviction.
     this.authority = createWireAuthority(this.scope, {
+      ...(saved && { restore: decodeCheckpoint(saved) }),
+      // Everything else for this key is refused with INVALID_VALUE.
+      validate: { balance: Number.isSafeInteger as (value: unknown) => boolean },
+      heartbeatMs: 15_000,
+      heartbeatTimeoutMs: 45_000,
       onTransaction(tx) {
-        const next = tx.patches.find((p) => p.key === 'balance')?.value;
-        if (typeof next === 'number' && next < 0) tx.reject('CONFLICT', { reason: 'overdrawn' });
-        else if (typeof next === 'number') tx.accept(() => balance.set(Math.min(next, 5000)));
-        else tx.accept();
+        const next = tx.patches.find((p) => p.key === 'balance')?.value as number | undefined;
+        if (next === undefined) tx.accept();
+        else if (next < 0) tx.reject('CONFLICT', { reason: 'overdrawn' });
+        else tx.accept(() => balance.set(Math.min(next, 5000)));
       },
     });
   }
@@ -170,6 +175,8 @@ export class RoomAuthority {
           onFrame = undefined;
         };
       },
+      // Called for a client that has gone silent.
+      close: () => ws.close(),
     });
     ws.addEventListener('message', (ev) => {
       if (typeof ev.data === 'string') onFrame?.(decodeFrame(ev.data));
@@ -177,8 +184,8 @@ export class RoomAuthority {
     ws.addEventListener('close', () => peer.dispose());
   }
 
-  checkpoint(): HydratedState {
-    return dehydrate(this.scope);
+  checkpoint(): string {
+    return encodeCheckpoint(this.authority.checkpoint());
   }
 
   dispose(): void {
@@ -197,18 +204,12 @@ On the browser side, pair this with `createWebSocketFrameAdapter` (`@zwire/core/
 For CDN/edge architectures where inbound traffic is read-heavy and WebSockets are unnecessary, stream sequenced `patch` and `snapshot` frames over Server-Sent Events using `createEventSourceFrameAdapter` (`@zwire/core/protocol/transports`):
 
 ```ts
-import { createWireSession, encodeFrame } from '@zwire/core/protocol';
+import { createWireSession } from '@zwire/core/protocol';
 import { createEventSourceFrameAdapter } from '@zwire/core/protocol/transports';
 
 const adapter = createEventSourceFrameAdapter({
   url: '/api/rooms/42/events',
-  async send(frame) {
-    await fetch('/api/rooms/42/frames', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: encodeFrame(frame),
-    });
-  },
+  pushUrl: '/api/rooms/42/frames',
 });
 
 const session = createWireSession(scope, adapter, {
@@ -223,8 +224,10 @@ On the server, `connect` one adapter per event stream whose `send` writes `data:
 
 ## 5. Production Checklist
 
-- **Do not set `logId` / `log_id` without need:** The random default gives every start of the process a new log, so that returning clients recover by `snapshot`. Keep the identity only if you also restore the state and `initialSeq` without losing a frame that was already sent.
-- **Exactly once ends with the process:** The authority remembers its decisions in memory (`historySize`, 8192 transactions by default). A client whose answer got lost because the server crashed repeats its transaction to the new authority, which decides it again. If that matters, store the `txId`s together with the state and check them in `onTransaction`. The changes set values, so repeating one does no harm unless somebody else has changed the same key in between.
+- **Do not set `logId` / `log_id` without need:** The random default gives every start of the process a new log, so that returning clients recover by `snapshot`. Keep the identity only if you restore a checkpoint after which nothing was committed. Pass its `logId` then, and returning clients go on without a snapshot.
+- **Exactly once reaches as far as your last checkpoint:** The authority remembers its decisions (`historySize`, 8192 transactions by default), and a checkpoint has them together with the state. What was committed after the checkpoint is gone after a crash, together with its decisions. A client whose answer got lost repeats its transaction then, and the new authority decides it again; a client that did get its answer does not repeat it. If no commit may be lost, save a checkpoint, or the change itself, before you call `tx.accept()`.
+- **Take checkpoints between transactions:** In a multi-threaded Rust server, no other thread may write or deliver frames at that moment.
+- **Notice dead connections on both sides:** `heartbeatMs` makes clients ping. A client whose ping is not answered replaces its connection if its adapter has `reconnect()`, as those of `@zwire/core/protocol/transports` do. `heartbeatTimeoutMs` drops silent clients on a TypeScript server; in Rust, put a timeout around the read.
 - **Size the replay log to your disconnect window:** A larger `replaySize` (1024 commits by default) avoids `snapshot` transfers after brief mobile drops; evicted `afterSeq` requests fall back to `snapshot` automatically.
 - **Keep `WireSeq` lossless (`number | bigint`):** Do not coerce `lastAppliedSeq` or `ReplayLog` sequence numbers with `Number(...)` if your server initializes LSNs from 64-bit database/Snowflake counters above `2^53 - 1`.
 - **Never use a `txId` twice:** The authority takes a known one for a repeat and does not apply it. The default ids are unique. A custom `createTxId` needs something random per session, not only a user or device name and a counter that starts over with every page load.

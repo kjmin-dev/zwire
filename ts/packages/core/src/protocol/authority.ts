@@ -8,7 +8,9 @@ import {
 import type { ReactiveScope, Unsubscribe, WritableSignal } from '../core/types.ts';
 import {
   applyCollectionDelta,
+  committedRows,
   decodeCollectionPatch,
+  encodeRows,
   materializeCollectionDeltas,
   normalizeCollectionBinding,
   rowKeyOf,
@@ -32,23 +34,34 @@ import {
   type WireFrame,
   type WireSeq,
 } from './frame.ts';
+import type { WireCheckpoint, WireDecision } from './checkpoint.ts';
 import type { StatePatch } from './index.ts';
 import {
   applyRemoteStatePatch,
   enqueueSetOrDelete,
   materializePendingPatches,
+  mergeFields,
   trackLocalWrites,
   type PendingOp,
 } from './patch_ops.ts';
 import { LOG_PREFIX, ReplayLog, isLogId } from './replay.ts';
 import type { WireFrameAdapter } from './session.ts';
-import { dehydrate, deleteKeyed, type HydratedState } from './ssr.ts';
+import { dehydrate, deleteKeyed, hydrate, type HydratedState } from './ssr.ts';
 
+export {
+  decodeCheckpoint,
+  encodeCheckpoint,
+  type WireCheckpoint,
+  type WireDecision,
+} from './checkpoint.ts';
 export type { WireFrameAdapter } from './session.ts';
 
 /** Collections that an authority can keep replicas of. */
 export interface AuthorityCollection<T = any, K = any> extends SyncableCollection<T, K> {
   get?(id: K): T | undefined;
+  /** The committed row, if `get()` can return an uncommitted one. */
+  getCommitted?(id: K): T | undefined;
+  values(): IterableIterator<T>;
   subscribeChanges(listener: (changes: readonly CollectionDelta<T, K>[]) => void): Unsubscribe;
 }
 
@@ -84,6 +97,12 @@ export interface WireAuthorityOptions {
   replaySize?: number;
   /** Decided transactions kept to recognize repeated ones. Defaults to 8192. */
   historySize?: number;
+  /**
+   * Takes over the state, the rows, and the decisions of an earlier authority. This one starts a
+   * new log, so clients get a snapshot. To continue the earlier log, pass its `logId` as `logId`.
+   * That requires that not a single commit was made after the checkpoint.
+   */
+  restore?: WireCheckpoint;
   peerId?: string;
   capabilities?: readonly WireCapability[];
   /** Signals without a scope key, by wire key. */
@@ -94,12 +113,26 @@ export interface WireAuthorityOptions {
   /** Send changes of an object as `op: "fields"`. Defaults to true. */
   fieldDeltas?: boolean;
   createTxId?: () => string;
+  /** Interval at which clients shall send a `ping`. */
   heartbeatMs?: number;
+  /**
+   * Disconnects clients that have sent nothing for this long, which has to be a few times
+   * `heartbeatMs`, and calls `close()` of their adapter. Clients that have introduced themselves
+   * without the `"heartbeat"` capability may be silent. Off by default.
+   */
+  heartbeatTimeoutMs?: number;
   /**
    * Decides on the transactions of clients, now or later. Without it, all of them are accepted. One
    * that throws, or whose promise rejects, rejects a transaction that it has not decided yet.
    */
   onTransaction?: (tx: WireTransaction) => void | Promise<void>;
+  /**
+   * Checks what clients send, by key or collection, before anything else sees it. A transaction for
+   * which one of them returns false or throws is refused with `INVALID_VALUE`. Changed fields are
+   * checked as the object that they result in, the deletion of a key as `undefined`, and rows one by
+   * one. Values without a check are taken as they are, whatever their type.
+   */
+  validate?: Readonly<Record<string, (value: unknown) => boolean>>;
   /** A transport failed to send `frame`, or `onTransaction` failed (without a `frame`). */
   onError?: (error: unknown, frame?: WireFrame) => void;
 }
@@ -130,10 +163,16 @@ export interface WireAuthorityHandle {
   deleteKey(key: string): void;
   /** Commits what was written in the running batch so far to the log. */
   flush(): void;
+  /**
+   * Everything that `restore` needs. Transactions that are not decided yet are not part of it:
+   * clients send them again. Do not call it from within a transaction.
+   */
+  checkpoint(): WireCheckpoint;
   dispose(): void;
 }
 
 type Filter = (key: string) => boolean;
+type DecodedRows = readonly (readonly [CollectionBinding, CollectionDelta])[];
 
 /** Its LSN, if it changed anything, or why it was refused. */
 type Outcome = WireSeq | undefined | Pick<NackFrame, 'code' | 'reason' | 'retryable'>;
@@ -151,7 +190,10 @@ interface Peer extends WirePeerHandle {
   readonly filter: Filter | undefined;
   /** Commits it was brought up to date with when it introduced itself. */
   joined: number;
+  /** Checks since it sent something. */
+  silent: number;
   send(frame: WireFrame): void;
+  close(): void;
 }
 
 interface Transaction extends WireTransaction {
@@ -171,6 +213,9 @@ interface Outgoing {
   /** What to answer: that `sent` was committed as it is, or `frame`. By default, what is there now. */
   readonly outcome?: 'sent' | 'frame';
 }
+
+/** Checks for silent clients per `heartbeatTimeoutMs`. Counting them is immune to clock changes. */
+const SILENT_CHECKS = 4;
 
 const CAPABILITIES: readonly WireCapability[] = [
   'ack',
@@ -199,11 +244,16 @@ export function createWireAuthority(
   options: WireAuthorityOptions = {},
 ): WireAuthorityHandle {
   const sc = resolveScope(scope);
-  const { filter, onTransaction, fieldDeltas = true } = options;
+  const { filter, onTransaction, validate = {}, restore, fieldDeltas = true } = options;
   const logId = options.logId ?? randomId();
   const logName = LOG_PREFIX + logId;
   const peerId = options.peerId ?? randomId();
-  const log = new ReplayLog(options.replaySize ?? 1024, options.initialSeq);
+  /** The numbers of another log mean nothing here. */
+  const isSameLog = restore !== undefined && restore.logId === logId;
+  const log = new ReplayLog(
+    options.replaySize ?? 1024,
+    options.initialSeq ?? (isSameLog ? restore.seq : undefined),
+  );
   const historySize = Math.max(1, Math.floor(options.historySize ?? 8192));
   const capabilities = options.capabilities ?? CAPABILITIES;
   let txSeq = 0;
@@ -267,6 +317,60 @@ export function createWireAuthority(
   };
   const schedule = (): void => scheduleFlushHook(sc, flush);
 
+  const takeOver = ({ state, deleted, collections, decisions }: WireCheckpoint): void => {
+    const keyed = { ...state };
+    for (const [key, signal] of Object.entries(options.atoms ?? {})) {
+      if (!Object.hasOwn(keyed, key)) continue;
+      const patch: StatePatch = { key, value: keyed[key], origin: 'remote', txId: '' };
+      applyRemoteStatePatch(sc, patch, signal);
+      delete keyed[key];
+    }
+    hydrate(sc, keyed);
+    for (const key of deleted) {
+      const signal = options.atoms?.[key];
+      const patch: StatePatch = { key, op: 'delete', origin: 'remote', txId: '' };
+      if (signal) applyRemoteStatePatch(sc, patch, signal);
+      else deleteKeyed(sc, key);
+    }
+    for (const [name, rows] of Object.entries(collections)) {
+      const binding = stored.get(name);
+      if (!binding) continue;
+      const { collection, decodeItem } = binding;
+      const items = decodeItem ? rows.map((row) => decodeItem(row)) : rows;
+      collection.clear();
+      if (collection.upsertMany) collection.upsertMany(items);
+      else for (const item of items) collection.upsert(item);
+    }
+    // Without a number, clients take the values that are there now for the outcome.
+    for (const { txId, seq, code, reason, retryable } of decisions.slice(-historySize)) {
+      const refused = code !== undefined && { code, reason, retryable };
+      decided.set(txId, { outcome: refused || (isSameLog ? seq : undefined), sent: undefined });
+    }
+  };
+
+  const stored = new Map<string, CollectionBinding>();
+  for (const [name, entry] of Object.entries(options.collections ?? {})) {
+    stored.set(name, normalizeCollectionBinding(entry));
+  }
+  for (const [name, { collection }] of stored) {
+    if (!isShared(name)) continue;
+    if (!collection.subscribeChanges) {
+      throw new TypeError(`Collection '${name}' cannot be shared without subscribeChanges()`);
+    }
+    if (!collection.rows && !collection.values) {
+      // Snapshots would empty the replicas.
+      throw new TypeError(`Collection '${name}' cannot be shared without values()`);
+    }
+  }
+  // What is restored is not a commit, but what effects make of it is one.
+  sc._batchDepth++;
+  try {
+    if (restore) takeOver(restore);
+  } catch (error) {
+    endBatch(sc);
+    throw error;
+  }
+
   // Every other write counts, including hydration: clients have to follow the scope wherever it goes.
   const local = trackLocalWrites(
     sc,
@@ -279,15 +383,11 @@ export function createWireAuthority(
   );
 
   const cleanups: Unsubscribe[] = [local.stop];
-  for (const [name, entry] of Object.entries(options.collections ?? {})) {
+  for (const [name, binding] of stored) {
     if (!isShared(name)) continue;
-    const binding = normalizeCollectionBinding(entry);
-    if (!binding.collection.subscribeChanges) {
-      throw new TypeError(`Collection '${name}' cannot be shared without subscribeChanges()`);
-    }
     bindings.set(name, binding);
     cleanups.push(
-      binding.collection.subscribeChanges((changes) => {
+      binding.collection.subscribeChanges!((changes) => {
         if ((sc._origin ?? sc._changeOrigin) === origin) return;
         const rows = pendingRows.get(name);
         if (rows) for (const change of changes) rows.push(change);
@@ -296,6 +396,8 @@ export function createWireAuthority(
       }),
     );
   }
+
+  endBatch(sc);
 
   /** The committed value of `key` as a patch. */
   const readKey = (key: string, txId: string): StatePatch => {
@@ -314,24 +416,32 @@ export function createWireAuthority(
       const name = patch.collection;
       const binding = bindings.get(name)!;
       const collection = binding.collection as AuthorityCollection;
+      const read = (id: unknown): unknown =>
+        collection.getCommitted ? collection.getCommitted(id) : collection.get!(id);
       const rows = out.get(name) ?? [];
       out.set(name, rows);
       if (rows[0]?.op === 'clear') continue;
-      const delta = decodeCollectionPatch(binding, patch);
+      let delta: CollectionDelta;
+      try {
+        delta = decodeCollectionPatch(binding, patch);
+      } catch {
+        // Nothing tells which row was meant.
+        delta = { op: 'clear' };
+      }
       if (delta.op !== 'clear' && collection.get) {
         const id = delta.op === 'delete' ? delta.id : idOf(binding, delta.item);
         const key = `${name}/${rowKeyOf(patch.op === 'delete' ? patch.id : (id ?? ''))}`;
         if (id !== undefined) {
           if (seen.has(key)) continue;
           seen.add(key);
-          const item = collection.get(id);
+          const item = read(id);
           rows.push(item === undefined ? { op: 'delete', id } : { op: 'upsert', item });
           continue;
         }
       }
       rows.length = 0;
       rows.push({ op: 'clear' });
-      for (const item of collection.values?.() ?? []) rows.push({ op: 'upsert', item });
+      for (const item of committedRows(binding)!) rows.push({ op: 'upsert', item });
     }
     return out;
   };
@@ -448,20 +558,57 @@ export function createWireAuthority(
     emit({ commit: commits, peer, sent });
   };
 
-  const writeAsSent = (frame: PatchFrame): void => {
-    // Decode everything first, which is where malformed rows fail.
-    const rows = frame.collections?.map((patch) => {
-      const binding = bindings.get(patch.collection)!;
-      return [binding, decodeCollectionPatch(binding, patch)] as const;
-    });
+  const isValid = (name: string, value: unknown): boolean => {
+    try {
+      return !Object.hasOwn(validate, name) || validate[name]!(value);
+    } catch (error) {
+      reportError(error);
+      return false;
+    }
+  };
+
+  /** Decodes rows, or names the key or collection for which a client sent something invalid. */
+  const examine = (sent: PatchFrame): DecodedRows | string => {
+    const values = new Map<string, unknown>();
+    for (const patch of sent.patches ?? []) {
+      const { key, op } = patch;
+      if (!Object.hasOwn(validate, key)) continue;
+      const now = (): unknown => (values.has(key) ? values.get(key) : readKey(key, '').value);
+      const value =
+        op === 'fields' ? mergeFields(now(), patch) : op === 'delete' ? undefined : patch.value;
+      if (!isValid(key, value)) return key;
+      values.set(key, value);
+    }
+    const rows: [CollectionBinding, CollectionDelta][] = [];
+    for (const patch of sent.collections ?? []) {
+      const name = patch.collection;
+      const binding = bindings.get(name)!;
+      try {
+        const delta = decodeCollectionPatch(binding, patch);
+        if (delta.op === 'upsert' && !isValid(name, delta.item)) return name;
+        rows.push([binding, delta]);
+      } catch (error) {
+        reportError(error);
+        return name;
+      }
+    }
+    return rows;
+  };
+
+  const refuseInvalid = (sent: PatchFrame, peer: Peer, name: string): void =>
+    refuse(sent, peer, 'INVALID_VALUE', { reason: `invalid value for '${name}'` });
+
+  const writeAsSent = (frame: PatchFrame, rows: DecodedRows): void => {
     sc._origin = origin;
     for (const patch of frame.patches ?? []) {
       applyRemoteStatePatch(sc, patch, local.resolve(patch.key));
     }
-    for (const [binding, delta] of rows ?? []) applyCollectionDelta(binding, delta);
+    for (const [binding, delta] of rows) applyCollectionDelta(binding, delta);
   };
 
-  const commit = (tx: Transaction, sent: PatchFrame, write?: () => void): void => {
+  /** Commits what `write` writes or, if it is not a function, what was sent. */
+  const commit = (tx: Transaction, sent: PatchFrame, write: (() => void) | DecodedRows): void => {
+    const asSent = typeof write !== 'function';
     // Values written before this transaction get the lower numbers.
     flush();
     const { txId } = sent;
@@ -471,7 +618,7 @@ export function createWireAuthority(
       try {
         sc._origin = undefined;
         let { patches = [], collections = [] } = sent;
-        if (write) {
+        if (!asSent) {
           write();
           // The frame has to tell the sender what became of everything that it wrote itself.
           const own = new Set(patches.map((p) => p.key));
@@ -482,7 +629,7 @@ export function createWireAuthority(
           patches = [...back.patches!, ...written];
           collections = back.collections!;
         } else {
-          writeAsSent(sent);
+          writeAsSent(sent, write);
         }
         const frame =
           patches.length || collections.length ? append(txId, patches, collections) : undefined;
@@ -492,12 +639,12 @@ export function createWireAuthority(
           frame,
           peer: tx.peer,
           sent,
-          outcome: !frame ? undefined : write || tx.repeated ? 'frame' : 'sent',
+          outcome: !frame ? undefined : !asSent || tx.repeated ? 'frame' : 'sent',
         });
       } catch (error) {
         // Whatever was written before it failed is part of the scope, so clients have to get it.
         sc._origin = undefined;
-        if (!write) {
+        if (asSent) {
           for (const { key } of sent.patches ?? []) {
             enqueueSetOrDelete(pending, key, readKey(key, txId).value);
           }
@@ -561,6 +708,11 @@ export function createWireAuthority(
       refuse(sent, peer, code);
       return;
     }
+    const invalid = onTransaction && examine(sent);
+    if (typeof invalid === 'string') {
+      refuseInvalid(sent, peer, invalid);
+      return;
+    }
     const isOpen = (): boolean => !disposed && undecided.get(txId) === tx;
     const tx: Transaction = {
       txId,
@@ -570,8 +722,14 @@ export function createWireAuthority(
       collections: sent.collections ?? [],
       accept(write) {
         if (!isOpen()) return false;
+        // What was sent may not fit anymore if others have written since.
+        const change = write ?? examine(sent);
         undecided.delete(txId);
-        commit(tx, sent, write);
+        if (typeof change !== 'string') commit(tx, sent, change);
+        else {
+          flush();
+          refuseInvalid(sent, tx.peer, change);
+        }
         return true;
       },
       reject(why, o) {
@@ -613,10 +771,7 @@ export function createWireAuthority(
     if (filter) for (const key of Object.keys(state)) if (!filter(key)) delete state[key];
     let collections: Record<string, unknown[]> | undefined;
     for (const [name, binding] of bindings) {
-      const rows = [...(binding.collection.values?.() ?? [])] as unknown[];
-      (collections ??= {})[name] = binding.encodeItem
-        ? rows.map((row) => binding.encodeItem!(row))
-        : rows;
+      (collections ??= {})[name] = encodeRows(binding)!;
     }
     const frame = shareFrame({
       v: WIRE_PROTOCOL_VERSION,
@@ -626,6 +781,48 @@ export function createWireAuthority(
       ...(collections ? { collections } : {}),
     });
     return (snapshot = { frame, views: new Map(), keys: keyed?.size, index: keyed?.reverse });
+  };
+
+  const checkpoint = (): WireCheckpoint => {
+    if (disposed) throw new Error('WireAuthority is disposed');
+    flush();
+    // Values of keys that nobody has registered yet are still waiting.
+    const state: HydratedState = { ...Object.fromEntries(sc._hydrated ?? []), ...dehydrate(sc) };
+    const deleted = new Set(sc._tombstones?.keys());
+    for (const key of Object.keys(options.atoms ?? {})) {
+      const { value } = readKey(key, '');
+      if (value === undefined) {
+        delete state[key];
+        deleted.add(key);
+      } else state[key] = value;
+    }
+    const collections: Record<string, readonly unknown[]> = {};
+    for (const [name, binding] of stored) {
+      const rows = encodeRows(binding);
+      if (rows) collections[name] = rows;
+    }
+    const decisions: WireDecision[] = [];
+    for (const [txId, { outcome, sent }] of decided) {
+      // Only the contents tell a repeat of the others, whose clients do not send them again.
+      if (sent) continue;
+      if (typeof outcome === 'object') {
+        const { code, reason, retryable } = outcome;
+        decisions.push({
+          txId,
+          code,
+          ...(reason !== undefined && { reason }),
+          ...(retryable !== undefined && { retryable }),
+        });
+      } else decisions.push(outcome === undefined ? { txId } : { txId, seq: outcome });
+    }
+    return {
+      logId,
+      seq: log.headSeq,
+      state,
+      deleted: [...deleted].toSorted(),
+      collections,
+      decisions,
+    };
   };
 
   const snapshotFor = (see: Filter | undefined): SnapshotFrame => {
@@ -676,6 +873,25 @@ export function createWireAuthority(
     else peer.send(snapshotFor(peer.filter));
   };
 
+  let silenceTimer: ReturnType<typeof setInterval> | undefined;
+  const checkSilence = (): void => {
+    for (const peer of peers) {
+      const mayBeSilent = peer.ready && !peer.negotiatedCapabilities.includes('heartbeat');
+      if (!mayBeSilent && ++peer.silent > SILENT_CHECKS) peer.close();
+    }
+  };
+  /** Runs the timer only while somebody is connected. */
+  const watchSilence = (): void => {
+    const { heartbeatTimeoutMs = 0 } = options;
+    if (peers.size > 0 && heartbeatTimeoutMs > 0) {
+      silenceTimer ??= setInterval(checkSilence, heartbeatTimeoutMs / SILENT_CHECKS);
+      (silenceTimer as { unref?: () => void }).unref?.();
+    } else {
+      clearInterval(silenceTimer);
+      silenceTimer = undefined;
+    }
+  };
+
   const connect = (adapter: WireFrameAdapter, peerOptions?: WirePeerOptions): WirePeerHandle => {
     if (disposed) throw new Error('WireAuthority is disposed');
     let unsubscribe: Unsubscribe | undefined;
@@ -686,6 +902,7 @@ export function createWireAuthority(
       ready: false,
       filter: peerOptions?.filter,
       joined: 0,
+      silent: 0,
       send(frame) {
         if (closed) return;
         try {
@@ -700,12 +917,23 @@ export function createWireAuthority(
         closed = true;
         peer.ready = false;
         peers.delete(peer);
+        watchSilence();
         unsubscribe?.();
+      },
+      close() {
+        peer.dispose();
+        try {
+          adapter.close?.();
+        } catch (error) {
+          reportError(error);
+        }
       },
     };
     peers.add(peer);
+    watchSilence();
     const receiveFrame = (frame: WireFrame): void => {
       if (closed || disposed) return;
+      peer.silent = 0;
       switch (frame.type) {
         case 'hello':
           peer.peerId = frame.peerId;
@@ -731,6 +959,7 @@ export function createWireAuthority(
       unsubscribe = adapter.subscribe(receiveFrame);
     } catch (error) {
       peers.delete(peer);
+      watchSilence();
       throw error;
     }
     // Its transport may have closed it at once.
@@ -763,11 +992,18 @@ export function createWireAuthority(
     connect,
     deleteKey(key) {
       if (disposed || !isShared(key)) return;
-      deleteKeyed(sc, key);
-      pending.set(key, { kind: 'delete' });
-      schedule();
+      // One commit, and an effect that writes a new value comes after it.
+      sc._batchDepth++;
+      try {
+        deleteKeyed(sc, key);
+        pending.set(key, { kind: 'delete' });
+        schedule();
+      } finally {
+        endBatch(sc);
+      }
     },
     flush,
+    checkpoint,
     dispose,
   };
 }

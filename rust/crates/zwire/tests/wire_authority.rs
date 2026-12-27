@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use zwire::RowEdit;
 use zwire::core::{CleanupFn, SyncCleanupFn};
 use zwire::prelude::*;
 use zwire::protocol::{WireError, sync_dehydrate};
@@ -71,6 +72,50 @@ impl Rng {
     }
     fn small(&self, n: u64) -> i64 {
         i64::try_from(self.below(n)).unwrap()
+    }
+}
+
+/// Changes of the transactional collection `table`.
+#[derive(Clone)]
+enum Change {
+    Upsert(Row),
+    Delete(i64),
+    Clear,
+}
+
+impl Change {
+    fn random(rng: &Rng, v: i64) -> Vec<Self> {
+        let mut changes = Vec::new();
+        if rng.below(6) == 0 {
+            changes.push(Self::Clear);
+        }
+        for _ in 0..=rng.below(3) {
+            let id = rng.small(5);
+            changes.push(if rng.below(3) == 0 {
+                Self::Delete(id)
+            } else {
+                Self::Upsert(Row { id, v })
+            });
+        }
+        changes
+    }
+    fn apply(changes: &[Self], table: &mut RowEdit<'_, Row, i64>) {
+        for change in changes {
+            match change {
+                Self::Upsert(row) => table.upsert(row.clone()),
+                Self::Delete(id) => drop(table.delete(id)),
+                Self::Clear => table.clear(),
+            }
+        }
+    }
+    fn patches(changes: &[Self]) -> Vec<CollectionPatch> {
+        let origin = PatchOrigin::Local;
+        let patch = |change: &Self| match change {
+            Self::Upsert(row) => CollectionPatch::upsert("table", row.to_wire(), origin, ""),
+            Self::Delete(id) => CollectionPatch::delete("table", WireValue::Int(*id), origin, ""),
+            Self::Clear => CollectionPatch::clear("table", origin, ""),
+        };
+        changes.iter().map(patch).collect()
     }
 }
 
@@ -162,6 +207,7 @@ mod local_types {
 
     pub(super) type Rows =
         ReactiveCollection<Row, i64, fn(&Row) -> i64, fn(&Row, &Row) -> core::cmp::Ordering>;
+    pub(super) type Table = TransactionalCollection<Row, i64>;
     pub(super) type Counter = Rc<RefCell<BTreeMap<String, u32>>>;
     pub(super) type Later = Rc<RefCell<Vec<WireTransaction>>>;
 
@@ -187,15 +233,19 @@ mod local_types {
         key: &str,
         atom: Atom<WireValue>,
         value: i64,
+        (table, changes): (&Table, Vec<Change>),
         answered: &Counter,
     ) {
         let mut layer = OptimisticLayer::new(scope);
         layer.update(atom, move |_| WireValue::Int(value));
+        let rows = Change::patches(&changes);
+        table.optimistic(&mut layer, move |table| Change::apply(&changes, table));
         let settled = Rc::new(RefCell::new(layer));
         let reverted = Rc::clone(&settled);
         let (done, undone) = (Rc::clone(answered), Rc::clone(answered));
-        session.send_optimistic(
+        session.send_optimistic_with_collections(
             vec![(key.to_owned(), WireValue::Int(value))],
+            rows,
             SettlementCallbacks::new(
                 move |apply| {
                     count(&done, "answers");
@@ -258,6 +308,7 @@ mod sync_types {
 
     pub(super) type Rows =
         SyncReactiveCollection<Row, i64, fn(&Row) -> i64, fn(&Row, &Row) -> core::cmp::Ordering>;
+    pub(super) type Table = SyncTransactionalCollection<Row, i64>;
     pub(super) type Counter = Arc<Mutex<BTreeMap<String, u32>>>;
     pub(super) type Later = Arc<Mutex<Vec<SyncWireTransaction>>>;
 
@@ -283,20 +334,24 @@ mod sync_types {
         key: &str,
         atom: SyncAtom<WireValue>,
         value: i64,
+        (table, changes): (&Table, Vec<Change>),
         answered: &Counter,
     ) {
         let mut layer = SyncOptimisticLayer::new(scope);
         layer.update(atom, move |_| WireValue::Int(value));
+        let rows = Change::patches(&changes);
+        table.optimistic(&mut layer, move |table| Change::apply(&changes, table));
         let settled = Arc::new(Mutex::new(layer));
         let reverted = Arc::clone(&settled);
         let (done, undone) = (Arc::clone(answered), Arc::clone(answered));
-        session.send_optimistic(
+        session.send_optimistic_with_collections(
             vec![StatePatch::set(
                 key,
                 WireValue::Int(value),
                 PatchOrigin::Local,
                 "",
             )],
+            rows,
             SyncSettlementCallbacks::new(
                 move |apply| {
                     count(&done, "answers");
@@ -325,6 +380,7 @@ macro_rules! random_runs {
                 atoms: [$atom<WireValue>; 3],
                 object: $atom<WireValue>,
                 rows: Rows,
+                table: Table,
             }
 
             impl Node {
@@ -334,19 +390,25 @@ macro_rules! random_runs {
                         atoms: KEYS.map(|key| $hydratable(&scope, key, WireValue::Int(0))),
                         object: $hydratable(&scope, "obj", object(&[("p", 0), ("q", 0)])),
                         rows: Rows::new(&scope, |row| row.id, |a, b| a.id.cmp(&b.id)),
+                        table: Table::new(&scope, |row| row.id, |a, b| a.id.cmp(&b.id)),
                         scope,
                     }
                 }
-                fn state(&self) -> (BTreeMap<String, WireValue>, Vec<Row>) {
+                fn state(&self) -> (BTreeMap<String, WireValue>, Vec<Row>, Vec<Row>) {
                     let rows = self.rows.get_range(0, usize::MAX);
-                    ($dehydrate(&self.scope), rows)
+                    let table = self.table.get_range(0, usize::MAX);
+                    ($dehydrate(&self.scope), rows, table)
                 }
                 fn write(&self, rng: &Rng, clock: i64) {
                     let row = |rng: &Rng| Row {
                         id: rng.small(5),
                         v: clock,
                     };
-                    match rng.below(6) {
+                    match rng.below(8) {
+                        6 | 7 => {
+                            let changes = Change::random(rng, clock);
+                            self.table.edit(|table| Change::apply(&changes, table));
+                        }
                         0 | 1 => self
                             .scope
                             .set(self.atoms[rng.index(3)], WireValue::Int(clock)),
@@ -419,6 +481,7 @@ macro_rules! random_runs {
                     2 | 3 => {
                         let scope = node.scope.clone();
                         let (c, object, rows) = (node.atoms[2], node.object, node.rows.clone());
+                        let table = node.table.clone();
                         let rng = Arc::clone(rng);
                         tx.accept_with(move || {
                             let next = scope.get(c).as_i64().unwrap() + 1000;
@@ -433,6 +496,10 @@ macro_rules! random_runs {
                                     v: -rng.small(99),
                                 });
                             }
+                            if rng.below(2) == 0 {
+                                let changes = Change::random(&rng, -rng.small(99));
+                                table.edit(|table| Change::apply(&changes, table));
+                            }
                         });
                     }
                     _ => tx.accept(),
@@ -441,21 +508,31 @@ macro_rules! random_runs {
 
             fn run(seed: u64, steps: u32, decides: bool) {
                 let rng = Rng::new(seed);
-                let server = Rc::new(Node::new());
-                let (seen, later) = (Counter::default(), Later::default());
-                let now = Later::default();
-                let mut options = $authority_options::new()
-                    .replay_size(1 + rng.index(12))
-                    .bind_collection("rows", server.rows.clone());
-                if decides {
-                    let (seen, later, now, rng) =
-                        (seen.clone(), later.clone(), now.clone(), Arc::clone(&rng));
-                    options = options.on_transaction(move |tx| {
-                        count(&seen, tx.tx_id());
-                        keep(if rng.below(3) == 0 { &later } else { &now }, tx);
-                    });
-                }
-                let authority = $create_authority(&server.scope, options);
+                let mut server = Rc::new(Node::new());
+                let (now, later) = (Later::default(), Later::default());
+                // How often each transaction was decided.
+                let mut decided = BTreeMap::<String, u32>::new();
+                let start = |server: &Node, restore: Option<(WireCheckpoint, bool)>| {
+                    let mut options = $authority_options::new()
+                        .replay_size(1 + rng.index(12))
+                        .bind_collection("rows", server.rows.clone())
+                        .bind_collection("table", server.table.clone());
+                    if let Some((from, same_log)) = restore {
+                        if same_log {
+                            options = options.log_id(&from.log_id);
+                        }
+                        options = options.restore(from);
+                    }
+                    if decides {
+                        let (later, now, rng) = (later.clone(), now.clone(), Arc::clone(&rng));
+                        options = options.on_transaction(move |tx| {
+                            keep(if rng.below(3) == 0 { &later } else { &now }, tx);
+                        });
+                    }
+                    $create_authority(&server.scope, options)
+                };
+                let mut authority = start(&server, None);
+                let mut saved = (authority.checkpoint().to_json(), decided.clone());
                 let clients: Vec<Client> = (0..3)
                     .map(|i| {
                         let node = Node::new();
@@ -465,6 +542,7 @@ macro_rules! random_runs {
                         let options = $session_options::new()
                             .peer_id(format!("c{i}"))
                             .bind_collection("rows", node.rows.clone())
+                            .bind_collection("table", node.table.clone())
                             .on_rejected(|_| {})
                             .max_gap_buffer(1 + rng.index(8));
                         Client {
@@ -482,10 +560,13 @@ macro_rules! random_runs {
                 for client in &clients {
                     client.open(&authority);
                 }
-                let decide_now = || {
-                    while waiting(&now) > 0 {
-                        decide(&server, &rng, take(&now, 0));
-                    }
+                let decide_at = |server: &Rc<Node>,
+                                 from: &Later,
+                                 at: usize,
+                                 decided: &mut BTreeMap<String, u32>| {
+                    let tx = take(from, at);
+                    *decided.entry(tx.tx_id().to_owned()).or_default() += 1;
+                    decide(server, &rng, tx);
                 };
                 for clock in 1..=i64::from(steps) {
                     let client = &clients[rng.index(3)];
@@ -503,6 +584,7 @@ macro_rules! random_runs {
                                 KEYS[at],
                                 node.atoms[at],
                                 clock,
+                                (&node.table, Change::random(&rng, clock)),
                                 answered,
                             );
                         }
@@ -510,11 +592,36 @@ macro_rules! random_runs {
                         9 if !client.is_open() => client.open(&authority),
                         10 if waiting(&later) > 0 => {
                             let at = rng.index(waiting(&later));
-                            decide(&server, &rng, take(&later, at));
+                            decide_at(&server, &later, at, &mut decided);
+                        }
+                        11 if rng.below(4) == 0 => {
+                            // Another process takes over, in time or after a crash that loses
+                            // some commits.
+                            let crashed = rng.below(3) == 0;
+                            if !crashed {
+                                saved = (authority.checkpoint().to_json(), decided);
+                            }
+                            decided = saved.1.clone();
+                            authority.dispose();
+                            for client in &clients {
+                                client.close();
+                            }
+                            while waiting(&later) > 0 {
+                                drop(take(&later, 0));
+                            }
+                            server = Rc::new(Node::new());
+                            let from = WireCheckpoint::from_json(&saved.0).unwrap();
+                            let same_log = !crashed && rng.below(2) == 0;
+                            authority = start(&server, Some((from, same_log)));
+                        }
+                        12 if rng.below(4) == 0 => {
+                            saved = (authority.checkpoint().to_json(), decided.clone());
                         }
                         _ => client.step(&rng),
                     }
-                    decide_now();
+                    while waiting(&now) > 0 {
+                        decide_at(&server, &now, 0, &mut decided);
+                    }
                 }
                 for client in clients.iter().filter(|c| !c.is_open()) {
                     client.open(&authority);
@@ -522,12 +629,14 @@ macro_rules! random_runs {
                 let mut left = 100_000;
                 while waiting(&later) > 0 || clients.iter().any(|c| !c.line.is_idle()) {
                     if waiting(&later) > 0 {
-                        decide(&server, &rng, take(&later, 0));
+                        decide_at(&server, &later, 0, &mut decided);
                     }
                     for client in &clients {
                         client.step(&rng);
                     }
-                    decide_now();
+                    while waiting(&now) > 0 {
+                        decide_at(&server, &now, 0, &mut decided);
+                    }
                     left -= 1;
                     assert!(left > 0, "seed {seed}: never settles");
                 }
@@ -551,7 +660,7 @@ macro_rules! random_runs {
                     let answers = counts(&client.answered).remove("answers").unwrap_or(0);
                     assert_eq!(answers, client.optimistic.get(), "{at}");
                 }
-                for (tx_id, times) in counts(&seen) {
+                for (tx_id, times) in decided {
                     assert_eq!(times, 1, "seed {seed}: {tx_id} was decided {times} times");
                 }
             }
@@ -915,6 +1024,68 @@ fn a_filtered_client_neither_sees_nor_writes_the_rest() {
     ));
 }
 
+/// A snapshot replaces the rows of a client, so none of the committed ones may be missing.
+#[test]
+fn a_snapshot_has_every_committed_row_and_no_other() {
+    const fn row(id: i64, v: i64) -> Row {
+        Row { id, v }
+    }
+    let stored = || [row(0, 0), row(2, 1), row(1, 1)];
+    let expected = [row(1, 1), row(2, 1), row(0, 0)].map(|r| r.to_wire());
+    let by_id = |a: &Row, b: &Row| a.id.cmp(&b.id);
+    let shown = |r: &Row| r.v > 0;
+
+    let scope = Scope::new();
+    let incremental = ReactiveCollection::with_filter(&scope, |r: &Row| r.id, by_id, shown);
+    let pure = PureReactiveCollection::with_filter(&scope, |r: &Row| r.id, |r: &Row| r.id, shown);
+    let edited = TransactionalCollection::with_filter(&scope, |r: &Row| r.id, by_id, shown);
+    incremental.upsert_many(stored());
+    pure.upsert_many(stored());
+    edited.edit(|rows| stored().into_iter().for_each(|r| rows.upsert(r)));
+    let mut layer = OptimisticLayer::new(&scope);
+    edited.optimistic(&mut layer, |rows| {
+        rows.upsert(row(3, 1));
+        rows.delete(&1);
+    });
+    assert_eq!(edited.get_range(0, 9), [row(2, 1), row(3, 1)]);
+    assert_eq!(
+        CollectionBridgeTarget::snapshot_wire(&incremental),
+        expected
+    );
+    assert_eq!(CollectionBridgeTarget::snapshot_wire(&pure), expected);
+    assert_eq!(CollectionBridgeTarget::snapshot_wire(&edited), expected);
+    // Also while the index is behind, as it is during a settlement.
+    let read = edited.clone();
+    layer.settle_with(|| {
+        edited.edit(|rows| {
+            rows.upsert(row(0, 9));
+            rows.upsert(row(4, 0));
+            rows.delete(&2);
+        });
+        let now = [row(0, 9), row(1, 1), row(4, 0)].map(|r| r.to_wire());
+        assert_eq!(CollectionBridgeTarget::snapshot_wire(&read), now);
+    });
+
+    let scope = SyncScope::new();
+    let incremental = SyncReactiveCollection::with_filter(&scope, |r: &Row| r.id, by_id, shown);
+    let pure =
+        SyncPureReactiveCollection::with_filter(&scope, |r: &Row| r.id, |r: &Row| r.id, shown);
+    let edited = SyncTransactionalCollection::with_filter(&scope, |r: &Row| r.id, by_id, shown);
+    incremental.upsert_many(stored());
+    pure.upsert_many(stored());
+    edited.edit(|rows| stored().into_iter().for_each(|r| rows.upsert(r)));
+    let mut layer = SyncOptimisticLayer::new(&scope);
+    edited.optimistic(&mut layer, |rows| rows.upsert(row(3, 1)));
+    assert_eq!(edited.len(), 4);
+    let snapshots = [
+        SyncCollectionBridgeTarget::snapshot_wire(&incremental),
+        SyncCollectionBridgeTarget::snapshot_wire(&pure),
+        SyncCollectionBridgeTarget::snapshot_wire(&edited),
+    ];
+    assert_eq!(snapshots, [expected.clone(), expected.clone(), expected]);
+    layer.revert();
+}
+
 #[test]
 fn a_dropped_or_panicking_decision_refuses_the_transaction() {
     let scope = SyncScope::new();
@@ -1142,3 +1313,149 @@ fn concurrent_writers_and_clients_converge() {
         }
     }
 }
+
+type Errors = Arc<Mutex<Vec<String>>>;
+
+fn watch_errors(scope: &Scope, errors: Errors) -> HookGuard {
+    use zwire::core::internal::{ScopeInstrumentation, register_instrumentation};
+    let on_error = move |error: &str, _| errors.lock().unwrap().push(error.to_owned());
+    register_instrumentation(
+        scope,
+        ScopeInstrumentation {
+            on_error: Some(Rc::new(on_error)),
+            ..ScopeInstrumentation::default()
+        },
+    )
+}
+
+fn watch_sync_errors(scope: &SyncScope, errors: Errors) -> SyncHookGuard {
+    scope.on_error(move |error, _| errors.lock().unwrap().push(error.to_owned()))
+}
+
+/// What a restored authority shares, hides, and makes of it all, and what it refuses.
+macro_rules! restarts {
+    ($name:ident, $scope:ident, $hydratable:ident, $table:ident, $rows:ident, $create:ident,
+     $options:ident, $dehydrate:ident, $watch:ident) => {
+        #[test]
+        fn $name() {
+            let node = || {
+                let scope = $scope::new();
+                let x = $hydratable(&scope, "x", 0i64);
+                let doubled = $hydratable(&scope, "doubled", 0i64);
+                let secret = $hydratable(&scope, "secret", 0i64);
+                let gone = $hydratable(&scope, "gone", 1i64);
+                let table = $table::new(&scope, |r: &Row| r.id, |a, b| a.id.cmp(&b.id));
+                let rows: $rows<Row, i64, _, _, _> = $rows::with_filter(
+                    &scope,
+                    |r: &Row| r.id,
+                    |a: &Row, b: &Row| a.id.cmp(&b.id),
+                    |r: &Row| r.v > 0,
+                );
+                rows.upsert(Row { id: 9, v: 9 });
+                (scope, x, doubled, secret, gone, table, rows)
+            };
+            let options = |table: &$table<Row, i64>| {
+                $options::new()
+                    .filter(|key| key != "secret" && key != "table")
+                    .bind_collection("table", table.clone())
+            };
+            let (scope, x, doubled, secret, _, table, rows) = node();
+            let first = $create(
+                &scope,
+                options(&table)
+                    .log_id("one")
+                    .bind_collection("rows", rows.clone()),
+            );
+            scope.set(x, 1);
+            scope.set(secret, 7);
+            table.edit(|rows| rows.upsert(Row { id: 1, v: 1 }));
+            rows.upsert(Row { id: 2, v: -2 });
+            first.delete_key("gone");
+            assert_eq!(first.head_seq(), 3, "what is hidden has no number");
+            // What was just written is part of it.
+            let taken = scope.batch(|| {
+                scope.set(x, 2);
+                first.checkpoint()
+            });
+            assert_eq!(taken.seq, 4);
+            assert_eq!(taken.state["x"], WireValue::Int(2));
+            assert_eq!(taken.state["secret"], WireValue::Int(7));
+            assert_eq!(taken.deleted, ["gone"]);
+            assert_eq!(taken.collections["table"].len(), 1);
+            assert_eq!(taken.collections["rows"].len(), 2, "also the filtered row");
+            drop(first);
+            let _ = doubled;
+
+            for log_id in [None, Some("one")] {
+                let (scope, x, doubled, secret, _, table, rows) = node();
+                let writer = scope.downgrade();
+                let _effect = scope.effect(move |cx| {
+                    let x = cx.get(x);
+                    writer.upgrade()?.set(doubled, x * 2);
+                    None
+                });
+                let mut options = options(&table)
+                    .bind_collection("rows", rows.clone())
+                    .restore(taken.clone());
+                if let Some(log_id) = log_id {
+                    options = options.log_id(log_id);
+                }
+                let next = $create(&scope, options);
+                next.flush();
+                let before = if log_id.is_some() { 4 } else { 0 };
+                // Restoring is no commit, but clients have to learn what effects make of it.
+                assert_eq!(next.head_seq(), before + 1, "{log_id:?}");
+                assert_eq!((scope.get(x), scope.get(doubled)), (2, 4));
+                assert_eq!(scope.get(secret), 7);
+                assert!(!$dehydrate(&scope).contains_key("gone"));
+                assert_eq!(table.get_range(0, 9), [Row { id: 1, v: 1 }]);
+                assert_eq!(rows.get_range(0, 9), [Row { id: 9, v: 9 }]);
+                let again = next.checkpoint();
+                assert_eq!(again.collections, taken.collections);
+                assert_eq!(again.deleted, taken.deleted);
+            }
+
+            // Keys may be registered later, and what does not decode is left out and reported.
+            let scope = $scope::new();
+            let mut broken = taken.clone();
+            let row = WireValue::from_json(r#"{"id":1}"#).unwrap();
+            broken.collections.insert("table".to_owned(), vec![row]);
+            let table = $table::new(&scope, |r: &Row| r.id, |a, b| a.id.cmp(&b.id));
+            table.edit(|rows| rows.upsert(Row { id: 5, v: 5 }));
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            let _watch = $watch(&scope, Arc::clone(&errors));
+            let next = $create(&scope, options(&table).restore(broken));
+            assert_eq!(table.get_range(0, 9), [Row { id: 5, v: 5 }]);
+            let errors = core::mem::take(&mut *errors.lock().unwrap());
+            assert!(
+                errors.len() == 1 && errors[0].contains("'table'"),
+                "{errors:?}"
+            );
+            assert_eq!(next.checkpoint().state, taken.state);
+            assert_eq!(scope.get($hydratable(&scope, "x", 0i64)), 2);
+        }
+    };
+}
+
+restarts!(
+    a_restored_authority_goes_on,
+    Scope,
+    hydratable,
+    TransactionalCollection,
+    ReactiveCollection,
+    create_wire_authority,
+    WireAuthorityOptions,
+    dehydrate,
+    watch_errors
+);
+restarts!(
+    a_restored_sync_authority_goes_on,
+    SyncScope,
+    sync_hydratable,
+    SyncTransactionalCollection,
+    SyncReactiveCollection,
+    create_sync_wire_authority,
+    SyncWireAuthorityOptions,
+    sync_dehydrate,
+    watch_sync_errors
+);

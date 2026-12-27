@@ -1,0 +1,8 @@
+- **Protocol** — A session replaces a connection whose peer does not answer its heartbeat: `WireFrameAdapter` gains the optional `reconnect()`, which the WebSocket and EventSource frame adapters and `useWireSession` support. Before, only `onHeartbeatTimeout` was called and the session stayed on the dead connection.
+- **Protocol** — `createWireAuthority` disconnects silent clients with `heartbeatTimeoutMs`, and calls the optional `close()` of their adapter.
+- **Protocol** — A full offline queue of a frame adapter no longer drops `hello` and `resume`, which left the session without updates after more than `maxPending` writes. Of each kind of control frame, only the latest is kept.
+- **Protocol** — A client whose first `hello` or `snapshot` got lost asks for a snapshot when it reconnects. It used to resume from LSN 0 and miss the initial state of the server, in TypeScript and Rust.
+- **Protocol** — `authority.deleteKey()` makes one commit instead of two, and an effect that writes a new value in response is no longer overtaken by the deletion on clients.
+- **Protocol** — Snapshots have every committed row of a collection, also those that its filter hides, and no uncommitted ones, in TypeScript and Rust. An authority over a `TransactionalCollection` used to send no rows at all in TypeScript.
+- **Collections** — `TransactionalCollection` gains `values()`, iteration, and `getCommitted(id)`. Both it and `QueryCollection` gain `rows()`, which includes the rows that the filter hides. In Rust, `iter_all()` does the same for the collections of `zwire-collections`.
+- **Rust** — A `SyncWireSession` no longer loses rows that were written in the same batch as a `clear` when the authority confirms them.
