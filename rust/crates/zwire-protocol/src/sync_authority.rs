@@ -58,6 +58,7 @@ pub struct SyncWireAuthorityOptions {
     restore: Option<WireCheckpoint>,
     replay_size: usize,
     history_size: usize,
+    max_undecided: usize,
     peer_id: Option<String>,
     capabilities: Vec<WireCapability>,
     collections: BTreeMap<String, Arc<dyn SyncCollectionBridgeTarget>>,
@@ -76,6 +77,7 @@ impl Default for SyncWireAuthorityOptions {
             restore: None,
             replay_size: 1024,
             history_size: 8192,
+            max_undecided: 8192,
             peer_id: None,
             capabilities: vec![
                 WireCapability::Ack,
@@ -103,6 +105,7 @@ impl fmt::Debug for SyncWireAuthorityOptions {
             .field("initial_seq", &self.initial_seq)
             .field("replay_size", &self.replay_size)
             .field("history_size", &self.history_size)
+            .field("max_undecided", &self.max_undecided)
             .finish_non_exhaustive()
     }
 }
@@ -147,6 +150,14 @@ impl SyncWireAuthorityOptions {
     /// Decided transactions kept to recognize repeated ones (8192 by default).
     pub const fn history_size(mut self, transactions: usize) -> Self {
         self.history_size = transactions;
+        self
+    }
+
+    /// Transactions of one connection that may wait for the decision of [`Self::on_transaction`]
+    /// (8192 by default). While there are that many, further ones are refused with
+    /// [`WireErrorCode::RateLimited`].
+    pub const fn max_undecided(mut self, transactions: usize) -> Self {
+        self.max_undecided = transactions;
         self
     }
 
@@ -208,6 +219,7 @@ impl SyncWireAuthorityOptions {
 }
 
 struct Peer {
+    id: u64,
     adapter: Box<dyn SyncWireFrameAdapter>,
     filter: Option<Filter>,
     link: Mutex<Link>,
@@ -239,6 +251,8 @@ struct Open {
     sent: Arc<SentTx>,
     /// Sent more than once, and maybe not with the same contents.
     repeated: bool,
+    /// Whether it waits for the application, and counts for `peer`.
+    undecided: bool,
 }
 
 /// How the transaction of a client was written.
@@ -284,6 +298,16 @@ struct Ledger {
 }
 
 impl Ledger {
+    /// The application has decided on a transaction, or will not be asked. It may take until its turn
+    /// in the log before it is closed.
+    fn stop_waiting(&mut self, tx_id: &str) {
+        if let Some(open) = self.open.get_mut(tx_id)
+            && core::mem::take(&mut open.undecided)
+        {
+            lock(&open.peer.link).undecided -= 1;
+        }
+    }
+
     /// Closes a transaction, if it is still open.
     fn decide(&mut self, tx_id: &str, decision: Decision) -> Option<Open> {
         let open = self.open.remove(tx_id)?;
@@ -307,6 +331,9 @@ struct Inner {
     heartbeat_ms: Option<u64>,
     mk_tx_id: Arc<dyn Fn() -> String + Send + Sync>,
     on_transaction: Option<OnTransaction>,
+    max_undecided: usize,
+    /// Number of connections so far.
+    connections: AtomicU64,
     ledger: Mutex<Ledger>,
     /// Replaced when it changes, so that sending needs no copy.
     peers: Mutex<Arc<[Arc<Peer>]>>,
@@ -794,7 +821,7 @@ impl Inner {
         };
         let sent = Arc::new(sent);
         let trusted = lock(&peer.link).repeats();
-        {
+        let is_full = {
             let mut ledger = lock(&self.ledger);
             if ledger.log.is_repeat(&sent, trusted) {
                 drop(ledger);
@@ -804,6 +831,10 @@ impl Inner {
             }
             if let Some(open) = ledger.open.get_mut(&sent.tx_id) {
                 open.repeated = true;
+                if open.undecided {
+                    lock(&open.peer.link).undecided -= 1;
+                    lock(&peer.link).undecided += 1;
+                }
                 let earlier = core::mem::replace(&mut open.peer, Arc::clone(peer));
                 drop(ledger);
                 drop(earlier);
@@ -813,26 +844,34 @@ impl Inner {
                 peer: Arc::clone(peer),
                 sent: Arc::clone(&sent),
                 repeated: false,
+                undecided: self.on_transaction.is_some(),
             };
+            let mut link = lock(&peer.link);
+            link.undecided += usize::from(open.undecided);
             ledger.open.insert(sent.tx_id.clone(), open);
-        }
-        if let Some(code) = self.refusal_of(&scope, peer, &sent) {
-            self.run(Task::Refuse {
-                tx_id: sent.tx_id.clone(),
-                decision: Decision::Refused {
-                    code,
-                    reason: None,
-                    retryable: None,
-                },
+            link.undecided > self.max_undecided
+        };
+        let refuse = |decision| {
+            let tx_id = sent.tx_id.clone();
+            lock(&self.ledger).stop_waiting(&tx_id);
+            self.run(Task::Refuse { tx_id, decision });
+        };
+        if is_full {
+            refuse(Decision::too_many());
+        } else if let Some(code) = self.refusal_of(&scope, peer, &sent) {
+            refuse(Decision::Refused {
+                code,
+                reason: None,
+                retryable: None,
             });
         } else if let Some(on_transaction) = &self.on_transaction {
             if let Some(decision) = self.invalid(&scope, &sent) {
-                let tx_id = sent.tx_id.clone();
-                self.run(Task::Refuse { tx_id, decision });
+                refuse(decision);
                 return;
             }
             on_transaction(SyncWireTransaction {
                 sent,
+                connection: peer.id,
                 authority: Some(Arc::downgrade(self)),
             });
         } else {
@@ -965,6 +1004,7 @@ impl Inner {
 #[must_use = "accept or reject the transaction; dropping it rejects it"]
 pub struct SyncWireTransaction {
     sent: Arc<SentTx>,
+    connection: u64,
     /// `None` once it is decided.
     authority: Option<Weak<Inner>>,
 }
@@ -983,6 +1023,12 @@ impl SyncWireTransaction {
         &self.sent.tx_id
     }
 
+    /// Connection that it came from: the [`SyncWirePeer::connection_id`] of its client. If the client
+    /// comes back and repeats it before it is decided, its new connection gets the answer.
+    pub const fn connection_id(&self) -> u64 {
+        self.connection
+    }
+
     /// Changes of keys to commit.
     pub fn patches(&self) -> &[StatePatch] {
         &self.sent.patches
@@ -994,7 +1040,9 @@ impl SyncWireTransaction {
     }
 
     fn take(&mut self) -> Option<Arc<Inner>> {
-        self.authority.take()?.upgrade()
+        let authority = self.authority.take()?.upgrade()?;
+        lock(&authority.ledger).stop_waiting(&self.sent.tx_id);
+        Some(authority)
     }
 
     /// Commits what the client sent.
@@ -1054,6 +1102,11 @@ impl fmt::Debug for SyncWirePeer {
 }
 
 impl SyncWirePeer {
+    /// Tells the connections of one authority apart. A client that comes back gets a new one.
+    pub fn connection_id(&self) -> u64 {
+        self.peer.id
+    }
+
     /// Name the client gave itself, once it said `hello`.
     pub fn peer_id(&self) -> Option<String> {
         lock(&self.peer.link).name.clone()
@@ -1146,6 +1199,7 @@ impl SyncWireAuthority {
         filter: Option<Filter>,
     ) -> SyncWirePeer {
         let peer = Arc::new(Peer {
+            id: self.inner.connections.fetch_add(1, Ordering::Relaxed) + 1,
             adapter,
             filter,
             link: Mutex::new(Link::new()),
@@ -1278,6 +1332,8 @@ pub fn create_sync_wire_authority(
         heartbeat_ms: options.heartbeat_ms,
         mk_tx_id,
         on_transaction: options.on_transaction,
+        max_undecided: options.max_undecided.max(1),
+        connections: AtomicU64::new(0),
         ledger: Mutex::new(Ledger {
             log: AuthorityLog::new(
                 options.initial_seq.or(head).unwrap_or(0),

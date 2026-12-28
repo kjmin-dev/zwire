@@ -112,6 +112,8 @@ pub async fn handle_socket(socket: WebSocket, room: Arc<SyncWireAuthority>) {
 }
 ```
 
+같은 서버를 의존성 없이 TCP로 구현한 코드는 [Rust ↔ TypeScript 예제](/examples/rust-ts-sync/)에 있습니다.
+
 클라이언트가 느려 무제한 큐가 부담된다면 유한 채널을 쓰고, 가득 차면 연결을 닫으세요. 다시 연결하면 놓친 커밋을 받습니다.
 
 ### 트랜잭션 승인과 거절
@@ -127,6 +129,29 @@ pub async fn handle_socket(socket: WebSocket, room: Arc<SyncWireAuthority>) {
 거절된 옵티미스틱 트랜잭션은 해당 레이어로, 거절된 일반 쓰기는 `on_rejected` / `onRejected`로 클라이언트에 알려집니다.
 
 일부 키만 읽고 쓰게 하려면 `room.connect_filtered(adapter, filter)`로 연결하세요. 권한이 같은 클라이언트끼리 하나의 `filter`를 공유하면 인코딩된 프레임도 공유합니다.
+
+### 클라이언트별 제한
+
+- **결정을 기다리는 트랜잭션 수:** 데이터베이스 조회처럼 결정에 시간이 걸리면, 클라이언트가 결정보다 빠르게 트랜잭션을 보낼 수 있습니다. 한 연결에서 `max_undecided` / `maxUndecided`개(기본 8192개)가 결정을 기다리는 동안 새 트랜잭션은 `RATE_LIMITED`로 거절됩니다. 다른 클라이언트에는 영향이 없습니다.
+- **속도:** 트랜잭션에서 어느 연결로 들어왔는지 알 수 있습니다. Rust의 `tx.connection_id()`는 `connect`가 반환한 `SyncWirePeer`의 값과 같고, TypeScript의 `tx.peer`는 그 핸들 자체입니다. 연결별로 세어 지나친 요청을 거절하세요:
+
+```ts
+import { type WirePeerHandle, type WireTransaction } from '@zwire/core/protocol/authority';
+
+const spent = new WeakMap<WirePeerHandle, { second: number; count: number }>();
+
+function decide(tx: WireTransaction): void {
+  const second = Math.floor(Date.now() / 1000);
+  let now = spent.get(tx.peer);
+  if (now?.second !== second) spent.set(tx.peer, (now = { second, count: 0 }));
+  if (++now.count > 100) tx.reject('RATE_LIMITED', { retryable: true });
+  else tx.accept();
+}
+```
+
+- **크기와 개수:** 메시지 크기는 서버가 읽는 곳에서(예: WebSocket의 `max_message_size`), 사용자별 연결 수는 인증하는 곳에서 제한하세요. 새 연결은 한도를 처음부터 다시 셉니다.
+
+거절된 트랜잭션은 클라이언트에서 취소되며, 응답이 `retryable`이면 다시 시도하도록 안내할 수 있습니다. 오프라인에서 작업한 클라이언트는 돌아올 때 한꺼번에 보내므로 한도에 여유를 두세요.
 
 ---
 
@@ -233,6 +258,7 @@ const session = createWireSession(scope, adapter, {
 - **"한 번만 적용"은 마지막 체크포인트까지 보장:** 권한 노드는 결정을 기억하며(`historySize`, 기본 8192개 트랜잭션), 체크포인트에는 상태와 결정이 함께 들어갑니다. 비정상 종료되면 체크포인트 이후의 커밋은 그 결정과 함께 사라집니다. 이때 응답을 받지 못한 클라이언트는 트랜잭션을 다시 보내고 새 권한 노드가 다시 결정하지만, 이미 응답을 받은 클라이언트는 다시 보내지 않습니다. 커밋을 하나도 잃으면 안 된다면 `tx.accept()`를 호출하기 전에 체크포인트나 변경 내용을 저장하세요.
 - **체크포인트는 트랜잭션 사이에 생성:** 멀티스레드 Rust 서버에서는 그 순간 다른 스레드가 쓰거나 프레임을 전달하지 않아야 합니다.
 - **끊긴 연결을 양쪽에서 감지:** `heartbeatMs`를 지정하면 클라이언트가 핑을 보냅니다. 핑에 응답이 없으면 어댑터에 `reconnect()`가 있는 클라이언트는 연결을 교체하며, `@zwire/core/protocol/transports`의 어댑터가 이를 지원합니다. TypeScript 서버에서는 `heartbeatTimeoutMs`가 응답 없는 클라이언트의 연결을 끊고, Rust에서는 읽기에 타임아웃을 두세요.
+- **클라이언트 하나가 쓸 수 있는 자원 제한:** `maxUndecided`, 속도, 메시지 크기를 지정하세요([클라이언트별 제한](#클라이언트별-제한)).
 - **연결 끊김 시간에 맞춘 리플레이 로그 크기 산정:** 모바일 일시 단절 시 스냅샷 재전송을 피할 만큼 `replaySize`(기본 커밋 1024개)를 크게 잡되, 윈도우 밖 `afterSeq`는 자동으로 `snapshot` 폴백됩니다.
 - **64비트 `WireSeq` (`number | bigint`) 무손실 유지:** 서버가 `2^53 - 1`을 초과하는 64비트 DB/Snowflake LSN을 사용한다면 `lastAppliedSeq`를 `Number(...)`로 강제 변환하지 마세요.
 - **같은 `txId`를 두 번 쓰지 않기:** 권한 노드는 이미 아는 `txId`를 재전송으로 보고 적용하지 않습니다. 기본 ID는 고유합니다. `createTxId`를 직접 지정한다면 사용자·기기 이름과 페이지를 열 때마다 처음부터 세는 카운터만으로는 부족하며, 세션마다 무작위 값을 포함해야 합니다.

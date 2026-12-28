@@ -525,6 +525,9 @@ macro_rules! random_runs {
                     }
                     if decides {
                         let (later, now, rng) = (later.clone(), now.clone(), Arc::clone(&rng));
+                        if rng.below(2) == 0 {
+                            options = options.max_undecided(1 + rng.index(3));
+                        }
                         options = options.on_transaction(move |tx| {
                             keep(if rng.below(3) == 0 { &later } else { &now }, tx);
                         });
@@ -963,6 +966,91 @@ fn a_transaction_repeated_while_undecided_is_decided_once() {
     };
     assert_eq!(patches.len(), 2);
     assert_eq!(wire.take(), []);
+}
+
+/// The application can tell who sent what, for example to limit each client on its own.
+#[test]
+fn a_transaction_names_the_connection_it_came_from() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+
+    let scope = Scope::new();
+    let _x = hydratable(&scope, "x", 0i64);
+    let log = Arc::clone(&seen);
+    let options = WireAuthorityOptions::new()
+        .on_transaction(move |tx| log.lock().unwrap().push(tx.connection_id()));
+    let authority = create_wire_authority(&scope, options);
+    let ends = [(), (), ()].map(|()| local_types::Slot::default());
+    let peers = ends.each_ref().map(|slot| {
+        authority.connect(local_types::ServerEnd(Arc::<Line>::default(), slot.clone()))
+    });
+    let patch = |tx_id: &str| WireFrame::Patch {
+        tx_id: tx_id.to_owned(),
+        seq: None,
+        patches: vec![set("x", 1)],
+        collections: Vec::new(),
+        requires_ack: None,
+    };
+    for (at, slot) in ends.iter().enumerate().rev() {
+        slot.deliver(&patch(&format!("t{at}")));
+    }
+    let ids = peers.each_ref().map(WirePeer::connection_id);
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+    let seen_ids = core::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(seen_ids, [ids[2], ids[1], ids[0]]);
+
+    let scope = SyncScope::new();
+    let _x = sync_hydratable(&scope, "x", 0i64);
+    let log = Arc::clone(&seen);
+    let options = SyncWireAuthorityOptions::new()
+        .on_transaction(move |tx| log.lock().unwrap().push(tx.connection_id()));
+    let authority = create_sync_wire_authority(&scope, options);
+    let wires = [Wire::default(), Wire::default()];
+    let peers = wires.each_ref().map(|wire| authority.connect(wire.clone()));
+    wires[1].patch("t1", vec![set("x", 1)]);
+    wires[0].patch("t0", vec![set("x", 1)]);
+    let ids = peers.each_ref().map(SyncWirePeer::connection_id);
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(*seen.lock().unwrap(), [ids[1], ids[0]]);
+}
+
+/// While the log is being sent, accepted transactions have to wait for their number. The client has
+/// done nothing wrong, so they do not count for it anymore.
+#[test]
+fn a_transaction_that_waits_for_the_log_is_not_undecided() {
+    struct Reacts(Wire);
+    impl SyncWireFrameAdapter for Reacts {
+        fn send(&self, frame: &WireFrame) {
+            self.0.send(frame);
+            // Sends two transactions of its own as soon as it gets a commit of the server.
+            if let WireFrame::Patch { seq: Some(1), .. } = frame {
+                self.0.patch("t1", vec![set("x", 1)]);
+                self.0.patch("t2", vec![set("x", 2)]);
+            }
+        }
+        fn subscribe(&self, on_frame: Arc<dyn Fn(&WireFrame) + Send + Sync>) -> SyncCleanupFn {
+            self.0.subscribe(on_frame)
+        }
+    }
+    let scope = SyncScope::new();
+    let x = sync_hydratable(&scope, "x", 0i64);
+    let options = SyncWireAuthorityOptions::new()
+        .max_undecided(1)
+        .on_transaction(SyncWireTransaction::accept);
+    let authority = create_sync_wire_authority(&scope, options);
+    let wire = Wire::default();
+    let _peer = authority.connect(Reacts(wire.clone()));
+    wire.hello(None, None);
+    wire.take();
+    scope.set(x, 9);
+    assert!(matches!(
+        &wire.take()[..],
+        [
+            WireFrame::Patch { seq: Some(1), .. },
+            WireFrame::Ack { seq: Some(2), .. },
+            WireFrame::Ack { seq: Some(3), .. },
+        ]
+    ));
+    assert_eq!(scope.get(x), 2);
 }
 
 #[test]

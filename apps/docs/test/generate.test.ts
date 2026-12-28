@@ -46,6 +46,7 @@ test("generate.ts emits expected split API reference and Korean ADR-001", () => 
     "src/content/docs/guides/collections.md",
     "src/content/docs/guides/server-and-edge-sync.md",
     "src/content/docs/guides/migration-v06.md",
+    "src/content/docs/guides/migration-v07.md",
     "src/content/docs/typescript/core.mdx",
     "src/content/docs/typescript/react.mdx",
     "src/content/docs/rust/overview.md",

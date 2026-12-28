@@ -2902,7 +2902,7 @@ async function runBundleMatrix(): Promise<{ entries: SubpathBundleEntry[] }> {
       id: 'zwire_protocol_authority',
       label: '@zwire/core/protocol/authority',
       exportExpr: `export * from './packages/core/src/protocol/authority.ts';`,
-      budgetGzipBytes: 9100,
+      budgetGzipBytes: 9200,
       budgetKind: 'delta',
     },
     {

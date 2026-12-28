@@ -98,6 +98,11 @@ export interface WireAuthorityOptions {
   /** Decided transactions kept to recognize repeated ones. Defaults to 8192. */
   historySize?: number;
   /**
+   * Transactions of one connection that may wait for the decision of `onTransaction`. While there
+   * are that many, further ones are refused with `RATE_LIMITED`. Defaults to 8192.
+   */
+  maxUndecided?: number;
+  /**
    * Takes over the state, the rows, and the decisions of an earlier authority. This one starts a
    * new log, so clients get a snapshot. To continue the earlier log, pass its `logId` as `logId`.
    * That requires that not a single commit was made after the checkpoint.
@@ -192,6 +197,8 @@ interface Peer extends WirePeerHandle {
   joined: number;
   /** Checks since it sent something. */
   silent: number;
+  /** Its transactions that wait for a decision. */
+  undecided: number;
   send(frame: WireFrame): void;
   close(): void;
 }
@@ -255,6 +262,7 @@ export function createWireAuthority(
     options.initialSeq ?? (isSameLog ? restore.seq : undefined),
   );
   const historySize = Math.max(1, Math.floor(options.historySize ?? 8192));
+  const maxUndecided = Math.max(1, Math.floor(options.maxUndecided ?? 8192));
   const capabilities = options.capabilities ?? CAPABILITIES;
   let txSeq = 0;
   const createTxId = options.createTxId ?? (() => `${peerId}:${++txSeq}`);
@@ -547,8 +555,14 @@ export function createWireAuthority(
 
   const retries = (peer: Peer): boolean => peer.negotiatedCapabilities.includes('retry');
 
+  /** `txId` does not wait for a decision anymore. */
+  const close = (txId: string): void => {
+    const tx = undecided.get(txId);
+    if (tx && undecided.delete(txId)) tx.peer.undecided--;
+  };
+
   const decide = (sent: PatchFrame, peer: Peer, result: Outcome): void => {
-    undecided.delete(sent.txId);
+    close(sent.txId);
     decided.set(sent.txId, { outcome: result, sent: retries(peer) ? undefined : sent });
     if (decided.size > historySize) decided.delete(oldest.next().value as string);
   };
@@ -699,8 +713,15 @@ export function createWireAuthority(
     }
     const open = undecided.get(txId);
     if (open) {
+      open.peer.undecided--;
+      peer.undecided++;
       open.peer = peer;
       open.repeated = true;
+      return;
+    }
+    if (peer.undecided >= maxUndecided) {
+      const reason = 'too many undecided transactions';
+      refuse(sent, peer, 'RATE_LIMITED', { reason, retryable: true });
       return;
     }
     const code = refusalOf(sent, peer);
@@ -724,7 +745,7 @@ export function createWireAuthority(
         if (!isOpen()) return false;
         // What was sent may not fit anymore if others have written since.
         const change = write ?? examine(sent);
-        undecided.delete(txId);
+        close(txId);
         if (typeof change !== 'string') commit(tx, sent, change);
         else {
           flush();
@@ -740,6 +761,7 @@ export function createWireAuthority(
       },
     };
     undecided.set(txId, tx);
+    peer.undecided++;
     if (!onTransaction) {
       tx.accept();
       return;
@@ -903,6 +925,7 @@ export function createWireAuthority(
       filter: peerOptions?.filter,
       joined: 0,
       silent: 0,
+      undecided: 0,
       send(frame) {
         if (closed) return;
         try {

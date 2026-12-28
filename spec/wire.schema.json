@@ -746,6 +746,8 @@
               "integers": { "type": "array", "items": { "type": "string" } },
               "reject": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
               "commit": { "type": "object", "additionalProperties": { "$ref": "#/$defs/HydratedState" } },
+              "maxUndecided": { "type": "integer", "minimum": 1 },
+              "hold": { "type": "array", "items": { "type": "string", "minLength": 1 } },
               "steps": {
                 "type": "array",
                 "items": {
@@ -766,6 +768,7 @@
                       }
                     },
                     "disconnect": { "type": "string" },
+                    "accept": { "type": "string", "minLength": 1 },
                     "checkpoint": { "$ref": "#/$defs/WireCheckpoint" },
                     "deliver": {
                       "type": "object", "required": ["peer", "frame"], "additionalProperties": false,

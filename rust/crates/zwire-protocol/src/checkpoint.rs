@@ -15,6 +15,7 @@ use crate::wire::{JsonError, WireCodec, WireError, WireValue};
 
 /// What an authority has answered to a transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WireDecision {
     /// It was committed.
     Committed {
@@ -40,6 +41,7 @@ pub enum WireDecision {
 ///
 /// Its JSON is the same as the one of `encodeCheckpoint()` in `@zwire/core/protocol/authority`.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct WireCheckpoint {
     /// Name of the log.
     pub log_id: String,

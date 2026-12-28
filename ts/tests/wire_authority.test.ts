@@ -690,6 +690,41 @@ function testFilter(): void {
   assert.equal(secret.get(), 8);
 }
 
+/** One client cannot make the server keep any number of transactions, nor keep others from working. */
+function testLimits(): void {
+  const scope = createScope();
+  const x = hydratable('x', 0, { scope });
+  const open: WireTransaction[] = [];
+  const authority = createWireAuthority(scope, { onTransaction: (tx) => void open.push(tx) });
+  const [flood, other] = [rawPeer(authority), rawPeer(authority)];
+  for (const p of [flood, other]) {
+    p.hello();
+    p.take();
+  }
+  for (let i = 0; i < 20_000; i++) flood.patch(`f${i}`, { x: i });
+  assert.equal(open.length, 8192, 'the default');
+  const refused = flood.take() as NackFrame[];
+  assert.equal(refused.length, 20_000 - 8192);
+  assert.ok(refused.every((f) => f.code === 'RATE_LIMITED' && f.retryable));
+  other.patch('o1', { x: -1 });
+  assert.equal(open.at(-1)!.peer, other.peer, 'a transaction names its connection');
+  open.pop()!.accept();
+  assert.ok(other.take().at(-1)?.type === 'ack');
+  assert.equal(x.get(), -1);
+  // Every decision makes room for one more.
+  for (const [i, tx] of open.splice(0, 3).entries()) {
+    if (i) tx.accept();
+    else tx.reject('CONFLICT');
+  }
+  for (let i = 0; i < 5; i++) flood.patch(`g${i}`, { x: i });
+  assert.equal(open.length, 8192);
+  // A decision that was there before does not make room again.
+  flood.patch('f0', { x: 0 });
+  flood.patch('g5', { x: 0 });
+  assert.equal(open.length, 8192);
+  authority.dispose();
+}
+
 /** Effects of the server run after the commit that caused them and get the next number. */
 function testServerEffects(): void {
   const scope = createScope();
@@ -877,8 +912,15 @@ async function testConvergence(seed: number, steps: number, decides: boolean): P
   let decided = new Map<string, number>();
   const errors: unknown[] = [];
   const later: (() => void)[] = [];
+  /** Undecided, with the connection that each counts for. */
+  const open = new Set<WireTransaction>();
+  let maxUndecided = Infinity;
   const onTransaction = (tx: WireTransaction): void => {
+    open.add(tx);
+    const own = [...open].filter(({ peer }) => peer === tx.peer);
+    assert.ok(own.length <= maxUndecided, `seed ${seed}: ${own.length} of ${maxUndecided}`);
     const decide = (): void => {
+      open.delete(tx);
       const choice = below(10);
       if (choice < 2) tx.reject('CONFLICT');
       else if (choice < 4) {
@@ -894,15 +936,18 @@ async function testConvergence(seed: number, steps: number, decides: boolean): P
     else later.push(decide);
   };
   let logs = 1;
-  const start = (options?: WireAuthorityOptions): WireAuthorityHandle =>
-    createWireAuthority(server.scope, {
+  const start = (options?: WireAuthorityOptions): WireAuthorityHandle => {
+    maxUndecided = below(2) ? 1 + below(3) : Infinity;
+    return createWireAuthority(server.scope, {
       logId: `${logs++}`,
       replaySize: 1 + below(12),
       collections: { rows: server.rows },
       onError: (error) => errors.push(error),
+      maxUndecided,
       ...(decides && { onTransaction }),
       ...options,
     });
+  };
   let authority = start();
   const save = () => {
     return { checkpoint: encodeCheckpoint(authority.checkpoint()), decided: new Map(decided) };
@@ -924,6 +969,7 @@ async function testConvergence(seed: number, steps: number, decides: boolean): P
     authority.dispose();
     for (const client of clients) client.close();
     later.length = 0;
+    open.clear();
     server = createNode();
     const restore = decodeCheckpoint(saved.checkpoint);
     authority = start({ restore, ...(!crashed && below(2) && { logId: restore.logId }) });
@@ -1018,6 +1064,7 @@ export async function test37WireAuthority(): Promise<void> {
   testOneLog();
   testResume();
   testDecisions();
+  testLimits();
   testFilter();
   testServerEffects();
   testSnapshotRows();
