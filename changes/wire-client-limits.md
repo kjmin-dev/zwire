@@ -1,5 +1,0 @@
-- **Protocol** — `createWireAuthority` takes `maxUndecided`: while that many transactions of one connection wait for a decision (8192 by default), further ones are refused with `RATE_LIMITED`. In Rust, use `max_undecided`.
-- **Rust** — `WireTransaction` and `SyncWireTransaction` tell which connection they came from (`connection_id()`, also on `WirePeer` and `SyncWirePeer`), so that an application can limit each client on its own.
-- **Spec** — Specify the limit for undecided transactions (Section 5.6), with shared cases.
-- **Examples** — Extend `examples/rust-ts-sync` with TypeScript clients of a Rust `SyncWireAuthority` over TCP: connections break, answers get lost, threads write concurrently, and another process takes over from a checkpoint.
-- **Docs** — Add a guide for migrating from v0.6 to v0.7, and describe limits for each client in the server guide.

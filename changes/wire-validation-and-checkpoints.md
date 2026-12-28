@@ -1,6 +1,0 @@
-- **Protocol** — `createWireAuthority` takes `validate`, checks of what clients send by key or collection. Transactions with an invalid value are refused with `INVALID_VALUE`.
-- **Protocol** — Add `authority.checkpoint()` and the `restore` option, with `encodeCheckpoint()` and `decodeCheckpoint()`. Another authority takes over the state, all rows, and the decisions, so that transactions repeated after a restart are still applied once.
-- **Rust** — `WireAuthority` and `SyncWireAuthority` refuse values and rows that do not decode with `INVALID_VALUE`, before `on_transaction` sees them. `CollectionBridgeTarget` and `SyncCollectionBridgeTarget` gain the defaulted method `check_patch`.
-- **Rust** — Add `checkpoint()` and `restore(..)` with `WireCheckpoint` and `WireDecision`. The JSON is the same as in TypeScript.
-- **Spec** — Specify `INVALID_VALUE` (Section 5.6) and checkpoints (Section 5.7), and add `checkpoints` and `invalidCheckpoints` to the conformance suite.
-- **Docs** — Propose sending intents instead of values in ADR-003.

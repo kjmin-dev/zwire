@@ -66,9 +66,9 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "00f528c9ee4b908f08eb962dc889d0131b4f10de6eecd9e83c18fbaee1bef229"
 dependencies = [
  "unicode-ident",
 ]
@@ -96,9 +96,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "syn"
-version = "3.0.10"
+version = "3.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+checksum = "5a94fe7f87ab77057b1672484e386eb8645b0b9b59db4ee8caca9ee41997aef2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "zwire"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "zwire-collections",
  "zwire-core",
@@ -167,29 +167,29 @@ dependencies = [
 
 [[package]]
 name = "zwire-collections"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "zwire-core"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "zwire-protocol"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "zwire-core",
 ]
 
 [[package]]
 name = "zwire-tx"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "zwire-core",
 ]
 
 [[package]]
 name = "zwire-wasm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "js-sys",
  "wasm-bindgen",

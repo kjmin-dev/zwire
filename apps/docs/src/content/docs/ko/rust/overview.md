@@ -11,14 +11,14 @@ sidebar:
 
 ```toml
 [dependencies]
-zwire = "0.6.0"
+zwire = "0.7.0"
 ```
 
 `#![no_std]` 또는 `wasm32` 환경에서는 기본 `std` 기능을 끄고 필요한 기능 플래그만 활성화할 수 있습니다:
 
 ```toml
 [dependencies]
-zwire = { version = "0.6.0", default-features = false, features = ["core", "tx", "collections", "protocol"] }
+zwire = { version = "0.7.0", default-features = false, features = ["core", "tx", "collections", "protocol"] }
 ```
 
 ## 워크스페이스 크레이트 및 브릿지

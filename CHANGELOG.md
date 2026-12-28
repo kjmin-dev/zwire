@@ -2,6 +2,44 @@
 
 Unreleased entries live as individual fragment files under [`changes/`](changes/README.md) to avoid merge conflicts across concurrent pull requests, and are promoted into versioned sections here via `mise run release:changelog` before tagging a release.
 
+## 0.7.0
+
+- **Collections** — `TransactionalCollection` gains `values()`, iteration, and `getCommitted(id)`. Both it and `QueryCollection` gain `rows()`, which includes the rows that the filter hides. In Rust, `iter_all()` does the same for the collections of `zwire-collections`.
+- **Docs** — Render the architecture diagram on the documentation site again: its source no longer breaks the page markup at blank lines, and it displays at a readable size in the site's monospace font with Mermaid 13.
+- **Docs** — Add the Server & Edge Wire Protocol v5 guide (`axum` WebSockets, Cloudflare Durable Objects, and SSE + HTTP command split) and expand Korean (`/ko/`) documentation across all core guides and ecosystem track entry pages.
+- **Docs** — Add a guide for migrating from v0.6 to v0.7, and describe limits for each client in the server guide.
+- **Docs** — Propose sending intents instead of values in ADR-003.
+- **Examples** — Extend `examples/rust-ts-sync` with a multi-threaded `SyncScope` and `SyncWireSession` phase covering 64-bit `WireSeq`, bare `ack` commits, `nack_with_collections` rollbacks, deleted-key resurrection, and `log:` `sessionId` server-restart snapshot recovery, and upgrade `examples/adapter-orders` across Vue, Solid, and Svelte with `useWireSession`, `useCollectionAggregate`, `useCollectionGroupBy`, and `DevtoolsPanel`.
+- **Examples** — Extend `examples/rust-ts-sync` with TypeScript clients of a Rust `SyncWireAuthority` over TCP: connections break, answers get lost, threads write concurrently, and another process takes over from a checkpoint.
+- **Protocol** — Add multi-threaded Rust `SyncWireSession` + `SyncTransactionalCollection` fault-injection and epoch-restart stress tests and multi-seed 64-bit `WireSeq` WebSocket chaos tests.
+- **Protocol** — Add `createWireAuthority(scope)` (`@zwire/core/protocol/authority`), which serves any number of clients from one scope: one log, one encoding, and one decision per transaction. Commits made while nobody is connected are no longer missing from the replay of a returning client, and work per commit no longer grows with the number of clients squared. It disconnects silent clients with `heartbeatTimeoutMs`, and calls the optional `close()` of their adapter.
+- **Protocol** — Wire sessions keep plain and optimistic transactions until an authority has answered them, send the unanswered ones again after a reconnect, and apply them exactly once (`"retry"` capability). Adds `unansweredCount`, `resend()`, and `onRejected`, also to `useWireSession` in all UI adapters.
+- **Protocol** — `ReplayLog` appends in constant time once it is full.
+- **Protocol** — **Breaking:** Default transaction ids of sessions with an explicit `peerId` contain a random part, so that ids are not reused after a page reload.
+- **Protocol** — `createWireAuthority` takes `maxUndecided`: while that many transactions of one connection wait for a decision (8192 by default), further ones are refused with `RATE_LIMITED`. In Rust, use `max_undecided`.
+- **Protocol** — `sendOptimistic(layer, patches, { collections })` sends changes of rows in the same transaction as keys. An `ack` commits them, a `nack` takes them back, and newer rows win, as for keys. In Rust, use `send_optimistic_with_collections` on `WireSession` and `SyncWireSession`.
+- **Protocol** — A session replaces a connection whose peer does not answer its heartbeat: `WireFrameAdapter` gains the optional `reconnect()`, which the WebSocket and EventSource frame adapters and `useWireSession` support. Before, only `onHeartbeatTimeout` was called and the session stayed on the dead connection.
+- **Protocol** — A full offline queue of a frame adapter no longer drops `hello` and `resume`, which left the session without updates after more than `maxPending` writes. Of each kind of control frame, only the latest is kept.
+- **Protocol** — A client whose first `hello` or `snapshot` got lost asks for a snapshot when it reconnects. It used to resume from LSN 0 and miss the initial state of the server, in TypeScript and Rust.
+- **Protocol** — **Breaking:** After a `welcome` with `resumed: false`, a session is `resuming` until the `snapshot` arrives, also on its first connection. A server that writes `welcome` frames itself has to leave `resumed` out if no `snapshot` follows.
+- **Protocol** — **Breaking:** Snapshots have every committed row of a collection, also those that its filter hides, and no uncommitted ones, in TypeScript and Rust. In TypeScript, those of a `TransactionalCollection` used to have no rows at all.
+- **Protocol** — `createWireAuthority` takes `validate`, checks of what clients send by key or collection. Transactions with an invalid value are refused with `INVALID_VALUE`.
+- **Protocol** — Add `authority.checkpoint()` and the `restore` option, with `encodeCheckpoint()` and `decodeCheckpoint()`. Another authority takes over the state, all rows, and the decisions, so that transactions repeated after a restart are still applied once.
+- **Rust** — Add `WireAuthority` and the thread-safe `SyncWireAuthority` with `SharedFrame` for JSON that is encoded once for all clients, and the same retries in `WireSession` and `SyncWireSession` (`unanswered_count()`, `resend()`, `on_rejected`). `CollectionBridgeTarget` and `SyncCollectionBridgeTarget` gain the defaulted methods `row_id` and `read_row`.
+- **Rust** — A `SyncWireSession` no longer keeps an inbound value that one thread applied over a write that another thread had already sent.
+- **Rust** — **Breaking:** `WireCapability` has the new variant `Retry`, and `WireCapability` and `WireErrorCode` are `#[non_exhaustive]`, so that later versions can add to them. A `match` on them needs an arm for the rest.
+- **Rust** — `WireTransaction` and `SyncWireTransaction` tell which connection they came from (`connection_id()`, also on `WirePeer` and `SyncWirePeer`), so that an application can limit each client on its own.
+- **Rust** — `WireAuthority` and `SyncWireAuthority` refuse values and rows that do not decode with `INVALID_VALUE`, before `on_transaction` sees them. `CollectionBridgeTarget` and `SyncCollectionBridgeTarget` gain the defaulted method `check_patch`.
+- **Rust** — Add `checkpoint()` and `restore(..)` with `WireCheckpoint` and `WireDecision`. The JSON is the same as in TypeScript.
+- **Spec** — Specify authorities, the `retry` capability, and exactly-once retries (Section 5.6) with shared `wireAuthorityCases` and further `wireSessionCases`.
+- **Spec** — Specify the limit for undecided transactions (Section 5.6), with shared cases.
+- **Spec** — Specify rows in optimistic transactions (Section 5.5), with shared cases.
+- **Spec** — Specify `INVALID_VALUE` (Section 5.6) and checkpoints (Section 5.7), and add `checkpoints` and `invalidCheckpoints` to the conformance suite.
+- **Svelte** — Mount `DevtoolsPanel.svelte` from an effect instead of a `use:` action, so Svelte 5.63+ no longer reports `action_deprecated` when compiling it; the `svelte >=5.7.0` peer range is unchanged.
+- **Tooling** — Upgrade the TypeScript workspace and documentation site compiler to `tsrs@7.1.0` GA and `typescript@7.1.2`.
+- **UI Adapters** — Forward the `editable` option through `DevtoolsPanel` in `@zwire/{react,vue,solid,svelte}/devtools` and `useDevtools` in `@zwire/react/devtools`.
+- **UI Adapters** — Update reactive `lastAppliedSeq` and `state` on inbound sequenced frames and reconnects in `useWireSession` across `@zwire/{react,vue,solid,svelte}/protocol`.
+
 ## 0.6.0
 
 - **Collections** — Roll back a failed `settle` even if another `settle` or draft commit ran earlier in the same batch, and deliver `subscribeChanges` to every listener in commit order, also when a listener writes back or throws.
