@@ -8,6 +8,6 @@ description = "A wasm-bindgen transport for a zwire scope"
 repository = "https://github.com/kjmin-dev/zwire"
 
 [dependencies]
-js-sys = "=0.3.107"
-wasm-bindgen = "=0.2.130"
+js-sys = "=0.3.108"
+wasm-bindgen = "=0.2.131"
 zwire = { path = "../../rust/crates/zwire", version = "0.7.0", default-features = false, features = ["protocol", "tx", "collections"] }
