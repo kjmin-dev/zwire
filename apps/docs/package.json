@@ -15,7 +15,7 @@
     "@astrojs/starlight": "^0.43.4",
     "@zwire/core": "workspace:*",
     "@zwire/react": "workspace:*",
-    "astro": "^7.5.3",
+    "astro": "^7.5.5",
     "mermaid": "^13.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -27,6 +27,6 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "tsrs": "7.1.0",
-    "vite": "^8.4.5"
+    "vite": "^8.4.6"
   }
 }
